@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
+from unittest import TestCase
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import web
@@ -89,6 +90,10 @@ async def _check():
             return web.json_response({'error': 'transient'}, status=503, headers={'Retry-After': '0'})
         if case == 'unauthorized':
             return web.json_response({'error': 'test-secret-must-not-escape'}, status=401)
+        if case == 'redirect':
+            raise web.HTTPTemporaryRedirect('/responses/must-not-send?secret=test-secret-must-not-escape')
+        if case == 'wrong-media-type':
+            return web.json_response({'error': 'test-secret-must-not-escape'})
         response = {'id': 'resp_test', 'model': body['model'], 'created_at': 1, 'status': 'in_progress', 'output': []}
         events = [{'type': 'response.created', 'response': response}]
         if case == 'sse-error':
@@ -216,6 +221,14 @@ async def _check():
             assert counts['retry'] == 2
             await expect_error(send('unauthorized'), 401)
             assert counts['unauthorized'] == 1
+            with TestCase().assertLogs(codex.__name__, level='WARNING') as rejected:
+                await expect_error(send('redirect'), 502)
+                await expect_error(send('wrong-media-type'), 502)
+            assert [record.getMessage() for record in rejected.records] == [
+                "Unexpected Codex Responses stream: upstream_status=307 content_type='text/plain'",
+                "Unexpected Codex Responses stream: upstream_status=200 content_type='application/json'",
+            ]
+            assert counts['redirect'] == counts['wrong-media-type'] == 1
             await expect_error(send('sse-error'), 502)
             await expect_error(send('truncated'), 502)
             assert counts['sse-error'] == counts['truncated'] == 1
