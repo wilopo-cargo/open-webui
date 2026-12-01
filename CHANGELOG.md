@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Accept valid Codex Responses streams when the upstream omits `Content-Type`. Explicit non-SSE media types and incomplete streams are still rejected.
 - Log the upstream HTTP status and media type when Codex does not return a Responses event stream. Redirect targets, response bodies, prompts and credentials are not logged.
 - Keep the mobile chat composer within the visible viewport when the keyboard reduces only the visual viewport.
 - Link directly to original cited source pages, including URLs found in later chunks of a grouped citation, and to saved code-interpreter downloads.

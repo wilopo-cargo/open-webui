@@ -758,12 +758,14 @@ async def generate_chat_completion(form_data: dict, token: dict, session_id: str
         )
         if response.status >= 400:
             raise HTTPException(response.status, f'Codex request failed (HTTP {response.status}).')
-        content_type = response.headers.get('Content-Type', '')
-        if response.status != 200 or 'text/event-stream' not in content_type:
+        content_type = response.headers.get('Content-Type')
+        # Codex can omit Content-Type on a valid stream. The parser still requires a terminal Responses event.
+        media_type = content_type.partition(';')[0].strip().lower() if content_type is not None else None
+        if response.status != 200 or media_type not in (None, 'text/event-stream'):
             log.warning(
                 'Unexpected Codex Responses stream: upstream_status=%d content_type=%r',
                 response.status,
-                content_type.partition(';')[0].strip()[:100] or None,
+                media_type[:100] if media_type else None,
             )
             raise HTTPException(502, 'Codex did not return the required Responses event stream.')
         if form_data.get('stream'):
