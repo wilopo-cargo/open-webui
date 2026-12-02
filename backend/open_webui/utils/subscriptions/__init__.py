@@ -519,9 +519,11 @@ async def assert_model_access(user, model_id, infos=None, *, models=None, prefer
         raise HTTPException(404, 'Subscription model not found')
     if is_subscription_model(model_id) or not prefer_personal:
         return base  # Authorization-only callers need no full personal catalog.
+    subscription = base['subscription']
+    if subscription['provider'] == 'codex' and subscription['scope'] == 'shared':
+        return base
     if models is None:
         models = {model['id']: model for model in await get_subscription_models(user)}
-    subscription = base['subscription']
     preferred = next((model for model in models.values()
                       if model['subscription']['scope'] == 'personal'
                       and model['subscription']['provider'] == subscription['provider']
