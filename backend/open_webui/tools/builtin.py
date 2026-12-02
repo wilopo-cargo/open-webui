@@ -1814,6 +1814,7 @@ async def delegate_task(
     file_ids: list[str] | None = None,
     background: bool = False,
     model_id: str | None = None,
+    parallel: bool = False,
     __request__: Request = None,
     __user__: dict = None,
     __metadata__: dict = None,
@@ -1828,8 +1829,11 @@ async def delegate_task(
     :param file_ids: Attached file IDs the sub-agent needs. Use this for images or files;
         do not put file IDs only in context.
     :param background: Return immediately and continue this chat when the sub-agent finishes
+    :param parallel: Dispatch work needed for this answer without blocking. Keep working independently,
+        then use wait_for_subagents when blocked; verify the results against the original request.
+        Do not combine this with background.
     :param model_id: ID of an available sub-agent model. Omit to use the current model
-    :return: Foreground result text, or a JSON dispatch handle for background work
+    :return: Foreground result text or a JSON dispatch handle
     """
     if __request__ is None:
         return 'Error: request context not available.'
@@ -1842,6 +1846,7 @@ async def delegate_task(
         task,
         context,
         background,
+        parallel=parallel,
         file_ids=file_ids,
         model_id=model_id,
         request=__request__,
@@ -1850,6 +1855,16 @@ async def delegate_task(
         parent_chat_id=__chat_id__ or '',
         parent_message_id=__message_id__,
     )
+
+
+async def wait_for_subagents(__request__: Request = None) -> str:
+    """Wait for all parallel sub-agents in this turn and return their results, including failures."""
+    from open_webui.utils.subagents import collect_parallel_subagents, parallel_subagents
+
+    if __request__ is None or getattr(__request__.state, 'internal', False):
+        return 'Error: no live parent turn.'
+    tasks = parallel_subagents.get()
+    return await collect_parallel_subagents(tasks) if tasks is not None else 'Error: no live parent turn.'
 
 
 async def timer(
