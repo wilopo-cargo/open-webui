@@ -366,7 +366,7 @@
 												<span class="shrink-0 text-gray-700 dark:text-gray-200">{formatPercent(usageWindow.used_percent)}% {$i18n.t('used')}</span>
 											</div>
 											<progress
-												class="mt-1 block h-2 w-full overflow-hidden rounded-full accent-blue-600"
+												class="mt-1 block h-2 w-full overflow-hidden rounded-full accent-red-600 dark:accent-red-500"
 												max="100"
 												value={Math.min(100, Math.max(0, usageWindow.used_percent))}
 												aria-label={$i18n.t('Usage for {{name}}: {{window}}', { name: connection.name, window: usageWindow.label })}
