@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { getContext, onMount } from 'svelte';
-	import { config, models, settings } from '$lib/stores';
+	import { models } from '$lib/stores';
 	import { getModels } from '$lib/apis';
 	import AccessControlModal from '$lib/components/workspace/common/AccessControlModal.svelte';
 	import Modal from '$lib/components/common/Modal.svelte';
@@ -81,12 +81,7 @@
 	};
 
 	const refreshModels = async () => {
-		await models.set(
-			await getModels(
-				localStorage.token,
-				$config?.features?.enable_direct_connections ? ($settings?.directConnections ?? null) : null
-			)
-		);
+		models.set(await getModels(localStorage.token));
 	};
 
 	const run = async (key: string, action: () => Promise<void>) => {

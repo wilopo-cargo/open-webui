@@ -20,7 +20,7 @@ type ContextMessage = {
 type CallContext = {
 	chatId?: string;
 	modelId: string;
-	terminalId?: string;
+	machineId?: string;
 	provider?: string;
 	voiceModel?: string;
 	voice?: string;
@@ -61,7 +61,7 @@ const callConfiguration = (context: CallContext) =>
 	JSON.stringify([
 		context.provider,
 		context.modelId,
-		context.terminalId,
+		context.machineId,
 		context.voiceModel,
 		context.voice
 	]);
@@ -254,7 +254,7 @@ export class RealtimeCall {
 					token,
 					chat_id: context.chatId,
 					model_id: context.modelId,
-					terminal_id: context.terminalId
+					machine_id: context.machineId
 				});
 				if (sdp) this.send({ type: 'subscription.offer', sdp });
 			};

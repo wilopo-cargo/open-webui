@@ -5238,10 +5238,10 @@
     },
     "xlsxwriter": {
       "name": "xlsxwriter",
-      "version": "3.3.1",
-      "file_name": "xlsxwriter-3.3.1-py3-none-any.whl",
+      "version": "3.3.5",
+      "file_name": "xlsxwriter-3.3.5-py3-none-any.whl",
       "install_dir": "site",
-      "sha256": "8e2c89e59d733fe59e112317218c64fbbc276d90a8c144ebd6f7fa15e7ab184a",
+      "sha256": "655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e",
       "package_type": "package",
       "imports": [
         "xlsxwriter"

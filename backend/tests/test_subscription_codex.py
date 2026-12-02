@@ -194,7 +194,10 @@ async def _check():
             assert result['usage']['prompt_tokens_details']['cached_tokens'] == 4
             assert result['usage']['completion_tokens_details']['reasoning_tokens'] == 2
             body = received[-1]
-            assert body['instructions'] == 'System instructions.\n\nKnowledge context.'
+            assert body['input'][0] == {
+                'type': 'message', 'role': 'developer',
+                'content': [{'type': 'input_text', 'text': 'System instructions.\n\nKnowledge context.'}],
+            }
             assert body['reasoning']['effort'] == 'high' and 'reasoning.encrypted_content' in body['include']
             assert body['tool_choice'] == {'type': 'function', 'name': 'lookup'}
             assert body['tools'][0]['name'] == 'lookup' and body['text']['format'] == {'type': 'json_object'}
@@ -202,7 +205,8 @@ async def _check():
             prior_result = next(item for item in body['input'] if item.get('type') == 'function_call_output')
             assert prior_result['call_id'] == 'call_old' and prior_result['output'][0]['text'] == 'First result.'
             assert prior_result['output'][1]['image_url'] == image
-            assert body['input'][0]['content'][1]['image_url'] == image
+            user_input = next(item for item in body['input'] if item.get('role') == 'user')
+            assert user_input['content'][1]['image_url'] == image
             assert (await send('items-only'))['choices'][0]['message']['tool_calls'] == message['tool_calls']
 
             streamed = await send('stream', {**payload, 'stream': True})
