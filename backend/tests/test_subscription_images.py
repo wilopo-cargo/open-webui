@@ -30,6 +30,7 @@ async def _check():
     from open_webui.models.oauth_sessions import OAuthSession, OAuthSessions
     from open_webui.routers import files, images
     from open_webui.utils import subscriptions
+    from open_webui.utils.images.connections import migrate_legacy_image_config, resolve_image_model
     from open_webui.utils.session_pool import close_session
     from open_webui.utils.subscriptions import codex
     from PIL import Image
@@ -51,15 +52,29 @@ async def _check():
         return users[request.headers.get('X-User', 'alice')]
 
     app.dependency_overrides.update({images.get_verified_user: current_user, images.get_admin_user: current_user})
-    await Config.upsert({
-        'image_generation.enable': False,
-        'image_generation.engine': 'openai',
+    legacy_generation = {
+        'image_generation.engine': 'openai_subscription',
         'image_generation.model': 'previous-model',
         'image_generation.size': 'auto',
         'image_generation.steps': 19,
         'image_generation.openai.api_key': 'SECRET-api-key',
+        'image_generation.automatic1111.base_url': 'https://inactive.example.test',
+    }
+    await Config.upsert({
+        **legacy_generation,
+        'image_generation.enable': False,
+        'images.edit.enable': False,
+        'images.edit.engine': 'openai',
+        'images.edit.model': 'gpt-image-2',
+        'images.edit.openai.api_base_url': 'https://edit.example.test/v1',
+        'images.edit.openai.api_key': 'SECRET-edit-key',
         'user.permissions': {'features': {'image_generation': False}},
     })
+    [edit_connection] = await migrate_legacy_image_config()
+    assert edit_connection['url'] == 'https://edit.example.test/v1'
+    assert edit_connection['config']['capabilities'] == {'image_generation': False, 'image_edit': True}
+    assert await migrate_legacy_image_config() == [edit_connection]
+    edit_ref = f'{edit_connection["id"]}:gpt-image-2'
 
     claims = {'https://api.openai.com/auth': {'chatgpt_account_id': 'alice-account'}}
     jwt = 'test.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + '.test'
@@ -129,7 +144,7 @@ async def _check():
     refresh = AsyncMock(return_value={
         'access_token': 'SECRET-rotated', 'refresh_token': 'SECRET-new-refresh', 'expires_in': 3600,
     })
-    form = {'prompt': 'A simple circle', 'model': 'ignored-model', 'size': 'ignoredxsize'}
+    form = {'prompt': 'A simple circle', 'size': 'ignoredxsize'}
     admin = {'X-User': 'admin'}
 
     assert codex._IMAGE_GENERATIONS_URL == 'https://chatgpt.com/backend-api/codex/images/generations'
@@ -144,16 +159,16 @@ async def _check():
                 patch.object(images, 'publish_event', AsyncMock()),
             ):
                 config = (await client.get('/images/config', headers=admin)).json()
-                config.update(IMAGE_GENERATION_ENGINE='openai_subscription', IMAGE_GENERATION_MODEL='ignored',
-                              IMAGE_STEPS=-1, IMAGES_OPENAI_API_KEY='ignored', IMAGE_EDIT_MODEL='holiday-edit')
-                save = await client.post('/images/config/update', json=config, headers=admin)
-                assert save.status_code == 200, save.text
-                assert save.json()['IMAGE_GENERATION_MODEL'] == 'previous-model'
-                assert save.json()['IMAGE_SIZE'] == 'auto'
-                assert save.json()['IMAGE_STEPS'] == 19
-                assert save.json()['IMAGES_OPENAI_API_KEY'] == 'SECRET-api-key'
-                assert save.json()['IMAGE_EDIT_MODEL'] == 'holiday-edit'
-                assert (await client.get('/images/models')).json() == [{'id': 'gpt-image-2', 'name': 'GPT-IMAGE 2'}]
+                assert config['IMAGE_GENERATION_DEFAULT_MODEL'] == 'openai_subscription'
+                assert config['IMAGE_EDIT_DEFAULT_MODEL'] == edit_ref
+                assert config['IMAGE_CONNECTIONS'] == [edit_connection]
+                catalog = (await client.get('/images/connections/models', headers=admin)).json()
+                assert [(model['id'], model['image_generation'], model['image_edit']) for model in catalog] == [
+                    ('openai_subscription', True, False),
+                    (edit_ref, False, True),
+                ]
+                assert all('connection' not in model for model in catalog)
+                assert (await client.get('/images/models', headers=admin)).json() == []
                 assert (await client.post('/images/generations', json=form, headers=admin)).status_code == 403
 
                 await Config.upsert({'image_generation.enable': True})
@@ -171,7 +186,31 @@ async def _check():
                 assert not calls and refresh.await_count == 0
 
                 await Config.upsert({'user.permissions': {'features': {'image_generation': True}}})
-                success = await client.post('/images/generations', json=form)
+                assert (await client.get('/images/models')).json() == catalog
+                assert (await client.post('/images/generations', json={**form, 'model': 'not-a-model'})).status_code == 400
+                assert (await client.post('/images/generations', json={**form, 'n': 2})).status_code == 400
+
+                # The legacy bare model remains valid for generation; it still refers to the
+                # ordinary editing connection when resolving an edit of the same model name.
+                request = Request({'type': 'http', 'app': app})
+                assert await resolve_image_model(request, users['alice'], 'image_edit', 'gpt-image-2', strict=True) == (
+                    edit_connection, 'gpt-image-2',
+                )
+
+                config['ENABLE_IMAGE_GENERATION'] = True
+                save = await client.post(
+                    '/images/config/update', json={**config, 'IMAGE_GENERATION_DEFAULT_MODEL': ''}, headers=admin
+                )
+                assert save.status_code == 200, save.text
+                assert await migrate_legacy_image_config() == [edit_connection]
+                assert (await client.get('/images/models')).json() == catalog[1:]
+                disabled = await client.post('/images/generations', json={**form, 'model': 'openai_subscription'})
+                assert disabled.status_code == 400 and not calls
+                save = await client.post('/images/config/update', json=config, headers=admin)
+                assert save.status_code == 200, save.text
+                assert await Config.get_many(*legacy_generation) == legacy_generation
+
+                success = await client.post('/images/generations', json={**form, 'model': 'gpt-image-2'})
                 assert success.status_code == 200, success.text
                 [file] = success.json()
                 stored_file = await Files.get_file_by_id(file['id'])

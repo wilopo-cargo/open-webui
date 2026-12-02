@@ -1569,12 +1569,12 @@ async def _execute_tool_output(app_modules, request, form_data, metadata, user, 
         'name': name,
         'arguments': json.dumps(arguments),
     }
-    _params, result, tool, tool_type, direct = await app_modules.middleware.execute_tool_call(
+    _params, result, tool, tool_type = await app_modules.middleware.execute_tool_call(
         form_data, metadata, None, tool_call
     )
     if tool:
         result, _files, _embeds = await app_modules.middleware.process_tool_result(
-            request, name, result, tool_type, direct, metadata, user
+            request, name, result, tool_type, metadata, user
         )
     return {'content': app_modules.middleware.tool_result_content(result)}
 
@@ -1730,6 +1730,7 @@ async def test_catalog_is_access_filtered_without_sessions_oauth_or_private_fiel
     monkeypatch.setattr(Groups, 'get_groups_by_member_id', staticmethod(no_servers))
     _install_composio_transport(monkeypatch, app_modules.composio, handler)
     request = SimpleNamespace(
+        cookies={},
         app=SimpleNamespace(
             state=SimpleNamespace(
                 redis=None,
@@ -1972,7 +1973,7 @@ async def test_missing_mcp_oauth_grant_returns_401_in_discovery_and_offers_chat_
         client_class=client_class,
     )
 
-    async def get_oauth_token(_user_id, _client_id):
+    async def get_oauth_token(_user_id, _client_id, *, force_refresh=False):
         return None
 
     oauth_manager = SimpleNamespace(get_oauth_token=get_oauth_token)
@@ -2027,7 +2028,7 @@ async def test_duplicate_specs_within_one_mcp_catalog_fail_without_overwriting(a
     assert client_class.instances[0].calls == []
 
 
-@pytest.mark.parametrize('source', ['plugin', 'aliased-plugin', 'terminal', 'direct', 'inlet', 'builtin'])
+@pytest.mark.parametrize('source', ['plugin', 'aliased-plugin', 'machine', 'inlet', 'builtin'])
 @pytest.mark.asyncio
 async def test_mcp_name_collisions_at_other_tool_merge_boundaries_fail_and_close_clients(
     app_modules, monkeypatch, source
@@ -2069,24 +2070,12 @@ async def test_mcp_name_collisions_at_other_tool_merge_boundaries_fail_and_close
         monkeypatch.setattr(middleware, 'get_filter_functions', no_filters)
         monkeypatch.setattr(middleware, 'process_filter_functions', filter_form)
         monkeypatch.setattr(middleware, 'get_tools', collision_tools)
-    elif source == 'terminal':
-        from open_webui.utils import terminals
+    elif source == 'machine':
+        from open_webui.utils import machines
 
-        original_get = middleware.Config.get
-
-        async def config_get(key, default=None):
-            return (
-                [{'id': 'fixture-terminal'}]
-                if key == 'terminal_server.connections'
-                else await original_get(key, default)
-            )
-
-        form_data['terminal_id'] = 'fixture-terminal'
-        monkeypatch.setattr(middleware.Config, 'get', staticmethod(config_get))
-        monkeypatch.setattr(middleware, 'get_terminal_tools', collision_tools)
-        monkeypatch.setattr(terminals, 'get_terminal_agents_md', no_result)
-    elif source == 'direct':
-        metadata['tool_servers'] = [{'url': 'https://direct.example/tool', 'specs': [spec]}]
+        form_data['machine_id'] = 'fixture-machine'
+        monkeypatch.setattr(middleware, 'get_machine_tools', collision_tools)
+        monkeypatch.setattr(machines, 'get_machine_agents_md', no_result)
     elif source == 'inlet':
 
         async def inlet(_request, body, *_args, **_kwargs):
@@ -2869,7 +2858,7 @@ async def test_erp_mcp_statement_reconcile_relays_owned_current_turn_bytes(app_m
     if deferred:
 
         async def search_config():
-            return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False}
+            return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False, 'list_tools': False}
 
         monkeypatch.setattr(tool_search, 'get_tool_search_config', search_config)
 
@@ -2953,7 +2942,7 @@ async def test_erp_mcp_statement_reconcile_relays_owned_current_turn_bytes(app_m
         monkeypatch.setattr(app_modules.erp_mcp, 'Storage', StorageStore())
 
         class OAuthClientManager:
-            async def get_oauth_token(self, user_id, client_id):
+            async def get_oauth_token(self, user_id, client_id, *, force_refresh=False):
                 assert user_id == 'alice'
                 assert client_id == f'mcp:{server_id}'
                 return {'access_token': 'erp-user-token'}
@@ -3101,7 +3090,7 @@ async def test_erp_mcp_statement_reconcile_rejects_untrusted_attachment_referenc
     monkeypatch.setattr(app_modules.erp_mcp, 'get_session', forbidden_session)
 
     class OAuthClientManager:
-        async def get_oauth_token(self, _user_id, _client_id):
+        async def get_oauth_token(self, _user_id, _client_id, *, force_refresh=False):
             return {'access_token': 'erp-user-token'}
 
     statement_spec = {
@@ -3335,7 +3324,7 @@ async def test_deferred_composio_dispatch_keeps_user_scope_and_rejects_hostile_m
     from open_webui.utils import tool_search
 
     async def search_config():
-        return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False}
+        return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False, 'list_tools': False}
 
     monkeypatch.setattr(tool_search, 'get_tool_search_config', search_config)
     client_class = _in_process_mcp_client_class()
@@ -3871,7 +3860,7 @@ async def test_composio_attachment_upload_preserves_bytes_folder_user_session_an
     if deferred:
 
         async def search_config():
-            return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False}
+            return {'defer_threshold': 0, 'always_loaded': [], 'defer_builtin_tools': False, 'list_tools': False}
 
         monkeypatch.setattr(tool_search, 'get_tool_search_config', search_config)
     base_client = _in_process_mcp_client_class(app_specs=[_DRIVE_UPLOAD_SPEC, _APP_TOOL_SPECS[-1]])
@@ -4463,13 +4452,14 @@ async def test_stream_error_or_disabled_tool_choice_never_executes_mcp_tool(app_
 @pytest_asyncio.fixture
 async def generated_file_client(app_modules, monkeypatch, tmp_path):
     from fastapi import FastAPI, HTTPException, Request
+    from open_webui.models.files import FileModel
     from open_webui.routers import files
     from open_webui.storage import provider
 
     records = {}
 
     async def insert_file(user_id, form, db=None):
-        record = files.FileModel(user_id=user_id, created_at=0, updated_at=0, **form.model_dump())
+        record = FileModel(user_id=user_id, created_at=0, updated_at=0, **form.model_dump())
         records[record.id] = record
         return record
 

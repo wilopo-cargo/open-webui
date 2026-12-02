@@ -8,7 +8,6 @@ import json
 import logging
 import mimetypes
 import os
-import random
 import re
 import sys
 import textwrap
@@ -22,6 +21,7 @@ from uuid import uuid4
 from aiocache import cached
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from open_webui.utils.machines import is_machine_ref, machine_id_of, strip_machine_prefix
 from open_webui.config import (
     CACHE_DIR,
     CODE_INTERPRETER_BLOCKED_MODULES,
@@ -47,8 +47,9 @@ from open_webui.env import (
     GLOBAL_LOG_LEVEL,
     RAG_SYSTEM_CONTEXT,
 )
-from open_webui.events import EVENTS, publish_event
+from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
@@ -98,7 +99,7 @@ from open_webui.utils.composio import (
     validate_composio_connection_arguments,
 )
 from open_webui.utils.composio_files import bind_composio_upload_tool
-from open_webui.utils.context_compaction import apply_summary_checkpoint, compact_messages_for_request
+from open_webui.utils.context_compaction import apply_summary_checkpoint, compact_messages, split_messages
 from open_webui.utils.erp_mcp import bind_statement_reconcile_tool
 from open_webui.utils.files import (
     convert_markdown_base64_images,
@@ -112,10 +113,16 @@ from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
 )
+from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec, dumps_bytes
 from open_webui.utils.mcp.apps import MCPAppResult
 from open_webui.utils.mcp.client import MCPClient
-from open_webui.utils.memory import add_memory_context, recall_memories, review_memory_after_turn
+from open_webui.utils.memory import (
+    add_memory_context,
+    memory_context_enabled,
+    recall_memories,
+    review_memory_after_turn,
+)
 from open_webui.utils.misc import (
     add_or_update_system_message,
     add_or_update_user_message,
@@ -123,6 +130,7 @@ from open_webui.utils.misc import (
     extract_urls,
     get_content_from_message,
     get_last_assistant_message,
+    get_last_tool_result,
     get_last_user_message,
     get_last_user_message_item,
     get_message_list,
@@ -131,6 +139,8 @@ from open_webui.utils.misc import (
     get_reasoning_details,
     get_response_error_detail,
     get_system_message,
+    get_tool_results,
+    is_empty_reply,
     is_raster_image_content_type,
     is_string_allowed,
     merge_system_messages,
@@ -138,17 +148,20 @@ from open_webui.utils.misc import (
     set_last_user_message_content,
     strip_empty_content_blocks,
 )
+from open_webui.utils.models import check_model_access
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.payload import apply_params_to_form_data, apply_system_prompt_to_body
 from open_webui.utils.plugin import load_function_module_by_id
 from open_webui.utils.response import (
     convert_responses_stream_to_chat_completions,
     get_response_delta_key,
+    get_response_usage,
     handle_responses_streaming_event,
     merge_usage,
     normalize_usage,
     update_usage_snapshot,
 )
+from open_webui.utils.router_models import resolve_router_model
 from open_webui.utils.sanitize import sanitize_code
 from open_webui.utils.subscriptions import get_model_overlay
 from open_webui.utils.skills import (
@@ -164,8 +177,11 @@ from open_webui.utils.task import (
     rag_template,
     tools_function_calling_generation_template,
 )
-from open_webui.utils.tether import get_terminal_connections
-from open_webui.utils.terminals import filter_user_terminal_tools, upload_files_to_terminal
+from open_webui.utils.machines import (
+    filter_user_terminal_tools,
+    save_tool_result_to_machine,
+    upload_files_to_machine,
+)
 from open_webui.utils.tool_approval import complete_tool_call, pending_tool_calls
 from open_webui.utils.tool_permissions import (
     ToolApprovalRequired,
@@ -179,7 +195,7 @@ from open_webui.utils.tool_calling import (
     final_answer_payload,
     prepare_tool_call,
     recover_tool_calls,
-    set_tool_call_visibility,
+    set_tool_call_metadata,
     split_tool_calls,
     tool_repetition_error,
 )
@@ -191,7 +207,7 @@ from open_webui.utils.tools import (
     get_attached_knowledge,
     get_builtin_tool_spec,
     get_builtin_tools,
-    get_terminal_tools,
+    get_machine_tools,
     get_tools,
     get_updated_tool_function,
     is_file_context_enabled,
@@ -254,12 +270,17 @@ async def publish_chat_finished_event(
     request: Request, user: UserModel, metadata: dict, title: str, content: str, output: list | None = None
 ):
     chat_id = metadata.get('chat_id')
-    if getattr(request.state, 'internal', False) is True or not is_saved_chat_id(chat_id):
+    if (
+        getattr(request.state, 'internal', False) is True
+        or getattr(request.state, 'subagent', False) is True
+        or not is_saved_chat_id(chat_id)
+    ):
         return
 
     content = content or get_output_text(output)
     webui_url = await Config.get('webui.url')
-    await publish_event(
+    model = (getattr(request.app.state, 'MODELS', {}) or {}).get(metadata.get('model_id'), {})
+    event = build_event(
         request,
         EVENTS.CHAT_FINISHED,
         actor=user,
@@ -270,12 +291,26 @@ async def publish_chat_finished_event(
             'chat_id': chat_id,
             'message_id': metadata.get('message_id'),
             'model_id': metadata.get('model_id'),
+            # Machine agents and Tether models are not in the shared model list.
+            'model_name': model.get('name') or (metadata.get('model') or {}).get('name'),
             'title': title,
             'url': f'{webui_url}/c/{chat_id}' if webui_url else f'/c/{chat_id}',
             'message': content,
         },
         message=title or 'Chat finished',
     )
+    try:
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.notifications import emit_changes
+        from open_webui.utils.inbox import consume_event
+
+        async with get_async_db_context() as db:
+            recipients = await consume_event(event, db=db)
+            await db.commit()
+        await emit_changes(recipients)
+    except Exception:
+        log.exception('Chat mention notification failed for %s', chat_id)
+    await publish_event(request, event)
     event_emitter = await get_event_emitter(metadata, update_db=False)
     if event_emitter:
         folder_id = metadata.get('folder_id') or await Chats.get_chat_folder_id(chat_id, metadata.get('user_id'))
@@ -334,7 +369,7 @@ def output_id(prefix: str) -> str:
     return f'{prefix}_{uuid4().hex[:24]}'
 
 
-def build_terminal_file_tool_result(
+def build_machine_file_tool_result(
     tool_function_name: str,
     tool_function_params: dict,
     tool_result: Any,
@@ -348,14 +383,14 @@ def build_terminal_file_tool_result(
         return None
 
     tool_id = (tool or {}).get('tool_id', '')
-    terminal_id = metadata.get('terminal_id') if metadata else None
-    if isinstance(tool_id, str) and tool_id.startswith('terminal:'):
-        terminal_id = tool_id.split(':', 1)[1]
+    machine_id = metadata.get('machine_id') if metadata else None
+    if is_machine_ref(tool_id):
+        machine_id = strip_machine_prefix(tool_id)
 
     server_url = ((tool or {}).get('server') or {}).get('url')
-    terminal_selector = terminal_id or server_url
+    machine_selector = machine_id or server_url
     path = tool_result.get('path') or tool_function_params.get('path')
-    if not terminal_selector or not path:
+    if not machine_selector or not path:
         return None
     mime_type, _ = mimetypes.guess_type(path)
     mime_type = mime_type or 'application/octet-stream'
@@ -367,9 +402,9 @@ def build_terminal_file_tool_result(
         'source': 'open_terminal',
         'exists': True,
         'displayed': tool_function_params.get('inline') is True,
-        'terminal_selector': terminal_selector,
-        **({'terminal_id': terminal_id} if terminal_id else {}),
-        **({'terminal_url': server_url} if server_url and not terminal_id else {}),
+        'machine_selector': machine_selector,
+        **({'machine_id': machine_id} if machine_id else {}),
+        **({'machine_url': server_url} if server_url and not machine_id else {}),
         'session_id': metadata.get('chat_id') if metadata else None,
         'path': path,
         'full_path': tool_result.get('full_path') or path,
@@ -589,6 +624,29 @@ def get_response_completion_event_data(event: dict) -> dict:
     }
 
 
+def get_citation_ids(source: dict, source_ids: dict) -> list[int]:
+    """
+    Number a source's documents for citation and save the numbers with it.
+
+    source_ids holds the numbers the chat has used so far, so a document keeps its
+    number across turns and a new one takes the next. A number saved earlier wins:
+    it is the one the model was shown.
+    """
+    saved_ids = source.get('citation_ids')
+    saved_ids = saved_ids if isinstance(saved_ids, list) else []
+    citation_ids = []
+    for index, (_, meta) in enumerate(zip(source.get('document', []), source.get('metadata', []))):
+        source_id = meta.get('source') or source.get('source', {}).get('id') or 'N/A'
+        saved_id = saved_ids[index] if index < len(saved_ids) else None
+        if type(saved_id) is int and saved_id > 0:
+            source_ids[source_id] = saved_id
+        elif source_id not in source_ids:
+            source_ids[source_id] = max(source_ids.values(), default=0) + 1
+        citation_ids.append(source_ids[source_id])
+    source['citation_ids'] = citation_ids
+    return citation_ids
+
+
 def get_source_context(sources: list, source_ids: dict = None, include_content: bool = True) -> str:
     """
     Build <source> tag context string from citation sources.
@@ -597,10 +655,8 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
     if source_ids is None:
         source_ids = {}
     for source in sources:
-        for doc, meta in zip(source.get('document', []), source.get('metadata', [])):
-            source_id = meta.get('source') or source.get('source', {}).get('id') or 'N/A'
-            if source_id not in source_ids:
-                source_ids[source_id] = len(source_ids) + 1
+        citation_ids = get_citation_ids(source, source_ids)
+        for doc, meta, citation_id in zip(source.get('document', []), source.get('metadata', []), citation_ids):
             src_name = source.get('source', {}).get('name')
             src_type = source.get('source', {}).get('type')
             src_rid = source.get('source', {}).get('id') if src_type != 'text' else None
@@ -611,7 +667,7 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
                     continue
                 extra_attrs += f' {key}="{html.escape(str(value))}"'
             context_string += (
-                f'<source id="{source_ids[source_id]}"'
+                f'<source id="{citation_id}"'
                 + (f' name="{src_name}"' if src_name else '')
                 + (f' resource-type="{src_type}"' if src_type else '')
                 + (f' resource-id="{src_rid}"' if src_rid else '')
@@ -625,6 +681,7 @@ async def apply_source_context_to_messages(
     request: Request,
     messages: list,
     sources: list,
+    source_ids: dict,
     user_message: str,
     include_content: bool = True,
 ) -> list:
@@ -639,7 +696,7 @@ async def apply_source_context_to_messages(
     if not sources or not user_message:
         return messages
 
-    context = get_source_context(sources, include_content=include_content)
+    context = get_source_context(sources, source_ids, include_content=include_content)
 
     context = context.strip()
     if not context:
@@ -669,11 +726,12 @@ async def tool_result_with_citations(name, params, result, tool, model, source_i
     except Exception as e:
         log.exception(f'Error extracting citation source: {e}')
         return content
-    if event_emitter:
-        for source in sources:
-            await event_emitter({'type': 'source', 'data': source})
     if sources:
+        # Number the sources before they are emitted, so the saved message keeps the numbers.
         context = get_source_context(sources, source_ids, include_content=False).strip()
+        if event_emitter:
+            for source in sources:
+                await event_emitter({'type': 'source', 'data': source})
         if context:
             citation_context = await rag_template(await Config.get('rag.template'), context, user_message or '')
             # Save markers with this result so later requests replay the same prefix.
@@ -728,7 +786,6 @@ async def process_tool_result(
     tool_function_name,
     tool_result,
     tool_type,
-    direct_tool=False,
     metadata=None,
     user=None,
 ):
@@ -781,9 +838,7 @@ async def process_tool_result(
         else:
             tool_result = tool_result.body.decode('utf-8', 'replace')
 
-    elif (tool_type in EXTERNAL_TOOL_TYPES and isinstance(tool_result, tuple)) or (
-        direct_tool and isinstance(tool_result, list) and len(tool_result) == 2
-    ):
+    elif tool_type in EXTERNAL_TOOL_TYPES and isinstance(tool_result, tuple):
         tool_result, tool_response_headers = tool_result
 
         try:
@@ -927,7 +982,7 @@ async def process_tool_result(
         tool_result = {'results': tool_result}
 
     if isinstance(tool_result, dict) or isinstance(tool_result, list):
-        tool_result = json.dumps(tool_result, indent=2, ensure_ascii=False)
+        tool_result = json.dumps(tool_result, separators=(',', ':'), ensure_ascii=False)
 
     # Safety: ensure tool_result is always a string (or None) to prevent
     # downstream TypeError when concatenating (e.g. if an upstream callable
@@ -935,14 +990,26 @@ async def process_tool_result(
     if tool_result is not None and not isinstance(tool_result, str):
         if isinstance(tool_result, tuple):
             # execute_tool_server returns (data, headers); unpack the data part
-            tool_result = json.dumps(tool_result[0], indent=2, ensure_ascii=False) if len(tool_result) > 0 else ''
+            tool_result = (
+                json.dumps(tool_result[0], separators=(',', ':'), ensure_ascii=False) if len(tool_result) > 0 else ''
+            )
         else:
             tool_result = str(tool_result)
+
+    max_chars = await Config.get('tools.output_max_chars')
+    if max_chars and tool_result and len(tool_result) > max_chars:
+        note = f'Truncated: {len(tool_result)} characters, limit {max_chars}'
+        # Machine tools read the saved file, so saving their results would only copy it again.
+        if tool_type != 'terminal':
+            path = await save_tool_result_to_machine(request, user, metadata, tool_result)
+            if path:
+                note += f', full result saved to {path} on the machine'
+        tool_result = f'{tool_result[:max_chars]}\n\n[{note}]'
 
     return tool_result, tool_result_files, tool_result_embeds
 
 
-def parse_terminal_tool_result(tool_result: Any) -> dict:
+def parse_machine_tool_result(tool_result: Any) -> dict:
     try:
         result = JSONCodec.loads(tool_result)
     except (JSONCodec.JSONDecodeError, TypeError):
@@ -950,17 +1017,17 @@ def parse_terminal_tool_result(tool_result: Any) -> dict:
     return result if isinstance(result, dict) else {}
 
 
-async def terminal_event_handler(
+async def machine_event_handler(
     tool_function_name: str,
     tool_function_params: dict,
     tool_result,
     event_emitter,
 ):
-    """Emit terminal:* events for Open Terminal tools.
+    """Emit machine:* events for Open Terminal tools.
 
-    - display_file  → emits 'terminal:display_file' to open the file preview.
-    - write_file / replace_file_content → emits 'terminal:write_file' to refresh.
-    - run_command → emits 'terminal:run_command' with cwd to refresh if relevant.
+    - display_file  → emits 'machine:display_file' to open the file preview.
+    - write_file / replace_file_content → emits 'machine:write_file' to refresh.
+    - run_command → emits 'machine:run_command' with cwd to refresh if relevant.
     """
     if not event_emitter:
         return
@@ -968,7 +1035,7 @@ async def terminal_event_handler(
     if tool_function_name == 'display_file':
         if tool_function_params.get('inline') is True:
             return
-        result = parse_terminal_tool_result(tool_result)
+        result = parse_machine_tool_result(tool_result)
         # Open Terminal resolves the argument against the session cwd, so prefer its resolved path
         path = result.get('path') or tool_function_params.get('path', '')
         if not path:
@@ -980,7 +1047,7 @@ async def terminal_event_handler(
 
         await event_emitter(
             {
-                'type': f'terminal:{tool_function_name}',
+                'type': f'machine:{tool_function_name}',
                 'data': {
                     'path': path,
                     **({'page': page} if page else {}),
@@ -988,20 +1055,20 @@ async def terminal_event_handler(
             }
         )
     elif tool_function_name in ('write_file', 'replace_file_content'):
-        result = parse_terminal_tool_result(tool_result)
+        result = parse_machine_tool_result(tool_result)
         path = result.get('path') or tool_function_params.get('path', '')
         if not path:
             return
         await event_emitter(
             {
-                'type': f'terminal:{tool_function_name}',
+                'type': f'machine:{tool_function_name}',
                 'data': {'path': path},
             }
         )
     elif tool_function_name == 'run_command':
         await event_emitter(
             {
-                'type': 'terminal:run_command',
+                'type': 'machine:run_command',
                 'data': {},
             }
         )
@@ -1033,7 +1100,7 @@ async def chat_completion_tools_handler(
 
         recent_messages = messages[-4:] if len(messages) > 4 else messages
         chat_history = '\n'.join(
-            f'{message["role"].upper()}: """{get_content_from_message(message)}"""' for message in recent_messages
+            f'{message["role"].upper()}: """{get_content_from_message(message) or ""}"""' for message in recent_messages
         )
 
         prompt = f'History:\n{chat_history}\nQuery: {user_message}' if chat_history else f'Query: {user_message}'
@@ -1110,10 +1177,9 @@ async def chat_completion_tools_handler(
 
                 tool = None
                 tool_type = ''
-                direct_tool = False
 
                 try:
-                    tool_function_params, tool_result, tool, tool_type, direct_tool = await execute_tool_call(
+                    tool_function_params, tool_result, tool, tool_type = await execute_tool_call(
                         body,
                         {**metadata, 'tools': tools},
                         event_caller,
@@ -1128,13 +1194,12 @@ async def chat_completion_tools_handler(
                     tool_function_name,
                     tool_result,
                     tool_type,
-                    direct_tool,
                     metadata,
                     user,
                 )
 
                 if event_emitter:
-                    await terminal_event_handler(
+                    await machine_event_handler(
                         tool_function_name,
                         tool_function_params,
                         tool_result,
@@ -1479,7 +1544,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
         'message_id': metadata.get('message_id', None),
         **({'channel_id': chat_id.removeprefix('channel:')} if is_channel_chat else {'chat_id': chat_id}),
     }
-    terminal_metadata = {**metadata, 'terminal_id': form_data.get('terminal_id')}
+    machine_metadata = {**metadata, 'machine_id': machine_id_of(form_data)}
 
     if not is_saved_chat_id(chat_id):
         message_list = form_data.get('messages', [])
@@ -1524,11 +1589,11 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
         try:
             images = await image_edits(
                 request=request,
-                form_data=EditImageForm(**{'prompt': prompt, 'image': input_images}),
+                form_data=EditImageForm(prompt=prompt, image=input_images, model=get_requested_image_model(metadata)),
                 metadata=image_metadata,
                 user=user,
             )
-            await upload_files_to_terminal(request, user, images, terminal_metadata, extra_params)
+            await upload_files_to_machine(request, user, images, machine_metadata, extra_params)
 
             await __event_emitter__(
                 {
@@ -1553,7 +1618,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
             )
 
             system_message_content = (
-                '<context>The edited images are shown in chat. Use terminal_path with terminal tools or '
+                '<context>The edited images are shown in chat. Use machine_path with machine tools or '
                 f'display_file when available. Images: {JSONCodec.dumps(images)}</context>'
             )
         except Exception as e:
@@ -1636,11 +1701,11 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
         try:
             images = await image_generations(
                 request=request,
-                form_data=CreateImageForm(**{'prompt': prompt}),
+                form_data=CreateImageForm(prompt=prompt, model=get_requested_image_model(metadata)),
                 metadata=image_metadata,
                 user=user,
             )
-            await upload_files_to_terminal(request, user, images, terminal_metadata, extra_params)
+            await upload_files_to_machine(request, user, images, machine_metadata, extra_params)
 
             await __event_emitter__(
                 {
@@ -1665,7 +1730,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
             )
 
             system_message_content = (
-                '<context>The generated images are shown in chat. Use terminal_path with terminal tools or '
+                '<context>The generated images are shown in chat. Use machine_path with machine tools or '
                 f'display_file when available. Images: {JSONCodec.dumps(images)}</context>'
             )
         except Exception as e:
@@ -1871,10 +1936,15 @@ async def convert_url_images_to_base64(form_data, user=None):
 MESSAGE_REPLAY_KEYS = ('id', 'role', 'content', 'output', 'files', 'contextSummary', 'usage', 'model', 'meta')
 
 
-async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[dict]]:
+async def load_messages_from_db(
+    chat_id: str, message_id: str, citation_source_ids: Optional[dict] = None
+) -> Optional[list[dict]]:
     """
     Load the message chain from DB up to message_id,
     keeping only fields needed to rebuild the LLM payload.
+
+    When citation_source_ids is given, it is filled with the citation numbers
+    the chain's sources already use.
     """
     messages_map = await Chats.get_messages_map_by_chat_id(chat_id)
     if not messages_map:
@@ -1884,6 +1954,12 @@ async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[
     if not db_messages:
         return None
 
+    if citation_source_ids is not None:
+        for msg in db_messages:
+            for source in msg.get('sources') or []:
+                if isinstance(source, dict):
+                    get_citation_ids(source, citation_source_ids)
+
     for msg in db_messages:
         skills_create = (msg.get('meta') or {}).get('skills_create')
         # Replay the saved expansion unless the user edited the message.
@@ -1891,9 +1967,7 @@ async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[
             set_last_user_message_content(skills_create['expanded_text'], [msg])
 
     return [
-        {k: v for k, v in msg.items() if k in MESSAGE_REPLAY_KEYS}
-        for msg in db_messages
-        if not (msg.get('role') == 'assistant' and not msg.get('content') and not msg.get('output'))
+        {k: v for k, v in msg.items() if k in MESSAGE_REPLAY_KEYS} for msg in db_messages if not is_empty_reply(msg)
     ]
 
 
@@ -1905,6 +1979,7 @@ def get_reasoning_format(model: dict) -> str | None:
         'thinking': Ollama expects reasoning in the native thinking field.
         'think_tags': wrap reasoning in <think> tags inside content.
         'reasoning_content': llama.cpp supports reasoning_content as a top-level field.
+        'reasoning': vLLM and OpenRouter accept reasoning as a top-level field.
         None: skip reasoning (safe default for strict providers).
     """
     provider = model.get('provider', '')
@@ -1912,12 +1987,16 @@ def get_reasoning_format(model: dict) -> str | None:
         return 'thinking'
     if provider == 'llama.cpp':
         return 'reasoning_content'
+    if provider in ('vllm', 'openrouter'):
+        return 'reasoning'
     return None
 
 
 def strip_reasoning_details(output: list) -> list:
     return [
-        {key: value for key, value in item.items() if key != 'reasoning_details'} if isinstance(item, dict) else item
+        {key: value for key, value in item.items() if key not in ('reasoning_details', 'encrypted_content')}
+        if isinstance(item, dict)
+        else item
         for item in output
     ]
 
@@ -2167,34 +2246,27 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # -> Chat Code Interpreter (Form Data Update) -> (Default) Chat Tools Function Calling
     # -> Chat Files
 
-    # Arena model resolution — pick the sub-model now so all downstream
+    # Router model resolution: pick the target model now so all downstream
     # processing (knowledge, capabilities, tools, params) uses its settings
-    # instead of the empty arena wrapper.
-    if model.get('owned_by') == 'arena':
-        arena_model_ids = model.get('info', {}).get('meta', {}).get('model_ids')
-        arena_filter_mode = model.get('info', {}).get('meta', {}).get('filter_mode')
-        if arena_model_ids and arena_filter_mode == 'exclude':
-            arena_model_ids = [
-                available_model['id']
-                for available_model in models.values()
-                if available_model.get('owned_by') != 'arena' and available_model['id'] not in arena_model_ids
-            ]
-
-        if isinstance(arena_model_ids, list) and arena_model_ids:
-            selected_model_id = random.choice(arena_model_ids)
-        else:
-            arena_model_ids = [
-                available_model['id']
-                for available_model in models.values()
-                if available_model.get('owned_by') != 'arena'
-            ]
-            selected_model_id = random.choice(arena_model_ids)
-
+    # instead of the empty router wrapper.
+    if model.get('owned_by') == 'router':
+        routing_form_data = form_data
+        # Saved chats send only the system prompt; route on the stored conversation.
+        if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('user_message_id'):
+            db_messages = await load_messages_from_db(metadata['chat_id'], metadata['user_message_id'])
+            if db_messages:
+                routing_form_data = {**form_data, 'messages': db_messages}
+        selected_model_id, strategy = await resolve_router_model(model['id'], routing_form_data, user)
         selected_model = models.get(selected_model_id)
-        if selected_model:
-            model = selected_model
-            form_data['model'] = selected_model_id
-            metadata['selected_model_id'] = selected_model_id
+        if not selected_model:
+            raise HTTPException(status_code=404, detail='Model not found')
+        if user.role == 'user':
+            await check_model_access(user, selected_model)
+
+        model = selected_model
+        form_data['model'] = selected_model_id
+        metadata['selected_model_id'] = selected_model_id
+        metadata['strategy'] = strategy
 
     payload_tools = form_data.get('tools', None)  # snapshot before filters
     form_data = apply_params_to_form_data(form_data, model)
@@ -2208,7 +2280,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     chat_id = metadata.get('chat_id')
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
-    chat = await Chats.get_chat_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
     use_builtin_tools = is_note_chat or (
         bool(metadata.get('session_id'))
@@ -2220,7 +2292,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     )
 
     if is_saved_chat_id(chat_id) and user_message_id:
-        db_messages = await load_messages_from_db(chat_id, user_message_id)
+        # Earlier turns replay their <source> ids, so this turn's sources continue that numbering.
+        metadata['citation_source_ids'] = {}
+        db_messages = await load_messages_from_db(chat_id, user_message_id, metadata['citation_source_ids'])
         if db_messages:
             # Continue: frontend sends assistant_message_id when continuing
             # an existing response. Load its content so the LLM sees prior output.
@@ -2284,6 +2358,38 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     filter_functions = (
         await get_filter_functions(request, model, metadata.get('filter_ids', [])) if ENABLE_FUNCTIONS else []
     )
+    event_emitter = await get_event_emitter(metadata)
+    initial_output = []
+    # What the model is told is available, by the hidden tool that reports it; added after compaction, and only
+    # when the history the model sees does not already end with the same manifest.
+    manifests: dict[str, str] = {}
+
+    async def emit_initial_output():
+        await event_emitter({'type': 'chat:completion', 'data': {'output': initial_output}})
+
+    async def compact_history(messages: list[dict], summary_form_data: dict | None):
+        """Compact the history, shown in this response's output while it runs; only a failure stays."""
+        split = await split_messages(messages, metadata, chat_system_prompt)
+        item = None
+        # A continued reply keeps its own output, so only a new one shows the compaction.
+        if split.compacted and not metadata.get('assistant_message_id'):
+            item = {'type': 'open_webui:context_compaction', 'id': output_id('cc'), 'status': 'in_progress'}
+            initial_output.append(item)
+            await emit_initial_output()
+        try:
+            result = await compact_messages(
+                request, summary_form_data, user, split, metadata, form_data['model'], models
+            )
+        except Exception:
+            if item:
+                item['status'] = 'failed'
+                await emit_initial_output()
+            raise
+        if item:
+            initial_output.remove(item)
+            await emit_initial_output()
+        return result
+
     compaction_messages = None
     context_summary = None
     if (is_saved_chat_id(chat_id) or is_temporary_chat_id(chat_id)) and user_message_id:
@@ -2300,16 +2406,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 or pending_assistant_message is not None
                 or metadata.get('params', {}).get('function_calling') == 'legacy'
             ):
-                form_data['messages'], context_summary, _ = await compact_messages_for_request(
-                    request,
-                    None,
-                    user,
-                    form_data.get('messages', []),
-                    metadata,
-                    form_data['model'],
-                    models,
-                    chat_system_prompt,
-                )
+                form_data['messages'], context_summary, _ = await compact_history(form_data.get('messages', []), None)
                 if context_summary:
                     form_data['messages'] = add_or_update_system_message(
                         f'[CONVERSATION SUMMARY]\n{context_summary}', form_data['messages'], append=True
@@ -2356,7 +2453,6 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     form_data = await convert_url_images_to_base64(form_data, user=user)
 
-    event_emitter = await get_event_emitter(metadata)
     event_caller = await get_event_call(metadata)
 
     extra_params = {
@@ -2372,10 +2468,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     }
     # Initialize events to store additional event to be sent to the client
     # Initialize contexts and citation
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            request.state.model['id']: request.state.model,
-        }
+    from open_webui.utils.models import add_tether_model
+
+    models = await add_tether_model(request, user, form_data.get('model'), models)
 
     task_model_id = get_task_model_id(
         form_data['model'],
@@ -2482,7 +2577,6 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         except Exception as e:
             raise Exception(f'{e}')
 
-    initial_output = []
     features = form_data.pop('features', None) or {}
     extra_params['__features__'] = features
     if features:
@@ -2497,23 +2591,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     form_data['messages'],
                 )
 
-        if (
-            'memory' in features
-            and features['memory']
-            and await Config.get('memories.enable')
-            and await Config.get('memories.system_context.enable')
-        ):
-            # features is client-supplied; re-check the permission the native FC path enforces.
-            if getattr(user, 'role', None) == 'admin' or await has_permission(
-                getattr(user, 'id', ''),
-                'features.memories',
-                await Config.get('user.permissions'),
-            ):
-                if use_builtin_tools:
-                    if not metadata.get('assistant_message_id'):
-                        initial_output.extend(await preload_memory(request, form_data['messages'], user, model))
-                else:
-                    form_data = await add_memory_context(request, form_data, user, model)
+        if not use_builtin_tools and await memory_context_enabled(user, features):
+            form_data = await add_memory_context(request, form_data, user, model)
 
         if 'web_search' in features and features['web_search'] and await Config.get('web.search.enable'):
             # features is client-supplied; re-check the permission the native FC path enforces.
@@ -2565,15 +2644,16 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     form_data['messages'] = set_tool_approval_prompt(form_data['messages'])
     tool_ids = form_data.pop('tool_ids', None)
-    terminal_id = form_data.pop('terminal_id', None)
+    machine_id = form_data.pop('machine_id', None)
+    legacy_machine_id = form_data.pop('terminal_id', None)  # former name
+    machine_id = machine_id or legacy_machine_id
     if not ENABLE_TOOL_SERVERS:
-        if terminal_id or metadata.get('tool_servers'):
+        if machine_id:
             log.debug('Excluded external plugins disabled by plugin configuration')
-        terminal_id = None
-        metadata['tool_servers'] = None
+        machine_id = None
     files = form_data.pop('files', None)
     form_data.pop('folder_id', None)
-    metadata['terminal_id'] = terminal_id
+    metadata['machine_id'] = machine_id
     can_author_skills = (
         use_builtin_tools
         and (model.get('info', {}).get('meta', {}).get('builtinTools') or {}).get('skills', True)
@@ -2625,7 +2705,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if payload_tools is None and await Config.get('skills.lazy_loading.enable', False):
         activated_skill_ids = mentioned_skill_ids
     available_skills = []
-    terminal_skills = []
+    machine_skills = []
 
     model_builtin_tools = model.get('info', {}).get('meta', {}).get('builtinTools') or {}
     skill_tools_enabled = payload_tools is None and use_builtin_tools and model_builtin_tools.get('skills', True)
@@ -2633,16 +2713,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if skill_ids or (use_builtin_tools and model_builtin_tools.get('skills', True)):
         from open_webui.models.skills import Skills as SkillsModel
         from open_webui.utils.skill_files import format_skill_content, skill_overview
-        from open_webui.utils.terminals import (
-            format_terminal_skill_context,
-            format_terminal_skill_manifest_entry,
-            get_terminal_json,
-            get_terminal_skill,
+        from open_webui.utils.machines import (
+            format_machine_skill_context,
+            format_machine_skill_manifest_entry,
+            get_machine_json,
+            get_machine_skill,
         )
 
-        terminal_skill_prefix = 'terminal:'
-        db_skill_ids = [sid for sid in skill_ids if not sid.startswith(terminal_skill_prefix)]
-        terminal_skill_ids = [sid for sid in skill_ids if sid.startswith(terminal_skill_prefix)]
+        db_skill_ids = [sid for sid in skill_ids if not is_machine_ref(sid)]
+        machine_skill_ids = [sid for sid in skill_ids if is_machine_ref(sid)]
 
         if use_builtin_tools and model_builtin_tools.get('skills', True):
             accessible_skills = {s.id: s for s in await SkillsModel.get_skills(user_id=user.id)}
@@ -2702,27 +2781,27 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 )
 
         listed = (
-            await get_terminal_json(request, user, metadata, '/skills', extra_params)
-            if terminal_id or terminal_skill_ids
+            await get_machine_json(request, user, metadata, '/skills', extra_params)
+            if machine_id or machine_skill_ids
             else None
         )
 
-        listed_terminal_skills = listed if isinstance(listed, list) else []
+        listed_machine_skills = listed if isinstance(listed, list) else []
 
-        if terminal_id and use_builtin_tools and model_builtin_tools.get('skills', True):
-            terminal_skills = listed_terminal_skills
-        elif terminal_skill_ids:
-            terminal_skill_map = {skill['id']: skill for skill in listed_terminal_skills}
-            terminal_skills = [skill for sid in terminal_skill_ids if (skill := terminal_skill_map.get(sid))]
+        if machine_id and use_builtin_tools and model_builtin_tools.get('skills', True):
+            machine_skills = listed_machine_skills
+        elif machine_skill_ids:
+            machine_skill_map = {skill['id']: skill for skill in listed_machine_skills}
+            machine_skills = [skill for sid in machine_skill_ids if (skill := machine_skill_map.get(sid))]
 
-        for skill in sorted(terminal_skills, key=lambda skill: skill['id']):
+        for skill in sorted(machine_skills, key=lambda skill: skill['id']):
             sid = skill['id']
             if skill_tools_enabled:
-                skill_manifest += format_terminal_skill_manifest_entry(skill)
+                skill_manifest += format_machine_skill_manifest_entry(skill)
                 continue
             if sid in activated_skill_ids or not use_builtin_tools or not model_builtin_tools.get('skills', True):
-                skill_name = unquote(sid.removeprefix(terminal_skill_prefix))
-                loaded = await get_terminal_skill(
+                skill_name = unquote(strip_machine_prefix(sid))
+                loaded = await get_machine_skill(
                     request,
                     user.model_dump(),
                     metadata,
@@ -2733,22 +2812,18 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 )
                 if loaded:
                     form_data['messages'] = add_or_update_system_message(
-                        format_terminal_skill_context(
+                        format_machine_skill_context(
                             loaded, sid, use_builtin_tools and model_builtin_tools.get('skills', True)
                         ),
                         form_data['messages'],
                         append=True,
                     )
             else:
-                skill_manifest += format_terminal_skill_manifest_entry(skill)
+                skill_manifest += format_machine_skill_manifest_entry(skill)
 
         if skill_tools_enabled and skill_manifest:
             if not metadata.get('assistant_message_id'):
-                initial_output.extend(
-                    hidden_tool_result(
-                        'list_available_skills', f'<available_skills>\n{skill_manifest}</available_skills>'
-                    )
-                )
+                manifests['list_available_skills'] = f'<available_skills>\n{skill_manifest}</available_skills>'
         elif skill_manifest:
             form_data['messages'] = add_or_update_system_message(
                 f'<available_skills>\n{skill_manifest}</available_skills>',
@@ -2757,7 +2832,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             )
 
     # Strip only resolved skill mentions; ordinary text such as Perl's <$fh> stays intact.
-    resolved_skill_ids = {s.id for s in available_skills} | {s['id'] for s in terminal_skills}
+    resolved_skill_ids = {s.id for s in available_skills} | {s['id'] for s in machine_skills}
     chat_context['mentioned_skill_ids'] = sorted(mentioned_skill_ids & resolved_skill_ids)
     strip_skill_mentions(form_data.get('messages', []), resolved_skill_ids)
 
@@ -2765,7 +2840,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     # Supply fallback text for skill-only messages; some providers reject empty content.
     if not prompt or not prompt.strip():
-        fallback = ', '.join([s.name for s in available_skills] + [s['name'] for s in terminal_skills])
+        fallback = ', '.join([s.name for s in available_skills] + [s['name'] for s in machine_skills])
         # Attachment-only messages keep their empty text, same as on models without skills.
         if fallback and not (metadata.get('user_message') or {}).get('files'):
             set_last_user_message_content(fallback, form_data['messages'])
@@ -2785,7 +2860,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             'model_id': form_data.get('model'),
             'tool_ids': tool_ids,
             'skill_ids': skill_ids,
-            'terminal_id': terminal_id,
+            'machine_id': machine_id,
             'files': files,
             'features': features,
         }
@@ -2796,13 +2871,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # skip all server-side tool resolution and pass the caller's tools through
     # unchanged.  Sending `tools: []` explicitly opts out of builtin injection.
     if payload_tools is None:
-        # Server side tools
         tool_ids = metadata.get('tool_ids', None)
-        # Client side tools
-        direct_tool_servers = metadata.get('tool_servers', None)
-
         log.debug('tool_ids=%r', tool_ids)
-        log.debug('direct_tool_servers=%r', direct_tool_servers)
 
         tools_dict = {}
 
@@ -2982,70 +3052,42 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 await ensure_unique_tool_names(mcp_tools_dict, tools_dict)
                 tools_dict = {**tools_dict, **mcp_tools_dict}
 
-        # Resolve terminal tools if terminal_id is set (outside tool_ids check
-        # so system terminals work even when no other tools are selected)
-        terminal_capability = (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('terminal', True)
-        terminal_connection_ids = {connection.get('id') for connection in await get_terminal_connections(user)}
-        if terminal_id and terminal_capability and terminal_id in terminal_connection_ids:
+        # Resolve machine tools if machine_id is set (outside tool_ids check
+        # so system machines work even when no other tools are selected).
+        # get_machine_tools does the access check, including a shared chat's owner pick.
+        machine_capability = (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('terminal', True)
+        if machine_id and machine_capability:
             try:
-                terminal_result = await get_terminal_tools(
+                machine_result = await get_machine_tools(
                     request,
-                    terminal_id,
+                    machine_id,
                     user,
                     extra_params,
                 )
-                if isinstance(terminal_result, tuple):
-                    terminal_tools, terminal_system_prompt = terminal_result
-                else:
-                    terminal_tools = terminal_result
-                    terminal_system_prompt = None
             except Exception as e:
                 log.exception(e)
-                raise HTTPException(status_code=503, detail=f'Terminal unavailable: {e}') from e
-            if terminal_tools:
-                await ensure_unique_tool_names(terminal_tools, tools_dict)
-                tools_dict = {**tools_dict, **terminal_tools}
-            if terminal_system_prompt:
+                raise HTTPException(status_code=503, detail=f'Machine unavailable: {e}') from e
+            if isinstance(machine_result, tuple):
+                machine_tools, machine_system_prompt = machine_result
+            else:
+                machine_tools = machine_result
+                machine_system_prompt = None
+            if machine_tools:
+                await ensure_unique_tool_names(machine_tools, tools_dict)
+                tools_dict = {**tools_dict, **machine_tools}
+            if machine_system_prompt:
                 form_data['messages'] = add_or_update_system_message(
-                    terminal_system_prompt,
+                    machine_system_prompt,
                     form_data['messages'],
                     append=True,
                 )
 
-        if direct_tool_servers:
-            for tool_server in direct_tool_servers:
-                if tool_server.get('is_terminal') is True and not terminal_capability:
-                    continue
-                # Copy so the pops below keep metadata intact for sub-agents and approval resumes
-                tool_server = dict(tool_server)
-                tool_server_system_prompt = tool_server.pop('system_prompt', None)
-                if tool_server_system_prompt:
-                    form_data['messages'] = add_or_update_system_message(
-                        tool_server_system_prompt,
-                        form_data['messages'],
-                        append=True,
-                    )
+        if machine_id and machine_capability:
+            from open_webui.utils.machines import add_machine_agents_md, get_machine_agents_md
 
-                tool_specs = tool_server.pop('specs', [])
-                await ensure_unique_tool_names((tool['name'] for tool in tool_specs), tools_dict)
-
-                for tool in tool_specs:
-                    tools_dict[tool['name']] = {
-                        'spec': (
-                            get_builtin_tool_spec(display_file)
-                            if tool_server.get('is_terminal') and tool['name'] == 'display_file'
-                            else tool
-                        ),
-                        'direct': True,
-                        'server': tool_server,
-                    }
-
-        if terminal_id and terminal_capability:
-            from open_webui.utils.terminals import add_terminal_agents_md, get_terminal_agents_md
-
-            agents_md = await get_terminal_agents_md(request, user, metadata, extra_params)
+            agents_md = await get_machine_agents_md(request, user, metadata, extra_params)
             if agents_md:
-                form_data['messages'] = add_terminal_agents_md(form_data['messages'], agents_md)
+                form_data['messages'] = add_machine_agents_md(form_data['messages'], agents_md)
 
         # Inject builtin tools for native function calling based on enabled features and model capability.
         # Only inject when the request originates from the UI (identified by session_id).
@@ -3069,11 +3111,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     knowledge_tags.append(f'<knowledge {attrs}/>')
 
                 if knowledge_tags and not metadata.get('assistant_message_id'):
-                    initial_output.extend(
-                        hidden_tool_result(
-                            'list_attached_knowledge',
-                            '<attached_knowledge>\n' + '\n'.join(knowledge_tags) + '\n</attached_knowledge>',
-                        )
+                    manifests['list_attached_knowledge'] = (
+                        '<attached_knowledge>\n' + '\n'.join(knowledge_tags) + '\n</attached_knowledge>'
                     )
 
             builtin_tools = await get_builtin_tools(
@@ -3098,13 +3137,16 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             for name, tool_dict in builtin_tools.items():
                 if name not in tools_dict:
                     tools_dict[name] = tool_dict
-                elif name == 'display_file' and (
-                    tools_dict[name].get('type') == 'terminal'
-                    or tools_dict[name].get('server', {}).get('is_terminal') is True
-                ):
+                elif name == 'display_file' and tools_dict[name].get('type') == 'terminal':
                     tools_dict[name] = {**tools_dict[name], 'file_tool': tool_dict}
 
         await filter_user_terminal_tools(request, user, tools_dict, metadata, extra_params)
+
+        # Providers reject tool names over 64 characters
+        for name in [name for name in tools_dict if len(name) > 64]:
+            tool = tools_dict.pop(name)
+            name = f'{name[:55]}_{hashlib.sha256(name.encode()).hexdigest()[:8]}'
+            tools_dict[name] = {**tool, 'spec': {**tool['spec'], 'name': name}}
 
         if tools_dict:
             resolved_function_names = [
@@ -3183,7 +3225,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     # If context is not empty, insert it into the messages
     if sources and prompt:
-        form_data['messages'] = await apply_source_context_to_messages(request, form_data['messages'], sources, prompt)
+        form_data['messages'] = await apply_source_context_to_messages(
+            request,
+            form_data['messages'],
+            sources,
+            metadata.setdefault('citation_source_ids', {}),
+            prompt,
+        )
 
     # If there are citations, add them to the data_items
     sources = [
@@ -3235,20 +3283,6 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             raise Exception(f'{e}')
 
     metadata.pop('initial_output', None)
-    if skill_tools_enabled and not metadata.get('assistant_message_id'):
-        initial_output.extend(
-            await preload_skills(
-                form_data['messages'],
-                activated_skill_ids & resolved_skill_ids,
-                metadata.get('tools', {}).get('view_skill'),
-            )
-        )
-    if initial_output:
-        form_data['messages'].extend(
-            convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
-        )
-        metadata['initial_output'] = initial_output
-
     form_data = normalize_messages_for_model(form_data)
 
     if compaction_messages is not None:
@@ -3260,16 +3294,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 append=True,
             )
         try:
-            _, context_summary, compacted = await compact_messages_for_request(
-                request,
-                summary_form_data,
-                user,
-                compaction_messages,
-                metadata,
-                form_data['model'],
-                models,
-                chat_system_prompt,
-            )
+            _, context_summary, compacted = await compact_history(compaction_messages, summary_form_data)
             if compacted:
                 # Compacted messages lead the history this request was built from.
                 compacted_count = len(
@@ -3292,12 +3317,39 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             summary_content = f'[CONVERSATION SUMMARY]\n{context_summary}'
             form_data['messages'] = add_or_update_system_message(summary_content, form_data['messages'], append=True)
 
+    metadata['context_summary'] = context_summary
+
+    # Added after compaction: it can summarize away the copy the model had, and it should not summarize this turn's.
+    if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features):
+        initial_output.extend(await preload_memory(request, form_data['messages'], user, model))
+    for name, manifest in manifests.items():
+        if get_last_tool_result(form_data['messages'], name) != manifest:
+            initial_output.extend(hidden_tool_result(name, manifest))
+    if skill_tools_enabled and not metadata.get('assistant_message_id'):
+        initial_output.extend(
+            await preload_skills(
+                form_data['messages'],
+                activated_skill_ids & resolved_skill_ids,
+                metadata.get('tools', {}).get('view_skill'),
+            )
+        )
+    if initial_output:
+        form_data['messages'].extend(
+            convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
+        )
+    metadata['initial_output'] = initial_output
+
     return form_data, metadata, events, False
 
 
 async def preload_memory(request, messages: list[dict], user, model: dict) -> list[dict]:
-    """Keep automatic recall in ordinary tool history so later turns replay it unchanged."""
-    result = await recall_memories(request, messages, user, model)
+    """Keep automatic recall in ordinary tool history so later turns replay it unchanged.
+
+    Memories whose line is still in an earlier recall are left out, so each is sent again only once
+    it changes, was cut off by the character limit, or its earlier copy was compacted away.
+    """
+    sent = ''.join(f'{result}\n' for result in get_tool_results(messages, 'recall_memories'))
+    result = await recall_memories(request, messages, user, model, sent=sent)
     return hidden_tool_result('recall_memories', result) if result else []
 
 
@@ -3432,7 +3484,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         history.append(tool_call)
     tool_call['status'] = 'failed' if error else 'in_progress'
     if error:
-        return {}, error, None, None, False
+        return {}, error, None, None
     params = JSONCodec.loads(tool_call['arguments'])
     if name == 'display_file' and (
         str(params.get('path', '')).startswith('/api/v1/files/')
@@ -3440,12 +3492,11 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
     ):
         if tool.get('file_tool'):
             tool = tool['file_tool']
-        elif tool.get('type') == 'terminal' or tool.get('server', {}).get('is_terminal') is True:
+        elif tool.get('type') == 'terminal':
             tool_call['status'] = 'failed'
-            return params, 'Error: Uploaded file display is not available.', None, None, False
+            return params, 'Error: Uploaded file display is not available.', None, None
     tool_type = tool.get('type', '')
-    direct_tool = tool.get('direct', False)
-    # MCP servers validate their own arguments; Composio's bound callable validates its connection manager.
+    # MCP servers validate their own arguments; Composio validates its connection manager.
     if tool_type != 'mcp':
         allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {})
         params = {key: value for key, value in params.items() if key in allowed_params}
@@ -3470,43 +3521,26 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
             is not True
         ):
             tool_call['status'] = 'failed'
-            return params, 'Error: tool call was not approved.', tool, tool_type, direct_tool
+            return params, 'Error: tool call was not approved.', tool, tool_type
 
         tool_call['started_at'] = time.time()
         started = time.perf_counter()
         try:
-            if direct_tool:
-                if not event_caller:
-                    result = 'Error: Browser session is not connected for this direct tool.'
-                else:
-                    result = await event_caller(
-                        {
-                            'type': 'execute:tool',
-                            'data': {
-                                'id': str(uuid4()),
-                                'name': name,
-                                'params': params,
-                                'server': tool.get('server', {}),
-                                'session_id': metadata.get('session_id'),
-                            },
-                        }
-                    )
-            else:
-                function = await get_updated_tool_function(
-                    function=tool['callable'],
-                    extra_params={
-                        '__messages__': form_data.get('messages', []),
-                        '__files__': metadata.get('files') or [],
-                    },
-                )
-                result = await function(**params)
+            function = await get_updated_tool_function(
+                function=tool['callable'],
+                extra_params={
+                    '__messages__': form_data.get('messages', []),
+                    '__files__': metadata.get('files') or [],
+                },
+            )
+            result = await function(**params)
         finally:
             tool_call['ended_at'] = time.time()
             tool_call['duration'] = time.perf_counter() - started
     except Exception as e:
         result = {'error': str(e)}
     tool_call['status'] = 'failed' if _is_tool_result_error(result) else 'completed'
-    return params, result, tool, tool_type, direct_tool
+    return params, result, tool, tool_type
 
 
 async def resume_tool_calls(request, form_data, user, model, metadata, message) -> bool:
@@ -3518,7 +3552,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         return False
 
     event_emitter, event_caller = await get_event_emitter_and_caller(metadata)
-    citation_source_ids = {}
+    citation_source_ids = metadata.setdefault('citation_source_ids', {})
     get_source_context(
         message.get('sources') or metadata.get('sources', []), citation_source_ids, include_content=False
     )
@@ -3594,9 +3628,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         try:
             history = [call for call in output if call.get('type') == 'function_call']
             history = history[: next(i for i, call in enumerate(history) if call.get('call_id') == item['call_id'])]
-            params, result, tool, tool_type, direct_tool = await execute_tool_call(
-                form_data, metadata, event_caller, item, history
-            )
+            params, result, tool, tool_type = await execute_tool_call(form_data, metadata, event_caller, item, history)
             files, embeds = [], []
             if result is None and tool is None:
                 result = (
@@ -3604,13 +3636,11 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                 )
             elif tool:
                 name = item.get('name', '')
-                terminal_file_result = build_terminal_file_tool_result(name, params, result, tool, metadata)
-                if terminal_file_result:
-                    result = terminal_file_result
-                result, files, embeds = await process_tool_result(
-                    request, name, result, tool_type, direct_tool, metadata, user
-                )
-                await terminal_event_handler(name, params, result, event_emitter)
+                machine_file_result = build_machine_file_tool_result(name, params, result, tool, metadata)
+                if machine_file_result:
+                    result = machine_file_result
+                result, files, embeds = await process_tool_result(request, name, result, tool_type, metadata, user)
+                await machine_event_handler(name, params, result, event_emitter)
             content = await tool_result_with_citations(
                 item.get('name', ''),
                 params,
@@ -3728,8 +3758,7 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
                 'session_id': metadata.get('session_id'),
                 'tool_ids': metadata.get('tool_ids') or [],
                 'skill_ids': metadata.get('skill_ids') or [],
-                'terminal_id': metadata.get('terminal_id'),
-                'tool_servers': metadata.get('tool_servers'),
+                'machine_id': metadata.get('machine_id'),
                 'filter_ids': metadata.get('filter_ids') or [],
                 'features': metadata.get('features') or {},
                 'variables': metadata.get('variables') or {},
@@ -3902,6 +3931,20 @@ async def background_tasks_handler(ctx):
     if not await get_verified_user_by_id(user.id):
         return
 
+    # Messages the user sent while this reply ran are answered now; follow-ups for it would go unused.
+    if is_saved_chat_id(metadata.get('chat_id')) and await ChatMessages.has_queued_message(
+        metadata['chat_id'], metadata['message_id']
+    ):
+        from open_webui.utils.subagents import get_pending_run, process_pending_internal_messages
+
+        tasks = {key: value for key, value in (tasks or {}).items() if key != TASKS.FOLLOW_UP_GENERATION}
+        try:
+            await process_pending_internal_messages(
+                request, metadata['chat_id'], user.id, get_pending_run(metadata), reply_id=metadata['message_id']
+            )
+        except Exception:
+            log.exception('Failed to answer queued messages for chat %s', metadata['chat_id'])
+
     message = None
     messages = []
 
@@ -3951,6 +3994,7 @@ async def background_tasks_handler(ctx):
             message = {**message, 'model': form_data.get('model')}
 
     if message and 'model' in message:
+        model_id = form_data['model'] if ctx.get('model', {}).get('owned_by') == 'router' else message['model']
         if tasks and messages:
             if TASKS.FOLLOW_UP_GENERATION in tasks and tasks[TASKS.FOLLOW_UP_GENERATION]:
                 follow_up_messages = list(messages)
@@ -3967,7 +4011,7 @@ async def background_tasks_handler(ctx):
                 res = await generate_follow_ups(
                     request,
                     {
-                        'model': message['model'],
+                        'model': model_id,
                         'messages': follow_up_messages,
                         'message_id': metadata['message_id'],
                         'chat_id': metadata['chat_id'],
@@ -4033,7 +4077,7 @@ async def background_tasks_handler(ctx):
                         res = await generate_title(
                             request,
                             {
-                                'model': message['model'],
+                                'model': model_id,
                                 'messages': messages,
                                 'chat_id': metadata['chat_id'],
                             },
@@ -4096,7 +4140,7 @@ async def background_tasks_handler(ctx):
                     res = await generate_chat_tags(
                         request,
                         {
-                            'model': message['model'],
+                            'model': model_id,
                             'messages': messages,
                             'chat_id': metadata['chat_id'],
                         },
@@ -4117,7 +4161,7 @@ async def background_tasks_handler(ctx):
 
                         try:
                             tags = JSONCodec.loads(tags_string).get('tags', [])
-                            await Chats.update_chat_tags_by_id(metadata['chat_id'], tags, user)
+                            await Chats.update_chat_tags_by_id(metadata['chat_id'], tags)
 
                             await event_emitter(
                                 {
@@ -4128,7 +4172,7 @@ async def background_tasks_handler(ctx):
                         except Exception as e:
                             pass
 
-        if messages:
+        if messages and not is_temporary_chat_id(metadata.get('chat_id')):
             await review_memory_after_turn(
                 request=request,
                 user=user,
@@ -4221,7 +4265,8 @@ async def outlet_filter_handler(ctx):
                     'id': m.get('id'),
                     'role': m.get('role'),
                     'content': m.get('content') or get_output_text(m.get('output')),
-                    'info': m.get('info'),
+                    # Filters written for older versions read usage under `info`.
+                    'info': m.get('info') or ({'usage': m['usage']} if m.get('usage') else None),
                     'timestamp': m.get('timestamp'),
                     # Deepcopy so in-place filter mutations do not alias messages_map's baseline
                     **({'output': copy.deepcopy(m['output'])} if m.get('output') else {}),
@@ -4316,15 +4361,12 @@ async def non_streaming_chat_response_handler(response, ctx):
     if response_data is None:
         return response
 
-    usage = response_data.get('usage') or {}
-    timings = response_data.get('timings') or {}
-    if isinstance(usage, dict) and isinstance(timings, dict):
-        log_model_usage(
-            request,
-            user,
-            response_data.get('selected_model_id') or ctx['form_data']['model'],
-            {**usage, **timings},
-        )
+    log_model_usage(
+        request,
+        user,
+        response_data.get('selected_model_id') or ctx['form_data']['model'],
+        get_response_usage(response_data),
+    )
 
     chat_id = metadata.get('chat_id') or ''
     save_to_chat = is_saved_chat_id(chat_id)
@@ -4366,6 +4408,7 @@ async def non_streaming_chat_response_handler(response, ctx):
                     metadata['message_id'],
                     {
                         'selectedModelId': response_data['selected_model_id'],
+                        'strategy': response_data.get('strategy'),
                     },
                     touch=False,
                 )
@@ -4456,6 +4499,8 @@ async def non_streaming_chat_response_handler(response, ctx):
                         content = get_output_text(response_output)
 
                     response_output = [*(metadata.get('initial_output') or []), *response_output]
+                    from open_webui.utils.subagents import has_upcoming_reply
+
                     await event_emitter(
                         {
                             'type': 'chat:completion',
@@ -4464,6 +4509,10 @@ async def non_streaming_chat_response_handler(response, ctx):
                                 'done': True,
                                 'output': response_output,
                                 'title': title,
+                                'has_upcoming_reply': save_to_chat
+                                and await has_upcoming_reply(
+                                    request, user.id, metadata['chat_id'], metadata['message_id']
+                                ),
                             },
                         }
                     )
@@ -4948,7 +4997,7 @@ async def streaming_chat_response_handler(response, ctx):
 
             def full_output():
                 for item in output:
-                    set_tool_call_visibility(item, metadata.get('tools', {}))
+                    set_tool_call_metadata(item, metadata.get('tools', {}))
                 if is_message_continuation():
                     return [
                         *prior_output[:-1],
@@ -5171,7 +5220,7 @@ async def streaming_chat_response_handler(response, ctx):
                             response_data.get('item') or {},
                             *((response_data.get('response') or {}).get('output') or []),
                         ]:
-                            set_tool_call_visibility(item, metadata.get('tools', {}))
+                            set_tool_call_metadata(item, metadata.get('tools', {}))
                         if response_data.get('type', '').endswith('.delta'):
                             await queue_pending_delta_data(
                                 response_data,
@@ -5247,7 +5296,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 if data.get('error'):
                                     # A later finish chunk cannot make a failed generation's tools executable.
                                     finish_reason = 'failed'
-                                if 'event' in data and not getattr(request.state, 'direct', False):
+                                if 'event' in data:
                                     await event_emitter(data.get('event', {}))
 
                                 if 'selected_model_id' in data:
@@ -5258,6 +5307,7 @@ async def streaming_chat_response_handler(response, ctx):
                                             metadata['message_id'],
                                             {
                                                 'selectedModelId': form_data['model'],
+                                                'strategy': data.get('strategy'),
                                             },
                                             touch=False,
                                         )
@@ -5513,6 +5563,7 @@ async def streaming_chat_response_handler(response, ctx):
                                                 if item.get('type') == 'function_call'
                                             }
 
+                                            tool_name_changed = False
                                             for tc in response_tool_calls:
                                                 call_id = tc.get('id') or output_id('fc')
                                                 tc['id'] = call_id
@@ -5521,6 +5572,7 @@ async def streaming_chat_response_handler(response, ctx):
                                                     output_index, item = output_by_call_id[call_id]
                                                     if func.get('name', item.get('name', '')) != item.get('name'):
                                                         stream_size = 0
+                                                        tool_name_changed = True
                                                     item['name'] = func.get('name', item.get('name', ''))
                                                     item['arguments'] = func.get('arguments', item.get('arguments', ''))
                                                     item['status'] = 'in_progress'
@@ -5571,6 +5623,17 @@ async def streaming_chat_response_handler(response, ctx):
                                                             'delta': delta_arguments,
                                                         }
                                                     )
+
+                                            if tool_name_changed:
+                                                # A late tool name can select a native renderer. Flush deltas
+                                                # before the full snapshot so arguments are not appended twice.
+                                                await flush_pending_delta_data()
+                                                await event_emitter(
+                                                    {
+                                                        'type': 'chat:completion',
+                                                        'data': {'output': full_output(), 'flush': True},
+                                                    }
+                                                )
 
                                             data = None
                                             delta_type = 'tool_call'
@@ -6076,7 +6139,7 @@ async def streaming_chat_response_handler(response, ctx):
                 )
                 final_answer_requested = form_data.get('tool_choice') == 'none'
                 stop_reason = None
-                citation_source_ids = {}
+                citation_source_ids = metadata.setdefault('citation_source_ids', {})
                 get_source_context(
                     (message or {}).get('sources') or metadata.get('sources', []),
                     citation_source_ids,
@@ -6309,9 +6372,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 )
                             except ToolApprovalRequired:
                                 break
-                        tool_function_params, tool_result, tool, tool_type, direct_tool = tool_results[
-                            tool_call['call_id']
-                        ]
+                        tool_function_params, tool_result, tool, tool_type = tool_results[tool_call['call_id']]
                         if tool_result is None:
                             results.append(
                                 {
@@ -6324,27 +6385,26 @@ async def streaming_chat_response_handler(response, ctx):
                             )
                             continue
 
-                        terminal_file_result = build_terminal_file_tool_result(
+                        machine_file_result = build_machine_file_tool_result(
                             tool_function_name,
                             tool_function_params,
                             tool_result,
                             tool,
                             metadata,
                         )
-                        if terminal_file_result:
-                            tool_result = terminal_file_result
+                        if machine_file_result:
+                            tool_result = machine_file_result
 
                         tool_result, tool_result_files, tool_result_embeds = await process_tool_result(
                             request,
                             tool_function_name,
                             tool_result,
                             tool_type,
-                            direct_tool,
                             metadata,
                             user,
                         )
 
-                        await terminal_event_handler(
+                        await machine_event_handler(
                             tool_function_name,
                             tool_function_params,
                             tool_result,
@@ -6417,6 +6477,14 @@ async def streaming_chat_response_handler(response, ctx):
                     if final_answer_requested and not auto_join:
                         await emit_message_error(round_error or 'The provider requested tools after tool use stopped.')
                         break
+                    # The user sent a message meanwhile: stop here, and it is answered next with these results.
+                    if (
+                        not auto_join
+                        and not parallel_tasks
+                        and is_saved_chat_id(metadata.get('chat_id'))
+                        and await ChatMessages.has_queued_message(metadata['chat_id'], metadata['message_id'])
+                    ):
+                        break
 
                     try:
                         new_form_data = {
@@ -6431,10 +6499,7 @@ async def streaming_chat_response_handler(response, ctx):
                         replay_parallel_history = replay_parallel_history or bool(parallel_tasks) or auto_join
                         if ENABLE_RESPONSES_API_STATEFUL and last_response_id and not replay_parallel_history:
                             used_stateful_round = True
-                            system_message = get_system_message(form_data['messages'])
-                            new_form_data['messages'] = (
-                                [system_message] if system_message else []
-                            ) + convert_output_to_messages(
+                            new_form_data['messages'] = convert_output_to_messages(
                                 strip_tool_images(output, model), raw=True, reasoning_format=get_reasoning_format(model)
                             )
                             new_form_data['previous_response_id'] = last_response_id
@@ -6501,6 +6566,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 return request_messages
 
                             new_form_data['messages'] = get_request_messages(messages)
+                            item = None
                             try:
                                 user_messages = [
                                     (message, message.get('content'))
@@ -6521,11 +6587,20 @@ async def streaming_chat_response_handler(response, ctx):
                                         set_last_user_message_content(
                                             metadata.get('base_user_prompt') or user_message, [message]
                                         )
-                                    messages, context_summary, compacted = await compact_messages_for_request(
+                                    split = await split_messages(messages, metadata)
+                                    if split.compacted:
+                                        item = {
+                                            'type': 'open_webui:context_compaction',
+                                            'id': output_id('cc'),
+                                            'status': 'in_progress',
+                                        }
+                                        output.append(item)
+                                        await emit_output()
+                                    messages, context_summary, compacted = await compact_messages(
                                         request,
                                         summary_form_data,
                                         user,
-                                        messages,
+                                        split,
                                         metadata,
                                         form_data['model'],
                                         models,
@@ -6546,20 +6621,21 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                     messages[checkpoint] = {**messages[checkpoint], 'contextSummary': context_summary}
                                     new_form_data['messages'] = get_request_messages(messages)
-                                    output.append(
-                                        {
-                                            'type': 'open_webui:context_compaction',
-                                            'id': output_id('cc'),
-                                            'call_id': next(
-                                                message['tool_calls'][0]['id']
-                                                for message in messages
-                                                if message.get('tool_calls')
-                                            ),
-                                            'summary': context_summary,
-                                        }
+                                    # The progress item becomes the checkpoint later turns resume from.
+                                    item.update(
+                                        status='completed',
+                                        call_id=next(
+                                            message['tool_calls'][0]['id']
+                                            for message in messages
+                                            if message.get('tool_calls')
+                                        ),
+                                        summary=context_summary,
                                     )
                                     await emit_output()
                             except Exception:
+                                if item:
+                                    item['status'] = 'failed'
+                                    await emit_output()
                                 log.exception('Tool loop context compaction failed; keeping the current context')
 
                         new_form_data = await convert_url_images_to_base64(new_form_data, user=user)
@@ -6863,6 +6939,12 @@ async def streaming_chat_response_handler(response, ctx):
                     current_output,
                 )
 
+                from open_webui.utils.subagents import has_upcoming_reply
+
+                # The page shows no notification until the last reply.
+                data['has_upcoming_reply'] = save_to_chat and await has_upcoming_reply(
+                    request, user.id, metadata['chat_id'], metadata['message_id']
+                )
                 await event_emitter(
                     {
                         'type': 'chat:completion',
@@ -6915,6 +6997,7 @@ async def streaming_chat_response_handler(response, ctx):
                             {
                                 'done': True,
                                 'output': cancelled_output,
+                                **({'usage': {**usage, 'incomplete': True}} if usage else {}),
                             },
                         )
                     await clear_response_stream(request.app.state.redis, response_stream_task_id)
@@ -6992,10 +7075,7 @@ async def streaming_chat_response_handler(response, ctx):
                                         payload = (
                                             event.get('response') if isinstance(event.get('response'), dict) else event
                                         )
-                                        usage = payload.get('usage') or {}
-                                        timings = payload.get('timings') or {}
-                                        if isinstance(usage, dict) and isinstance(timings, dict) and (usage or timings):
-                                            current_usage = {**usage, **timings}
+                                        current_usage = get_response_usage(payload) or current_usage
                                     if filter_functions:
                                         event, _ = await process_filter_functions(
                                             request=request,

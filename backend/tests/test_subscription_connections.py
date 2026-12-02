@@ -438,7 +438,7 @@ async def _check():
 
             # Automations resolve real owner-only overlays, not the shared registry.
             await Config.upsert({'web.search.enable': True, 'image_generation.enable': True})
-            inherited = {'tool_ids': ['attached-tool'], 'filter_ids': ['attached-filter'], 'terminal_id': 'attached-terminal'}
+            inherited = {'tool_ids': ['attached-tool'], 'filter_ids': ['attached-filter'], 'machine_id': 'attached-terminal'}
             expected = {**inherited, 'features': {'web_search': True}}
             alice_request, bob_request = request_for('alice'), request_for('bob')
             assert await _resolve_model_defaults(alice_request, users['alice'], 'preset-local') == expected
