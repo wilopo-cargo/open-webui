@@ -106,6 +106,7 @@ from open_webui.tools.builtin import (
     grep_skill_files,
     create_skill,
     update_skill_files,
+    wait_for_subagents,
     write_note,
 )
 from open_webui.utils.access_control import has_access, has_connection_access, has_permission
@@ -861,6 +862,8 @@ async def get_builtin_tools(
         and not is_temporary_chat_id(metadata.get('chat_id'))
     ):
         builtin_functions.extend([delegate_task, timer])
+        if extra_params.get('__parallel_subagents__'):
+            builtin_functions.append(wait_for_subagents)
 
     # Add memory tools when memory is enabled and the model allows this builtin category.
     if (
@@ -1019,6 +1022,10 @@ async def get_builtin_tools(
                 properties.pop('background', None)
                 if isinstance(parameters.get('required'), list):
                     parameters['required'] = [name for name in parameters['required'] if name != 'background']
+            if not extra_params.get('__parallel_subagents__'):
+                properties.pop('parallel', None)
+                if isinstance(parameters.get('required'), list):
+                    parameters['required'] = [name for name in parameters['required'] if name != 'parallel']
 
             subagent_models = await get_subagent_models(request, UserModel(**user), model) if user else []
             if subagent_models:

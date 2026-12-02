@@ -3082,6 +3082,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     **extra_params,
                     '__event_emitter__': event_emitter,
                     '__skill_ids__': sorted(resolved_skill_ids),
+                    '__parallel_subagents__': bool(
+                        form_data.get('stream')
+                        and event_emitter
+                        and is_saved_chat_id(metadata.get('chat_id'))
+                        and metadata.get('params', {}).get('function_calling') != 'legacy'
+                        and metadata.get('params', {}).get('tool_approval_mode', 'full') == 'full'
+                    ),
                 },
                 features,
                 model,
@@ -4567,6 +4574,17 @@ async def streaming_chat_response_handler(response, ctx):
             tag_scan_positions = {}
             tag_boundary_positions = {}
             response_stream_task_id = metadata.get('task_id') or metadata.get('message_id')
+            from open_webui.utils.subagents import collect_parallel_subagents, parallel_subagents
+
+            parallel_tasks = {}
+            parallel_enabled = (
+                metadata.get('tools', {}).get('wait_for_subagents', {}).get('tool_id') == 'builtin:wait_for_subagents'
+            )
+            holding_draft = False
+
+            async def event_emitter(event):
+                if not holding_draft:
+                    await ctx['event_emitter'](event)
 
             def tag_output_handler(content_type, tags, output):
                 """
@@ -4949,6 +4967,8 @@ async def streaming_chat_response_handler(response, ctx):
 
             async def save_current_response_stream():
                 nonlocal stream_size, snapshot_size
+                if holding_draft:
+                    return
                 stream_size = snapshot_size = await save_response_stream(
                     request.app.state.redis,
                     response_stream_task_id,
@@ -4959,7 +4979,7 @@ async def streaming_chat_response_handler(response, ctx):
 
             async def save_response_delta(delta):
                 nonlocal stream_size
-                if not stream_size or not request.app.state.redis:
+                if holding_draft or not stream_size or not request.app.state.redis:
                     return
                 # Code blocks write to `code`, not the event's text field.
                 if not isinstance(delta.get('delta'), str) or any(
@@ -5031,6 +5051,7 @@ async def streaming_chat_response_handler(response, ctx):
                 else:
                     reasoning_tags = DEFAULT_REASONING_TAGS
 
+            parallel_context = parallel_subagents.set(parallel_tasks if parallel_enabled else None)
             try:
                 # deltas of a continued reply assume the client already holds the prior output
                 if prior_output:
@@ -6040,6 +6061,7 @@ async def streaming_chat_response_handler(response, ctx):
                     return normalize_usage(current_usage)
 
                 output_start = len(prior_output)
+                turn_output_start = output_start
                 try:
                     current_usage = await stream_body_handler(response, form_data)
                 finally:
@@ -6062,6 +6084,8 @@ async def streaming_chat_response_handler(response, ctx):
                 )
                 user_message = get_last_user_message(form_data['messages'])
                 messages = list(form_data['messages'])
+                replay_parallel_history = False
+                used_stateful_round = False
 
                 async def emit_output():
                     await save_current_response_stream()
@@ -6100,13 +6124,34 @@ async def streaming_chat_response_handler(response, ctx):
                             }
                         )
 
-                while tool_calls:
+                while tool_calls or parallel_tasks:
+                    tools = metadata.get('tools', {})
+                    calls = split_tool_call_batches(tool_calls.pop(0), tools) if tool_calls else []
+                    resolved_calls = [
+                        (call, call.get('execution_error') or resolve_tool_call(call, tools)) for call in calls
+                    ]
+                    # A draft is not a final answer while required workers are outstanding.
+                    # Join before a saved-chat question, which would otherwise close this turn.
+                    auto_join = bool(parallel_tasks) and (
+                        not resolved_calls
+                        or final_answer_requested
+                        or any(
+                            not error and call.get('function', {}).get('name') == 'ask_user'
+                            for call, error in resolved_calls
+                        )
+                    )
+                    if auto_join:
+                        tool_calls.clear()
+                        resolved_calls = []
+                        result = await collect_parallel_subagents(parallel_tasks)
+                        output[:] = hidden_tool_result('wait_for_subagents', result)
+
                     round_error = stop_reason
                     if max_tool_call_iterations is not None and tool_call_iterations >= max_tool_call_iterations:
                         round_error = 'Tool-call iteration limit reached.'
                     if final_answer_requested:
                         round_error = round_error or 'Tool calls are disabled for this response.'
-                    if not round_error:
+                    if resolved_calls and not round_error:
                         tool_call_iterations += 1
 
                     # Resolve dispatch before approvals and special handling such as ask_user.
@@ -6114,10 +6159,7 @@ async def streaming_chat_response_handler(response, ctx):
                     output_by_call_id = {
                         item.get('call_id'): item for item in output if item.get('type') == 'function_call'
                     }
-                    for tool_call in split_tool_call_batches(tool_calls.pop(0), metadata.get('tools', {})):
-                        error = tool_call.get('execution_error') or resolve_tool_call(
-                            tool_call, metadata.get('tools', {})
-                        )
+                    for tool_call, error in resolved_calls:
                         call_id = tool_call.get('id') or output_id('fc')
                         tool_call['id'] = call_id
                         function = tool_call.get('function', {})
@@ -6227,23 +6269,35 @@ async def streaming_chat_response_handler(response, ctx):
                     response_tool_calls = [output_by_call_id[call['id']] for call in response_tool_calls]
                     tool_results = {}
                     if tool_approval_mode != 'auto':
-                        delegate_calls = [call for call in response_tool_calls if call.get('name') == 'delegate_task']
+                        parallel_calls = []
+                        delegate_calls = []
+                        for call in response_tool_calls:
+                            if call.get('name') == 'delegate_task':
+                                if parallel_enabled and JSONCodec.loads(call['arguments']).get('parallel') is True:
+                                    parallel_calls.append(call)
+                                else:
+                                    delegate_calls.append(call)
+
+                        async def run_delegations(calls):
+                            tool_results.update(
+                                zip(
+                                    (call['call_id'] for call in calls),
+                                    await asyncio.gather(
+                                        *(
+                                            execute_tool_call(form_data, metadata, event_caller, call, tool_history)
+                                            for call in calls
+                                        )
+                                    ),
+                                )
+                            )
+
+                        await run_delegations(parallel_calls)
                         for tool_call in response_tool_calls:
                             if tool_call.get('name') != 'delegate_task':
                                 tool_results[tool_call['call_id']] = await execute_tool_call(
                                     form_data, metadata, event_caller, tool_call, tool_history
                                 )
-                        tool_results.update(
-                            zip(
-                                [tool_call['call_id'] for tool_call in delegate_calls],
-                                await asyncio.gather(
-                                    *(
-                                        execute_tool_call(form_data, metadata, event_caller, tool_call, tool_history)
-                                        for tool_call in delegate_calls
-                                    )
-                                ),
-                            )
-                        )
+                        await run_delegations(delegate_calls)
 
                     for tool_call in response_tool_calls:
                         tool_call_id = tool_call['call_id']
@@ -6360,7 +6414,7 @@ async def streaming_chat_response_handler(response, ctx):
                         return
 
                     await emit_output()
-                    if final_answer_requested:
+                    if final_answer_requested and not auto_join:
                         await emit_message_error(round_error or 'The provider requested tools after tool use stopped.')
                         break
 
@@ -6371,7 +6425,12 @@ async def streaming_chat_response_handler(response, ctx):
                             'metadata': metadata,
                         }
 
-                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id:
+                        # Synthetic joins have no provider-issued call ID. After dispatch, replay tool
+                        # history rather than linking to upstream state that may include discarded drafts.
+                        restart_history = bool(parallel_tasks) and not replay_parallel_history and used_stateful_round
+                        replay_parallel_history = replay_parallel_history or bool(parallel_tasks) or auto_join
+                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id and not replay_parallel_history:
+                            used_stateful_round = True
                             system_message = get_system_message(form_data['messages'])
                             new_form_data['messages'] = (
                                 [system_message] if system_message else []
@@ -6380,8 +6439,11 @@ async def streaming_chat_response_handler(response, ctx):
                             )
                             new_form_data['previous_response_id'] = last_response_id
                         else:
+                            if replay_parallel_history:
+                                new_form_data.pop('previous_response_id', None)
+                            round_output = [*prior_output[turn_output_start:], *output] if restart_history else output
                             tool_messages = convert_output_to_messages(
-                                strip_tool_images(output, model),
+                                strip_tool_images(round_output, model),
                                 raw=True,
                                 reasoning_format=get_reasoning_format(model),
                                 flatten_tool_images=True,
@@ -6542,20 +6604,34 @@ async def streaming_chat_response_handler(response, ctx):
                                     prior_output.pop()
                             output = []
                             output_start = len(prior_output)
+                            holding_draft = bool(parallel_tasks)
+                            content_start = len(content_parts)
                             try:
                                 current_usage = await stream_body_handler(res, new_form_data)
                             finally:
+                                if holding_draft:
+                                    output[:] = [item for item in output if item.get('type') != 'message']
+                                    del content_parts[content_start:]
+                                    holding_draft = False
                                 log_model_usage(request, user, form_data['model'], current_usage)
                         elif getattr(res, 'status_code', 200) >= 400:
                             await emit_message_error(get_message_error_content(get_response_error_detail(res)))
                             break
                         else:
+                            if parallel_tasks:
+                                await emit_message_error(
+                                    'The parent response stopped before it could use the sub-agent results.'
+                                )
                             break
                     except Exception as e:
                         error_content = get_message_error_content(e)
                         log.exception('Tool-call continuation failed: %s', error_content)
                         await emit_message_error(error_content)
                         break
+
+                if parallel_tasks:
+                    result = await collect_parallel_subagents(parallel_tasks)
+                    output.extend(hidden_tool_result('wait_for_subagents', result))
 
                 if DETECT_CODE_INTERPRETER:
                     MAX_RETRIES = 5
@@ -6848,6 +6924,14 @@ async def streaming_chat_response_handler(response, ctx):
                 except (asyncio.CancelledError, Exception):
                     pass
                 raise  # re-raise CancelledError for proper propagation
+            finally:
+                if parallel_tasks:
+                    children = [child for _, child in parallel_tasks.values()]
+                    for child in children:
+                        if not child.done():
+                            child.cancel()
+                    await asyncio.gather(*children, return_exceptions=True)
+                parallel_subagents.reset(parallel_context)
 
             if response.background is not None:
                 await response.background()

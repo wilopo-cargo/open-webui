@@ -4,6 +4,7 @@ import asyncio
 import copy
 import time
 import weakref
+from contextvars import ContextVar
 from datetime import timedelta
 from uuid import uuid4
 
@@ -46,6 +47,9 @@ _background_active: set[str] = set()
 _background_lock = asyncio.Lock()
 _foreground_semaphore: asyncio.Semaphore | None = None
 _parent_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+parallel_subagents: ContextVar[dict[str, tuple[str, asyncio.Task]] | None] = ContextVar(
+    'parallel_subagents', default=None
+)
 
 
 async def get_subagent_models(request: Request, user: UserModel, model: dict) -> list[dict]:
@@ -304,6 +308,7 @@ async def delegate(
     context: str,
     background: bool,
     *,
+    parallel: bool = False,
     file_ids: list[str] | None = None,
     model_id: str | None = None,
     request: Request,
@@ -313,6 +318,10 @@ async def delegate(
     parent_message_id: str | None,
 ) -> str:
     global _foreground_semaphore
+
+    parallel_tasks = parallel_subagents.get()
+    if parallel and (background or parallel_tasks is None):
+        return 'Error: parallel delegation requires a live parent turn and cannot be detached.'
 
     task = task.strip()
     if not task:
@@ -430,7 +439,8 @@ async def delegate(
         if _foreground_semaphore is None:
             _foreground_semaphore = asyncio.Semaphore(max_concurrent)
         foreground_semaphore = _foreground_semaphore
-        await foreground_semaphore.acquire()
+        if not parallel:
+            await foreground_semaphore.acquire()
 
     mode = 'background' if background else 'foreground'
     try:
@@ -499,13 +509,17 @@ async def delegate(
         if background:
             async with _background_lock:
                 _background_active.discard(delegation_id)
-        elif foreground_semaphore:
+        elif foreground_semaphore and not parallel:
             foreground_semaphore.release()
         prefix = 'background ' if background else ''
         return f'Error: failed to create {prefix}sub-agent: {exc}'
 
     async def run_reserved() -> dict:
+        release_slot = foreground_semaphore is not None and not parallel
         try:
+            if parallel and foreground_semaphore is not None:
+                await foreground_semaphore.acquire()
+                release_slot = True
             child_request = await _build_request(request, user.id, internal=True)
             child_request.state.max_tool_call_iterations = max_iterations
             chat_context = copy.deepcopy(run.get('chat_context') or {})
@@ -593,7 +607,7 @@ async def delegate(
             if background:
                 async with _background_lock:
                     _background_active.discard(delegation_id)
-            elif foreground_semaphore:
+            elif release_slot:
                 foreground_semaphore.release()
 
     async def run_background() -> dict:
@@ -731,22 +745,29 @@ async def delegate(
         if background:
             async with _background_lock:
                 _background_active.discard(delegation_id)
-        elif foreground_semaphore:
+        elif foreground_semaphore and not parallel:
             foreground_semaphore.release()
         return f'Error: {exc}'
 
-    if background:
+    if parallel:
+        parallel_tasks[delegation_id] = (task, child_task)
+
+    if background or parallel:
         return JSONCodec.dumps(
             {
                 'status': 'dispatched',
                 'delegation_id': delegation_id,
                 'subagent_chat_id': chat_id,
-                'mode': 'background',
+                'mode': 'parallel' if parallel else 'background',
                 'task': task,
             },
             ensure_ascii=False,
         )
 
+    return await subagent_result(child_task)
+
+
+async def subagent_result(child_task: asyncio.Task) -> str:
     try:
         result = await child_task
     except asyncio.CancelledError:
@@ -762,3 +783,19 @@ async def delegate(
             return f'{error_text}\nPartial output:\n{result["summary"]}'
         return error_text
     return result.get('summary') or 'Sub-agent produced no output.'
+
+
+async def collect_parallel_subagents(tasks: dict[str, tuple[str, asyncio.Task]]) -> str:
+    if not tasks:
+        return 'No outstanding sub-agents.'
+    batch = list(tasks.items())
+    results = await asyncio.gather(*(subagent_result(child) for _, (_, child) in batch))
+    for delegation_id, _ in batch:
+        tasks.pop(delegation_id)
+    return JSONCodec.dumps(
+        [
+            {'delegation_id': delegation_id, 'task': task, 'result': result}
+            for (delegation_id, (task, _)), result in zip(batch, results)
+        ],
+        ensure_ascii=False,
+    )
