@@ -10,7 +10,6 @@ import tempfile
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
-from unittest import TestCase
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import web
@@ -92,7 +91,7 @@ async def _check():
             return web.json_response({'error': 'test-secret-must-not-escape'}, status=401)
         if case == 'redirect':
             raise web.HTTPTemporaryRedirect('/responses/must-not-send?secret=test-secret-must-not-escape')
-        if case == 'wrong-media-type':
+        if case in ('wrong-media-type', 'missing-type-json'):
             return web.json_response({'error': 'test-secret-must-not-escape'})
         response = {'id': 'resp_test', 'model': body['model'], 'created_at': 1, 'status': 'in_progress', 'output': []}
         events = [{'type': 'response.created', 'response': response}]
@@ -138,7 +137,12 @@ async def _check():
         else:
             raise AssertionError(f'Expected HTTP {status}')
 
+    async def omit_content_type(request, response):
+        if request.match_info.get('case') in ('missing-type-stream', 'missing-type-json'):
+            response.headers.pop('Content-Type', None)
+
     app = web.Application()
+    app.on_response_prepare.append(omit_content_type)
     app.router.add_post('/oauth', oauth)
     app.router.add_get('/models', models)
     app.router.add_post('/responses/{case}', provider)
@@ -221,14 +225,16 @@ async def _check():
             assert counts['retry'] == 2
             await expect_error(send('unauthorized'), 401)
             assert counts['unauthorized'] == 1
-            with TestCase().assertLogs(codex.__name__, level='WARNING') as rejected:
-                await expect_error(send('redirect'), 502)
-                await expect_error(send('wrong-media-type'), 502)
-            assert [record.getMessage() for record in rejected.records] == [
-                "Unexpected Codex Responses stream: upstream_status=307 content_type='text/plain'",
-                "Unexpected Codex Responses stream: upstream_status=200 content_type='application/json'",
-            ]
+            await expect_error(send('redirect'), 502)
+            await expect_error(send('wrong-media-type'), 502)
             assert counts['redirect'] == counts['wrong-media-type'] == 1
+            untyped = await send('missing-type-stream', {**payload, 'stream': True})
+            wire = [line async for line in untyped.body_iterator]
+            final = json.loads(wire[-2][6:])
+            assert final['choices'][0]['finish_reason'] == 'tool_calls'
+            assert final['usage']['prompt_tokens'] == usage['input_tokens']
+            assert wire[-1] == 'data: [DONE]\n\n'
+            await expect_error(send('missing-type-json'), 502)
             await expect_error(send('sse-error'), 502)
             await expect_error(send('truncated'), 502)
             assert counts['sse-error'] == counts['truncated'] == 1

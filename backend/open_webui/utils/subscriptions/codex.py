@@ -26,7 +26,6 @@ import asyncio
 import base64
 import binascii
 import io
-import logging
 import struct
 import time
 from copy import deepcopy
@@ -54,8 +53,6 @@ from open_webui.utils.session_pool import (
     stream_wrapper,
 )
 from open_webui.utils.subscriptions import _connection_token
-
-log = logging.getLogger(__name__)
 
 PROVIDER_ID = 'codex'
 CLIENT_VERSION = '0.167.1'
@@ -758,13 +755,10 @@ async def generate_chat_completion(form_data: dict, token: dict, session_id: str
         )
         if response.status >= 400:
             raise HTTPException(response.status, f'Codex request failed (HTTP {response.status}).')
-        content_type = response.headers.get('Content-Type', '')
-        if response.status != 200 or 'text/event-stream' not in content_type:
-            log.warning(
-                'Unexpected Codex Responses stream: upstream_status=%d content_type=%r',
-                response.status,
-                content_type.partition(';')[0].strip()[:100] or None,
-            )
+        content_type = response.headers.get('Content-Type')
+        # Codex can omit Content-Type on a valid stream. The parser still requires a terminal Responses event.
+        media_type = content_type.partition(';')[0].strip().lower() if content_type is not None else None
+        if response.status != 200 or media_type not in (None, 'text/event-stream'):
             raise HTTPException(502, 'Codex did not return the required Responses event stream.')
         if form_data.get('stream'):
             streaming = True
