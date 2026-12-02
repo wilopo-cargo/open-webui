@@ -360,17 +360,20 @@
 							{:else if usageByConnection[connection.id]?.usage?.status === 'available'}
 								<div class="mt-2 space-y-2">
 									{#each usageByConnection[connection.id].usage.windows as usageWindow (usageWindow.id)}
+										{@const usedPercent = Math.min(100, Math.max(0, usageWindow.used_percent))}
 										<div class="min-w-0">
 											<div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[0.6875rem]">
 												<span class="min-w-0 text-gray-600 dark:text-gray-300">{usageWindow.label}</span>
 												<span class="shrink-0 text-gray-700 dark:text-gray-200">{formatPercent(usageWindow.used_percent)}% {$i18n.t('used')}</span>
 											</div>
-											<progress
-												class="mt-1 block h-2 w-full overflow-hidden rounded-full accent-red-600 dark:accent-red-500"
-												max="100"
-												value={Math.min(100, Math.max(0, usageWindow.used_percent))}
+											<div
+												class="mt-1 h-2 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700"
+												role="progressbar"
+												aria-valuenow={usedPercent}
 												aria-label={$i18n.t('Usage for {{name}}: {{window}}', { name: connection.name, window: usageWindow.label })}
-											/>
+											>
+												<div class="h-full bg-red-600 dark:bg-red-500" style:width={`${usedPercent}%`}></div>
+											</div>
 											{#if usageWindow.resets_at !== null}
 												<p class="mt-1 break-words text-[0.625rem] text-gray-500 dark:text-gray-400">{$i18n.t('Resets')}: {formatDate(usageWindow.resets_at)}</p>
 											{/if}
