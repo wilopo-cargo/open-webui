@@ -1067,6 +1067,7 @@ async def get_builtin_tools(
                 '__files__': chat_files,
                 '__chat_id__': extra_params.get('__chat_id__'),
                 '__message_id__': extra_params.get('__message_id__'),
+                '__model__': model,
                 '__model_knowledge__': model_knowledge,
             },
             get_builtin_function_introspection(func),

@@ -58,7 +58,7 @@ from open_webui.utils.images.connections import (
 )
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.session_pool import get_session
-from open_webui.utils.subscriptions import codex, get_personal_codex_token
+from open_webui.utils.subscriptions import codex, get_codex_image_token
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -568,6 +568,8 @@ async def image_generations(
     metadata: dict | None = None,
     user=None,
     strict: bool = False,
+    *,
+    chat_model: dict | None = None,
 ):
     image_config = await get_image_config()
     if (
@@ -585,7 +587,7 @@ async def image_generations(
         set_audit_model(OPENAI_SUBSCRIPTION_IMAGE_MODEL_REF)
         if form_data.n != 1:
             raise HTTPException(status_code=400, detail='Codex generates one image per request.')
-        token = await get_personal_codex_token(user)
+        token = await get_codex_image_token(user, chat_model)
         image = await codex.generate_image(form_data.prompt, token)
         _, image_file = await upload_image(
             request,

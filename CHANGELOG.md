@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - In saved streaming chats with native tool calling and Full access, `delegate_task` can use `parallel: true` to run a sub-agent while the parent keeps working. The parent can call `wait_for_subagents`; otherwise Open WebUI collects the results before sending the final reply. Foreground and detached background delegation are unchanged.
-- **OpenAI (Subscription)** in Admin Settings → Images generates images with each user's personal Codex connection, without an API key. It uses the enabled connection with the highest priority and never falls back to a shared connection or the API-key provider. Existing generation and editing providers remain available.
+- **OpenAI (Subscription)** in Admin Settings → Images uses the selected chat model's shared Codex connection for users with access. Other requests use the user's highest-priority enabled personal Codex connection. Failed requests never switch accounts. Existing API-key generation and image editing providers are unchanged.
 - Provider-reported usage indicators for Codex and Claude subscription connections, with quota percentages, reported reset times and independent refresh controls. Account-wide usage is visible only to connection managers; unavailable or unreported data is never shown as zero usage.
 - Subscription usage bars use red to show consumed quota.
 - Personal subscription priorities apply to saved presets unless the preset is based on a shared Codex connection. A preset based on shared Codex uses that connection for users who can access both the preset and the connection. Failed requests never switch accounts.

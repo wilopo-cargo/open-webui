@@ -24,6 +24,7 @@ async def _check():
     from aiohttp.test_utils import TestServer
     from fastapi import FastAPI, HTTPException, Request
     from open_webui.internal.db import async_engine, get_async_db_context
+    from open_webui.models.access_grants import AccessGrant
     from open_webui.models.config import Config
     from open_webui.models.files import File, Files
     from open_webui.models.groups import Group, GroupMember
@@ -37,7 +38,7 @@ async def _check():
 
     async with async_engine.begin() as db:
         await db.run_sync(lambda connection: Config.metadata.create_all(
-            connection, tables=[table.__table__ for table in (Config, File, Group, GroupMember, OAuthSession)]
+            connection, tables=[table.__table__ for table in (Config, File, Group, GroupMember, OAuthSession, AccessGrant)]
         ))
 
     app = FastAPI()
@@ -108,12 +109,13 @@ async def _check():
     Image.new('RGB', (2, 3)).save(png, format='PNG')
     png_bytes = png.getvalue()
     encoded = base64.b64encode(png_bytes).decode()
+    expected_bearer = 'SECRET-rotated'
     calls = []
     mode = 'ok'
 
     async def generate(request):
         calls.append(await request.json())
-        assert request.headers['Authorization'] == 'Bearer SECRET-rotated'
+        assert request.headers['Authorization'] == f'Bearer {expected_bearer}'
         assert request.headers['ChatGPT-Account-ID'] == 'alice-account'
         assert request.headers['Accept-Encoding'] == 'identity'
         async with get_async_db_context() as db:
@@ -220,12 +222,57 @@ async def _check():
                 assert calls == [{'model': 'gpt-image-2', 'prompt': form['prompt'], 'n': 1,
                                   'quality': 'low', 'size': '1024x1024'}]
                 refresh.assert_awaited_once_with('refresh-a-winner')
+                shared_id = 'shared-admin-codex'
+                await add_connection(shared_id, owner='admin', scope='shared')
+                async with get_async_db_context() as db:
+                    row = await db.get(OAuthSession, shared_id)
+                    token = OAuthSessions._decrypt_token(row.token)
+                    token['access_token'] = 'SECRET-shared-bearer'
+                    token['connection']['name'] = 'office'
+                    token['connection']['models'] = [{'id': 'codex-image-model', 'name': 'Codex image model'}]
+                    row.token = OAuthSessions._encrypt_token(token)
+                    db.add(AccessGrant(
+                        id='grant-shared-admin-codex-alice', resource_type='subscription_connection',
+                        resource_id=shared_id, principal_type='user', principal_id='alice',
+                        permission='read', created_at=now,
+                    ))
+                    await db.commit()
+
+                [shared_chat_model] = await subscriptions.get_subscription_models(users['alice'])
+                assert shared_chat_model['subscription'] == {
+                    'connection_id': shared_id, 'provider': 'codex', 'model': 'codex-image-model',
+                    'scope': 'shared', 'priority': 0,
+                }
+                expected_bearer = 'SECRET-shared-bearer'
+                await images.image_generations(
+                    Request({'type': 'http', 'app': app}), images.CreateImageForm(**form),
+                    user=users['alice'], strict=True, chat_model=shared_chat_model,
+                )
+                assert len(calls) == 2
+                assert calls[-1] == {'model': 'gpt-image-2', 'prompt': form['prompt'], 'n': 1,
+                                     'quality': 'low', 'size': '1024x1024'}
+
+                async with get_async_db_context() as db:
+                    grant = await db.get(AccessGrant, 'grant-shared-admin-codex-alice')
+                    await db.delete(grant)
+                    await db.commit()
+                try:
+                    await images.image_generations(
+                        Request({'type': 'http', 'app': app}), images.CreateImageForm(**form),
+                        user=users['alice'], strict=True, chat_model=shared_chat_model,
+                    )
+                except HTTPException as exc:
+                    assert exc.status_code == 404
+                else:
+                    raise AssertionError('Revoked shared Codex access was not denied')
+                assert len(calls) == 2
+                expected_bearer = 'SECRET-rotated'
 
                 for mode in ('rate-limit', 'wrong-type', 'compressed', 'large', 'redirect', 'bad-base64'):
                     response = await client.post('/images/generations', json=form)
                     assert response.status_code == (429 if mode == 'rate-limit' else 502), response.text
                     assert 'SECRET' not in response.text
-                assert 'redirect' not in calls and len(calls) == 7
+                assert 'redirect' not in calls and len(calls) == 8
 
                 connection_token = subscriptions._connection_token
 
@@ -241,7 +288,7 @@ async def _check():
 
                 with patch.object(subscriptions, '_connection_token', change_scope_after_selection):
                     raced = await client.post('/images/generations', json=form)
-                assert raced.status_code == 409 and len(calls) == 7
+                assert raced.status_code == 409 and len(calls) == 8
     finally:
         await close_session()
         await async_engine.dispose()
