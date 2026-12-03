@@ -495,7 +495,7 @@
 	bind:accessGrants={grantDraft}
 	accessRoles={['read']}
 	share={true}
-	sharePublic={false}
+	sharePublic={admin && grantConnection?.provider === 'codex' && grantConnection?.scope === 'shared'}
 	shareOpen={false}
 	shareUsers={true}
 	allowGroups={true}

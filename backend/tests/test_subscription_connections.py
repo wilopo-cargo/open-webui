@@ -317,8 +317,11 @@ async def _check():
 
             assert (await client.get('/api/v1/subscriptions/')).status_code == 401
             assert (await api('POST', '/authorize', 'bob', {'provider': 'codex', 'name': 'No', 'scope': 'shared'})).status_code == 403
-            for grant in [dict(principal_type='user', principal_id='*', permission='read'),
-                          dict(principal_type='anyone', principal_id='*', permission='read'),
+            public_grant = {'principal_type': 'user', 'principal_id': '*', 'permission': 'read'}
+            assert (await api('POST', '/authorize', 'admin', {
+                'provider': 'claude', 'name': 'No', 'scope': 'shared', 'access_grants': [public_grant],
+            })).status_code == 400
+            for grant in [dict(principal_type='anyone', principal_id='*', permission='read'),
                           dict(principal_type='user', principal_id='bob', permission='write'),
                           dict(principal_type='group', principal_id='missing', permission='read')]:
                 response = await api('POST', '/authorize', 'admin', {'provider': 'codex', 'name': 'No', 'scope': 'shared', 'access_grants': [grant]})
@@ -379,6 +382,7 @@ async def _check():
             pending, code = await begin('claude', 'admin', 'shared', [{'principal_type': 'group', 'principal_id': 'team', 'permission': 'read'}])
             shared = (await finish(pending, code, 'admin')).json()
             shared_id = shared['id']
+            assert (await api('PATCH', '/' + shared_id, 'admin', {'visibility': 'public'})).status_code in (400, 422)
             shared_raw = f'subscription:{shared_id}:local-claude'
             assert [row['id'] for row in (await api('GET', '/', 'bob')).json()] == [shared_id]
             assert (await api('GET', '/', 'bob')).json()[0]['access_grants'] == []
@@ -1013,9 +1017,35 @@ async def _check():
                 response = await client.post('/test/completions', headers={'x-test-user': 'priority'},
                                              json={'model': shared_preset, 'messages': [{'role': 'user', 'content': 'hello'}]})
                 assert response.status_code == 200 and wire_authorizations[-1] == credentials[shared_codex]
+                public = await api('PATCH', '/' + shared_codex, 'admin', {'access_grants': [*readers, public_grant]})
+                assert public.status_code == 200
+                public_listing = await api('GET', '/', 'priority-no-base')
+                assert shared_codex in {row['id'] for row in public_listing.json()}
+                assert next(row for row in public_listing.json() if row['id'] == shared_codex)['can_manage'] is False
+                public_raw = f'subscription:{shared_codex}:local-codex'
+                assert (await core.resolve_subscription_model(users['priority-no-base'], public_raw))[
+                    'subscription']['connection_id'] == shared_codex
+                assert (await api('PATCH', '/' + shared_codex, 'priority-no-base', {'enabled': False})).status_code == 404
+                assert (await api('POST', '/' + shared_codex + '/models', 'priority-no-base')).status_code == 404
+                async with get_async_db_context() as db:
+                    grant = (await db.execute(select(AccessGrant).filter_by(
+                        resource_type=core.RESOURCE_TYPE, resource_id=shared_codex,
+                        principal_type='user', principal_id='*', permission='read',
+                    ))).scalars().first()
+                    assert grant is not None
+
                 await denied(selected('priority-no-preset', shared_preset), 404)
+                private = await api('PATCH', '/' + shared_codex, 'admin', {'access_grants': readers})
+                assert private.status_code == 200
+                assert (await core.resolve_subscription_model(users['priority'], public_raw))['id'] == public_raw
+                assert shared_codex not in {row['id'] for row in (await api('GET', '/', 'priority-no-base')).json()}
+                await denied(core.resolve_subscription_model(users['priority-no-base'], public_raw), 404)
                 await alter(shared_codex, enabled=False)
                 await denied(selected(model_id=shared_preset), 409)
+                assert (await api('DELETE', '/' + shared_codex, 'admin')).status_code == 200
+                assert shared_codex not in {row['id'] for row in (await api('GET', '/', 'priority-no-base')).json()}
+                await denied(core.resolve_subscription_model(users['priority-no-base'], public_raw), 404)
+                await denied(selected(model_id=shared_preset), 404)
 
             await check_priorities()
 
