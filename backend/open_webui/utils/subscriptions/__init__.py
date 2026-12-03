@@ -18,6 +18,7 @@ from open_webui.models.groups import Group, Groups
 from open_webui.models.models import Models
 from open_webui.models.oauth_sessions import OAuthSession, OAuthSessions
 from open_webui.models.users import User
+from open_webui.utils.auth import VERIFIED_USER_ROLES
 from sqlalchemy import delete, select, text
 
 PROVIDERS = ('codex', 'claude')
@@ -60,7 +61,9 @@ def _metadata(token):
 
 
 def _can_manage(row, token, user):
-    return row.user_id == user.id or (_metadata(token).get('scope') == 'shared' and user.role == 'admin')
+    if _metadata(token).get('scope') == 'shared':
+        return user.role == 'admin'
+    return row.user_id == user.id
 
 
 async def _can_use(db, row, token, user, group_ids=None):
@@ -71,29 +74,33 @@ async def _can_use(db, row, token, user, group_ids=None):
     if group_ids is None:
         group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
     grants = (await db.execute(select(AccessGrant).filter_by(resource_type=RESOURCE_TYPE, resource_id=row.id))).scalars()
-    # Deliberately do not use generic has_access: it accepts public user:* grants.
+    public_allowed = row.provider == 'subscription:codex' and user.role in VERIFIED_USER_ROLES
     return any(
         grant.permission == 'read'
-        and grant.principal_id != '*'
         and (
-            (grant.principal_type == 'user' and grant.principal_id == user.id)
-            or (grant.principal_type == 'group' and grant.principal_id in group_ids)
+            (
+                grant.principal_type == 'user'
+                and (public_allowed if grant.principal_id == '*' else grant.principal_id == user.id)
+            )
+            or (grant.principal_type == 'group' and grant.principal_id != '*' and grant.principal_id in group_ids)
         )
         for grant in grants
     )
 
 
-async def validate_grants(db, grants):
+async def validate_grants(db, grants, *, allow_public):
     normalized = []
     seen = set()
     for grant in grants:
         grant = dict(grant)
         kind, principal, permission = (grant.get(key) for key in ('principal_type', 'principal_id', 'permission'))
-        if kind not in ('user', 'group') or not principal or principal == '*' or permission != 'read':
-            raise HTTPException(400, 'Sharing requires explicit users or groups with read permission')
-        table = User if kind == 'user' else Group
-        if await db.scalar(select(table.id).filter_by(id=principal)) is None:
-            raise HTTPException(400, 'Sharing principal does not exist')
+        public = kind == 'user' and principal == '*' and allow_public
+        if kind not in ('user', 'group') or not principal or (principal == '*' and not public) or permission != 'read':
+            raise HTTPException(400, 'Sharing requires read access for a user or group, or Public for shared Codex')
+        if not public:
+            table = User if kind == 'user' else Group
+            if await db.scalar(select(table.id).filter_by(id=principal)) is None:
+                raise HTTPException(400, 'Sharing principal does not exist')
         if (kind, principal) not in seen:
             normalized.append({'principal_type': kind, 'principal_id': principal, 'permission': 'read'})
             seen.add((kind, principal))
@@ -298,7 +305,7 @@ async def authorize(user, provider, name, scope, grants):
     state = secrets.token_urlsafe(32)
     expires_at = int(time.time()) + 600
     async with _transaction() as db:
-        grants = await validate_grants(db, grants)
+        grants = await validate_grants(db, grants, allow_public=scope == 'shared' and provider == 'codex')
         await db.execute(delete(OAuthSession).filter(OAuthSession.provider.in_(PENDING_PROVIDERS), OAuthSession.expires_at <= int(time.time())))
         db.add(OAuthSession(
             id=state, user_id=user.id, provider=f'subscription-pending:{provider}',
@@ -347,7 +354,9 @@ async def complete(user, state, callback):
             raise HTTPException(400, 'Authorization state does not match')
         if token['connection']['scope'] == 'shared' and user.role != 'admin':
             raise HTTPException(403, 'Only administrators can create shared connections')
-        grants = await validate_grants(db, token['access_grants'])
+        grants = await validate_grants(
+            db, token['access_grants'], allow_public=token['connection']['scope'] == 'shared' and provider == 'codex'
+        )
         consumed = await db.execute(delete(OAuthSession).filter_by(id=state, user_id=user.id, provider=pending.provider))
         if consumed.rowcount != 1:
             raise HTTPException(400, 'Authorization expired or already used; start again')
@@ -398,7 +407,7 @@ async def update_connection(user, connection_id, changes):
         if 'access_grants' in changes:
             if connection['scope'] != 'shared':
                 raise HTTPException(400, 'Personal connections cannot be shared')
-            grants = await validate_grants(db, changes['access_grants'])
+            grants = await validate_grants(db, changes['access_grants'], allow_public=row.provider == 'subscription:codex')
             await AccessGrants.replace_access_grants(db, RESOURCE_TYPE, row.id, grants)
         for key in ('name', 'enabled', 'priority'):
             if key in changes:
