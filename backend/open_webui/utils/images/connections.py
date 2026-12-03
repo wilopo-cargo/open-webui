@@ -267,8 +267,8 @@ async def get_image_models(request: Request, user: UserModel, *, bypass_access: 
 
     models = []
     if bypass_access or settings.get(IMAGE_GENERATION_DEFAULT_MODEL_CONFIG_KEY) == OPENAI_SUBSCRIPTION_IMAGE_MODEL_REF:
-        # This provider is enabled by choosing it as the generation default. It never stores
-        # image connection credentials; generation resolves the caller's personal account.
+        # Choosing this generation default enables Codex. Credentials come from the
+        # selected shared Codex chat model or the caller's personal Codex account.
         models.append(
             {
                 'id': OPENAI_SUBSCRIPTION_IMAGE_MODEL_REF,

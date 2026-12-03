@@ -365,6 +365,7 @@ async def generate_image(
     __message_id__: str = None,
     __metadata__: dict = None,
     __event_call__: callable = None,
+    __model__: dict = None,
 ) -> str:
     """
     Generate an image based on a text prompt.
@@ -389,6 +390,7 @@ async def generate_image(
                 else None
             ),
             user=user,
+            chat_model=__model__,
         )
 
         await upload_files_to_machine(__request__, user, images, __metadata__ or {}, {'__event_call__': __event_call__})

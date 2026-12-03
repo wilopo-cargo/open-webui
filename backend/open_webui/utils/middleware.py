@@ -1704,6 +1704,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                 form_data=CreateImageForm(prompt=prompt, model=get_requested_image_model(metadata)),
                 metadata=image_metadata,
                 user=user,
+                chat_model=extra_params.get('__model__'),
             )
             await upload_files_to_machine(request, user, images, machine_metadata, extra_params)
 

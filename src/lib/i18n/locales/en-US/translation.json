@@ -3740,7 +3740,7 @@
 	"settings.admin.images.imageEdit.label": "Image Edit",
 	"settings.admin.images.imageGeneration.description": "Allow users to generate images from prompts.",
 	"settings.admin.images.imageGeneration.label": "Image Generation",
-	"settings.admin.images.imageGenerationSubscription.description": "Connect Codex in Settings → Connections to use each user's personal ChatGPT subscription for image generation. No API key is used.",
+	"settings.admin.images.imageGenerationSubscription.description": "Chats using a shared Codex model generate images with that connection. Other requests use your personal Codex account from Settings → Connections. No API key is needed.",
 	"settings.admin.images.imageGenerationSubscription.label": "OpenAI (Subscription)",
 	"settings.admin.images.imagePromptGeneration.label": "Image Prompt Generation",
 	"settings.admin.images.imagePromptGeneration.legacyDescription": "Only for models using legacy function calling: rewrites the chat into an image prompt. With native function calling, the model writes the prompt itself.",

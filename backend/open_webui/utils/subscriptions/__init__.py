@@ -206,12 +206,18 @@ async def _valid_token(db, row, token):
     return token
 
 
-async def _connection_token(connection_id, user, *, manage=False, require_enabled=True, raw_id=None, personal_provider=None):
+async def _connection_token(
+    connection_id, user, *, manage=False, require_enabled=True, raw_id=None, personal_provider=None, shared_provider=None
+):
     async def refresh_and_commit():
         async with _locked_connection(connection_id, user, manage=manage, require_enabled=require_enabled) as (db, row, token):
             provider = row.provider.split(':', 1)[1]
             if personal_provider is not None and (
                 provider != personal_provider or row.user_id != user.id or _metadata(token).get('scope') != 'personal'
+            ):
+                raise HTTPException(404, 'Subscription connection not found')
+            if shared_provider is not None and (
+                provider != shared_provider or _metadata(token).get('scope') != 'shared'
             ):
                 raise HTTPException(404, 'Subscription connection not found')
             if raw_id is not None:
@@ -265,6 +271,20 @@ async def get_personal_codex_token(user):
         if exc.status_code in (404, 409):
             raise HTTPException(409, missing) from None
         raise
+    return token
+
+
+async def get_codex_image_token(user, chat_model: dict | None = None):
+    selected = (chat_model or {}).get('subscription') or {}
+    if selected.get('provider') != 'codex' or selected.get('scope') != 'shared':
+        return await get_personal_codex_token(user)
+
+    # Recheck the selected preset and connection before spending shared quota.
+    resolved = await assert_model_access(user, chat_model['id'])
+    current = (resolved or {}).get('subscription') or {}
+    if any(current.get(key) != selected.get(key) for key in ('provider', 'scope', 'connection_id', 'model')):
+        raise HTTPException(409, 'The shared Codex model changed. Reselect it and try again.')
+    _, token = await _connection_token(current['connection_id'], user, raw_id=current['model'], shared_provider='codex')
     return token
 
 
