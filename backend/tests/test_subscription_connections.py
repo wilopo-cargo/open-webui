@@ -1000,20 +1000,25 @@ async def _check():
                 assert (await selected())['subscription']['connection_id'] == first  # A later independent request may choose anew.
 
                 shared_codex = await connect('codex', owner='admin', scope='shared', grants=readers)
+                shared_base = f'subscription:{shared_codex}:local-codex'
                 personal_codex = await connect('codex')
                 await alter(personal_codex, priority=0)
                 shared_preset = 'team-codex'
                 async with get_async_db_context() as db:
+                    db.add(Model(id=shared_base, user_id='admin', base_model_id=None,
+                                 name='Office Codex', is_active=True, meta={}, params={},
+                                 created_at=0, updated_at=0))
                     db.add(Model(id=shared_preset, user_id='admin',
-                                 base_model_id=f'subscription:{shared_codex}:local-codex',
+                                 base_model_id=shared_base,
                                  name='Team Codex', is_active=True, meta={}, params={},
                                  created_at=0, updated_at=0))
                     await AccessGrants.replace_access_grants(db, 'model', shared_preset, readers[:1])
                     await db.commit()
                 assert (await selected(model_id=shared_preset))['subscription']['connection_id'] == shared_codex
-                assert (await core.get_model_overlay(request_for('priority'), users['priority']))[
-                    shared_preset
-                ]['subscription']['connection_id'] == shared_codex
+                overlay = await core.get_model_overlay(request_for('priority'), users['priority'])
+                assert overlay[shared_base]['name'] == 'Office Codex' and not overlay[shared_base]['preset']
+                assert overlay[shared_preset]['preset']
+                assert overlay[shared_preset]['subscription']['connection_id'] == shared_codex
                 response = await client.post('/test/completions', headers={'x-test-user': 'priority'},
                                              json={'model': shared_preset, 'messages': [{'role': 'user', 'content': 'hello'}]})
                 assert response.status_code == 200 and wire_authorizations[-1] == credentials[shared_codex]

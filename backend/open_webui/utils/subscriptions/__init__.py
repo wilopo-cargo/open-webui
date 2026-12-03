@@ -582,7 +582,7 @@ async def get_model_overlay(request, user):
         except HTTPException:
             continue
         value = copy.deepcopy(base)
-        value.update(id=info.id, name=info.name, preset=True, info=info.model_dump())
+        value.update(id=info.id, name=info.name, preset=model_id != base_id, info=info.model_dump())
         provider_capabilities = base['info']['meta']['capabilities']
         value['info']['meta'] = {**(value['info'].get('meta') or {}), 'capabilities': {**((value['info'].get('meta') or {}).get('capabilities') or {}), **provider_capabilities}}
         value['info']['params'] = public_model_params(info.params.model_dump())

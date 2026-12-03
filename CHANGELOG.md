@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Show configured subscription base models in the model editor's base model picker. Actual presets remain excluded.
 - Accept valid Codex Responses streams when the upstream omits `Content-Type`. Explicit non-SSE media types and incomplete streams are still rejected.
 - Keep the mobile chat composer within the visible viewport when the keyboard reduces only the visual viewport.
 - Link directly to original cited source pages, including URLs found in later chunks of a grouped citation, and to saved code-interpreter downloads.
