@@ -45,6 +45,7 @@
 		regenerateAutomationToken,
 		getAutomationHookUrl,
 		getRunVariables,
+		type AutomationData,
 		type AutomationForm,
 		type AutomationResponse,
 		type AutomationRunModel
@@ -64,8 +65,10 @@
 	import ScheduleDropdown from '$lib/components/automations/ScheduleDropdown.svelte';
 	import ModelDropdown from '$lib/components/automations/ModelDropdown.svelte';
 	import DestinationDropdown from '$lib/components/automations/DestinationDropdown.svelte';
+	import GoalSettings from '$lib/components/automations/GoalSettings.svelte';
 	import MachineDropdown from '$lib/components/automations/MachineDropdown.svelte';
 	import Check from '$lib/components/icons/Check.svelte';
+	import Minus from '$lib/components/icons/Minus.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
 	import DropdownMenu from '$lib/components/common/DropdownMenu.svelte';
@@ -134,6 +137,8 @@
 	let savedRrule = '';
 	let webhookEnabled = false;
 	let webhookAllowGet = false;
+	let goal: AutomationData['goal'] = null;
+	let goalError = '';
 	$: allowWebhook = !!$config?.features?.enable_automation_webhooks;
 	$: hookUrl = getAutomationHookUrl(automation);
 	let saving = false;
@@ -152,6 +157,7 @@
 		machineCwd = automationMachineOf(source.data)?.cwd ?? '';
 		webhookEnabled = !!source.data.webhook;
 		webhookAllowGet = !!source.data.webhook?.allow_get;
+		goal = source.data.goal ? { ...source.data.goal } : null;
 		await tick();
 		scheduleDropdown?.parseRrule(source.data.rrule);
 		savedRrule = scheduleDropdown?.buildRrule?.() ?? source.data.rrule;
@@ -173,6 +179,9 @@
 			machineServerId !== (automationMachineOf(automation.data)?.server_id ?? '') ||
 			machineCwd.trim() !== (automationMachineOf(automation.data)?.cwd ?? '') ||
 			rruleNow(scheduleTick) !== savedRrule ||
+			(canEdit &&
+				(goal?.criteria.trim() !== automation.data.goal?.criteria ||
+					goal?.max_turns !== automation.data.goal?.max_turns)) ||
 			webhookEnabled !== !!automation.data.webhook ||
 			(webhookEnabled && webhookAllowGet !== !!automation.data.webhook?.allow_get));
 
@@ -202,6 +211,10 @@
 			toast.error($i18n.t('Name, prompt, and model are required'));
 			return;
 		}
+		if (canEdit && goalError) {
+			toast.error(goalError);
+			return;
+		}
 		if (target_type === 'channel' && !channel_id) {
 			toast.error($i18n.t('Channel is required'));
 			return;
@@ -222,6 +235,9 @@
 					// An untouched schedule keeps its stored start date.
 					rrule: rrule === savedRrule ? automation.data.rrule : rrule,
 					webhook: webhookEnabled ? { allow_get: webhookAllowGet } : null,
+					goal: canEdit
+						? goal && { ...goal, criteria: goal.criteria.trim() }
+						: automation.data.goal,
 					machine: machineServerId
 						? { server_id: machineServerId, cwd: machineCwd.trim() || undefined }
 						: undefined,
@@ -728,6 +744,17 @@
 					</div>
 				</div>
 
+				{#if canEdit || goal}
+					<div class="px-2">
+						<GoalSettings
+							bind:goal
+							bind:error={goalError}
+							supported={target_type === 'chat' && start_new}
+							readonly={!canEdit}
+						/>
+					</div>
+				{/if}
+
 				<div class={rowClass}>
 					<span class={labelClass}
 						><Icon name="terminal" size={12} class="shrink-0" />{$i18n.t('Machine')}</span
@@ -830,6 +857,8 @@
 					<div class="flex px-2 py-3"><Spinner className="size-3.5" /></div>
 				{/if}
 				{#each visibleRuns as run (run.id)}
+					{@const incompleteStatus =
+						run.status === 'partial' ? $i18n.t('Partial') : $i18n.t('Failed')}
 					<button
 						id={run.id === linkedRun?.id ? 'inbox-automation-run' : undefined}
 						type="button"
@@ -842,18 +871,22 @@
 					>
 						<span
 							class="flex shrink-0 text-base-400 dark:text-base-500"
-							aria-label={run.status === 'success' ? $i18n.t('Succeeded') : $i18n.t('Failed')}
+							aria-label={run.status === 'success' ? $i18n.t('Succeeded') : incompleteStatus}
 						>
-							{#if run.status === 'success'}<Check className="size-3" />{:else}<XMark
-									className="size-3"
-								/>{/if}
+							{#if run.status === 'success'}
+								<Check className="size-3" />
+							{:else if run.status === 'partial'}
+								<Minus className="size-3" />
+							{:else}
+								<XMark className="size-3" />
+							{/if}
 						</span>
 						<span class="min-w-0 truncate text-base-700 dark:text-base-300" title={run.error ?? ''}>
 							{run.status === 'success'
 								? $i18n.t('Ran')
 								: run.error
-									? `${$i18n.t('Failed')}: ${run.error}`
-									: $i18n.t('Failed')}
+									? `${incompleteStatus}: ${run.error}`
+									: incompleteStatus}
 						</span>
 						<span class="shrink-0 tabular-nums text-base-400 dark:text-base-500"
 							>· {formatTime(run.created_at)}</span

@@ -273,6 +273,8 @@ async def publish_chat_finished_event(
     if (
         getattr(request.state, 'internal', False) is True
         or getattr(request.state, 'subagent', False) is True
+        # Goal turns are intermediate work. The runner publishes the outcome once.
+        or getattr(request.state, 'automation_goal_turn', False) is True
         or not is_saved_chat_id(chat_id)
     ):
         return
@@ -6946,6 +6948,8 @@ async def streaming_chat_response_handler(response, ctx):
                 data['has_upcoming_reply'] = save_to_chat and await has_upcoming_reply(
                     request, user.id, metadata['chat_id'], metadata['message_id']
                 )
+                if getattr(request.state, 'automation_goal_turn', False) is True:
+                    data['suppress_notification'] = True
                 await event_emitter(
                     {
                         'type': 'chat:completion',
