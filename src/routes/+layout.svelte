@@ -417,6 +417,19 @@
 		const type = event?.data?.type ?? null;
 		const data = event?.data?.data ?? null;
 
+		if (type === 'automation:goal-result' && data) {
+			toast.custom(NotificationToast, {
+				componentProps: {
+					onClick: () => goto(`/c/${event.chat_id}`),
+					title: data.name,
+					content: data.partial_reason || $i18n.t('Automation goal completed.')
+				},
+				duration: 15000,
+				unstyled: true
+			});
+			return;
+		}
+
 		// Calendar alerts are not chat-scoped, handle before chat_id checks
 		if (type === 'calendar:alert' && data) {
 			const timeStr =
@@ -472,12 +485,12 @@
 			?.checkVisibility();
 		if (!event?.internal && ((!isVisible && !$temporaryChat) || isInBackground)) {
 			if (type === 'chat:completion') {
-				const { done, content, output, title, has_upcoming_reply } = data;
+				const { done, content, output, title, has_upcoming_reply, suppress_notification } = data;
 				const displayTitle = title || $i18n.t('New Chat');
 				const contentPreview = cleanText(removeAllDetails(getOutputText(output) || content || ''));
 
 				// Another reply follows, e.g. once a sub-agent reports back.
-				if (done && !has_upcoming_reply) {
+				if (done && !has_upcoming_reply && !suppress_notification) {
 					if (
 						($settings?.notificationSound ?? true) &&
 						($settings?.notificationSoundAlways ?? false) &&

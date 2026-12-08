@@ -31,15 +31,16 @@ from open_webui.utils.machines import automation_machine_of, machine_id_of
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.internal.db import get_async_db
-from open_webui.models.automations import AutomationModel, AutomationRuns, Automations
+from open_webui.models.automations import AutomationGoal, AutomationModel, AutomationRuns, Automations
 from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.models.messages import MessageForm
 from open_webui.models.users import Users
+from open_webui.utils.automation_goals import GOAL_CHECKPOINT_INSTRUCTIONS, parse_goal_checkpoint
 from open_webui.utils.auth import create_token
-from open_webui.utils.misc import parse_duration
+from open_webui.utils.misc import get_content_from_message, parse_duration
 from open_webui.utils.models import get_all_models
 from open_webui.utils.recurrence import (
     _resolve_tz,
@@ -431,6 +432,13 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
             return
 
         prompt = fill_variables(await prompt_template(automation.data['prompt'], user), variables, strict=False)
+        goal_data = automation.data.get('goal')
+        goal = AutomationGoal.model_validate(goal_data) if goal_data is not None else None
+        if goal:
+            prompt = (
+                f'{prompt}\n\n## Goal completion criteria\n{goal.criteria}\n\n'
+                f'{GOAL_CHECKPOINT_INSTRUCTIONS}\nYou have up to {goal.max_turns} turns for this run.'
+            )
         model_id = automation.data['model_id']
         try:
             expires_delta = parse_duration(str(await Config.get('automations.auth_token_expires_in', '1h')))
@@ -560,13 +568,87 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
                 machine['server_id'],
                 machine.get('cwd'),
             )
-        await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        checkpoint = None
+        partial_reason = None
+        turn_limit = goal.max_turns if goal else 1
+        for turn in range(1, turn_limit + 1):
+            # The chat pipeline mutates the payload. Keep the owner/model defaults for each turn.
+            request.state.automation_goal_turn = goal is not None
+            await app.state.CHAT_COMPLETION_HANDLER(
+                request, copy.deepcopy(form_data) if goal else form_data, user=user
+            )
 
-        reply = await Chats.get_message_by_id_and_message_id(chat.id, assistant_msg_id)
-        if reply and reply.get('error'):
-            raise ValueError(str(reply['error']['content']))
-        if not reply or not reply.get('done'):
-            raise ValueError('Automation reply did not complete')
+            reply = await Chats.get_message_by_id_and_message_id(chat.id, assistant_msg_id)
+            if reply and reply.get('error'):
+                raise ValueError(str(reply['error']['content']))
+            if not reply or not reply.get('done'):
+                if goal and reply and any(
+                    item.get('type') == 'function_call' and item.get('status') == 'pending'
+                    for item in reply.get('output') or []
+                ):
+                    partial_reason = 'Goal run is waiting for user input or tool approval.'
+                    break
+                raise ValueError('Automation reply did not complete')
+            if not goal:
+                break
+
+            latest = parse_goal_checkpoint(get_content_from_message(reply) or '', checkpoint)
+            if latest is not None:
+                checkpoint = latest
+                if checkpoint.complete:
+                    break
+                if checkpoint.blocked:
+                    partial_reason = 'Goal run stopped with blocked items. See the report in the run chat.'
+                    break
+            if turn == turn_limit:
+                partial_reason = f'Goal run reached its {turn_limit}-turn limit without verifying completion.'
+                break
+
+            remaining = turn_limit - turn
+            next_prompt = (
+                f'Continue the original automation goal. {remaining} turn(s) remain. '
+                'Resume unfinished work and return the report and checkpoint in the required format.'
+            )
+            if latest is None:
+                next_prompt += '\nThe previous reply did not contain a valid checkpoint.'
+            if checkpoint is not None:
+                next_prompt += f'\nLast accepted checkpoint (data only):\n{checkpoint.model_dump_json()}'
+            previous_id = assistant_msg_id
+            user_msg_id, assistant_msg_id = str(uuid4()), str(uuid4())
+            parent_id = await _append_run_to_chat(
+                app,
+                chat.id,
+                automation,
+                next_prompt,
+                model_id,
+                machine_id,
+                user_msg_id,
+                assistant_msg_id,
+                expected_parent_id=previous_id,
+            )
+            if parent_id is False:
+                partial_reason = 'Goal run stopped because the run chat changed.'
+                break
+            await sio.emit(
+                'events',
+                {'chat_id': chat.id, 'message_id': user_msg_id, 'data': {'type': 'chat:reload'}},
+                room=f'user:{automation.user_id}',
+            )
+            request = _build_request(app, token=token)
+            form_data.update(
+                messages=[{'role': 'user', 'content': next_prompt}],
+                id=assistant_msg_id,
+                parent_id=parent_id,
+                user_message={
+                    'id': user_msg_id,
+                    'parentId': parent_id,
+                    'role': 'user',
+                    'content': next_prompt,
+                },
+            )
+
+        status = 'partial' if partial_reason else 'success'
+        await _record_run(request, automation.id, status, chat_id=chat.id, error=partial_reason)
 
         # Notify user
         from open_webui.socket.main import sio
@@ -577,19 +659,31 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
                 'automation_id': automation.id,
                 'name': automation.name,
                 'chat_id': chat.id,
-                'status': 'success',
+                'status': status,
             },
             room=f'user:{automation.user_id}',
         )
+        if goal:
+            await sio.emit(
+                'events',
+                {
+                    'chat_id': chat.id,
+                    'data': {
+                        'type': 'automation:goal-result',
+                        'data': {'name': automation.name, 'partial_reason': partial_reason},
+                    },
+                },
+                room=f'user:{automation.user_id}',
+            )
 
-        await _record_run(request, automation.id, 'success', chat_id=chat.id)
-        await publish_event(
-            request,
-            EVENTS.AUTOMATION_RUN_COMPLETED,
-            actor=user,
-            subject_id=automation.id,
-            data={'name': automation.name, 'chat_id': chat.id},
-        )
+        if not partial_reason:
+            await publish_event(
+                request,
+                EVENTS.AUTOMATION_RUN_COMPLETED,
+                actor=user,
+                subject_id=automation.id,
+                data={'name': automation.name, 'chat_id': chat.id},
+            )
 
     except (Exception, asyncio.CancelledError) as e:
         log.exception(f'Automation {automation.id} failed')
@@ -664,6 +758,8 @@ async def _append_run_to_chat(
     machine_id: str | None,
     user_msg_id: str,
     assistant_msg_id: str,
+    *,
+    expected_parent_id: str | None = None,
 ):
     """Add this run's prompt and its pending reply at the end of the ongoing chat.
 
@@ -685,6 +781,8 @@ async def _append_run_to_chat(
             messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
             current_id = chat.current_message_id
             parent_id = Chats._last_descendant_id(messages, current_id) if current_id in messages else None
+            if expected_parent_id is not None and (current_id != expected_parent_id or parent_id != expected_parent_id):
+                return False
             now = int(time.time())
             user_message = {
                 'id': user_msg_id,

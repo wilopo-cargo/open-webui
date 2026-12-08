@@ -10,11 +10,12 @@
 	import ModelDropdown from '$lib/components/automations/ModelDropdown.svelte';
 	import MachineDropdown from '$lib/components/automations/MachineDropdown.svelte';
 	import WebhookDropdown from '$lib/components/automations/WebhookDropdown.svelte';
+	import GoalSettings from '$lib/components/automations/GoalSettings.svelte';
 	import { getMachines, type MachineServer } from '$lib/apis/machines';
 	import DestinationDropdown from '$lib/components/automations/DestinationDropdown.svelte';
 	import { getFolders } from '$lib/apis/folders';
 	import { getChannels } from '$lib/apis/channels';
-	import { baseModels, channels, config, folders, type AgentModel } from '$lib/stores';
+	import { baseModels, channels, config, folders, user, type AgentModel } from '$lib/stores';
 
 	import {
 		createAutomation,
@@ -22,6 +23,7 @@
 		startsNew,
 		repliesInThread,
 		updateAutomationById,
+		type AutomationData,
 		type AutomationForm,
 		type AutomationResponse
 	} from '$lib/apis/automations';
@@ -55,6 +57,9 @@
 	let is_active = true;
 	let webhookEnabled = false;
 	let webhookAllowGet = false;
+	let goal: AutomationData['goal'] = null;
+	let goalError = '';
+	$: canEditGoal = !automation || automation.user_id === $user?.id;
 
 	let loading = false;
 	let foldersLoaded = false;
@@ -112,6 +117,10 @@
 			toast.error($i18n.t('Name, prompt, and model are required'));
 			return;
 		}
+		if (canEditGoal && goalError) {
+			toast.error(goalError);
+			return;
+		}
 		if (target_type === 'channel' && !channel_id) {
 			toast.error($i18n.t('Channel is required'));
 			return;
@@ -140,6 +149,9 @@
 					// An untouched schedule keeps its stored start date.
 					rrule: sourceRrule && rrule === savedRrule ? sourceRrule : rrule,
 					webhook: webhookEnabled ? { allow_get: webhookAllowGet } : null,
+					goal: canEditGoal
+						? goal && { ...goal, criteria: goal.criteria.trim() }
+						: automation?.data.goal,
 					machine: machineServerId
 						? { server_id: machineServerId, cwd: machineCwd.trim() || undefined }
 						: undefined,
@@ -186,6 +198,8 @@
 
 		machineServerId = automationMachineOf((automation ?? cloneFrom)?.data)?.server_id ?? '';
 		machineCwd = automationMachineOf((automation ?? cloneFrom)?.data)?.cwd ?? '';
+		const sourceGoal = (automation ?? cloneFrom)?.data.goal;
+		goal = sourceGoal ? { ...sourceGoal } : null;
 		if (automation) {
 			name = automation.name;
 			prompt = automation.data.prompt;
@@ -273,6 +287,17 @@
 				placeholder={$i18n.t('Enter prompt here.')}
 			/>
 		</div>
+
+		{#if initialized && (canEditGoal || goal)}
+			<div class="px-4 pb-2">
+				<GoalSettings
+					bind:goal
+					bind:error={goalError}
+					supported={target_type === 'chat' && start_new}
+					readonly={!canEditGoal}
+				/>
+			</div>
+		{/if}
 
 		<!-- Bottom toolbar -->
 		<div
