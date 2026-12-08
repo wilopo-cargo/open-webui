@@ -6,7 +6,7 @@
 	import type i18nType from '$lib/i18n';
 
 	const i18n: typeof i18nType = getContext('i18n');
-	const turnOptions = [2, 3, 4, 5, 6, 7, 8, 9, 10];
+	const turnOptions = Array.from({ length: 19 }, (_, index) => index + 2);
 	const criteriaPattern = /^.{1,4000}$/su;
 
 	export let goal: AutomationData['goal'] = null;

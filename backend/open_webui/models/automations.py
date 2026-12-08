@@ -122,7 +122,7 @@ def keep_webhook_token(webhook: Optional[dict], previous: Optional[dict]) -> Opt
 
 class AutomationGoal(BaseModel):
     criteria: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
-    max_turns: int = Field(default=4, strict=True, ge=2, le=10)
+    max_turns: int = Field(default=4, strict=True, ge=2, le=20)
 
 
 class AutomationData(BaseModel):
