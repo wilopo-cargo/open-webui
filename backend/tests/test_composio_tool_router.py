@@ -1017,7 +1017,6 @@ def _prepare_chat_payload(
     monkeypatch.setattr(middleware, 'get_event_emitter', no_result)
     monkeypatch.setattr(middleware, 'get_event_call', no_result)
     monkeypatch.setattr(middleware, 'get_system_oauth_token', no_result)
-    monkeypatch.setattr(middleware, 'get_task_model_id', lambda model_id, *_args: model_id)
     monkeypatch.setattr(Groups, 'get_groups_by_member_id', staticmethod(no_groups))
 
     model = {
@@ -1444,6 +1443,43 @@ async def test_request_cleanup_closes_composio_client_and_clears_full_tool_id_ma
 
 
 @pytest.mark.asyncio
+async def test_cancelled_parallel_mcp_discovery_closes_both_client_kinds(app_modules, monkeypatch):
+    native_discovering = asyncio.Event()
+    composio_discovered = asyncio.Event()
+
+    class BlockingMCPClient(_in_process_mcp_client_class()):
+        async def list_tool_specs(self):
+            if self.account_id == 'native':
+                native_discovering.set()
+                await asyncio.Future()
+            specs = await super().list_tool_specs()
+            composio_discovered.set()
+            return specs
+
+    _install_user_bound_sessions(monkeypatch, app_modules, BlockingMCPClient)
+    user = _user('alice')
+    request, form_data, metadata, model = _prepare_chat_payload(
+        monkeypatch,
+        app_modules,
+        [_native_connection(), _connection(server_id='shared', grants=_user_read_grant('alice'))],
+        user,
+        ['server:mcp:shared', 'server:composio:shared'],
+        client_class=BlockingMCPClient,
+    )
+    turn = asyncio.create_task(app_modules.middleware.process_chat_payload(request, form_data, user, metadata, model))
+    try:
+        await asyncio.wait_for(asyncio.gather(native_discovering.wait(), composio_discovered.wait()), timeout=5)
+    finally:
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+    assert {client.account_id for client in BlockingMCPClient.instances} == {'native', 'alice'}
+    assert all(client.closed for client in BlockingMCPClient.instances)
+    assert metadata['mcp_clients'] == {}
+
+
+@pytest.mark.asyncio
 async def test_native_and_composio_with_same_id_and_overlapping_slug_keep_callables_separate(app_modules, monkeypatch):
     native_connection = {
         'type': 'mcp',
@@ -1491,11 +1527,11 @@ async def test_native_and_composio_with_same_id_and_overlapping_slug_keep_callab
     composio_result = await metadata['tools'][composio_name]['callable'](query='shared document')
     assert native_result == {'provider': 'native', 'tool': 'GOOGLEDRIVE_FIND_FILE'}
     assert composio_result == {'files': _PRIVATE_DOCUMENTS['alice']}
-    assert [client.account_id for client in client_class.instances] == ['native', 'alice']
+    assert {client.account_id for client in client_class.instances} == {'native', 'alice'}
     await app_modules.middleware.disconnect_mcp_clients(metadata['mcp_clients'])
     assert metadata['mcp_clients'] == {}
     assert all(client.closed for client in client_class.instances)
-    assert client_class.disconnect_order == list(reversed(client_class.instances))
+    assert set(client_class.disconnect_order) == set(client_class.instances)
 
 
 @pytest.mark.asyncio
@@ -1957,8 +1993,11 @@ async def test_native_mcp_listing_failure_still_propagates_and_closes_client(app
     assert client_class.sessions == {}
 
 
+@pytest.mark.parametrize('auth_type', ['oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'])
 @pytest.mark.asyncio
-async def test_missing_mcp_oauth_grant_returns_401_in_discovery_and_offers_chat_reconnect(app_modules, monkeypatch):
+async def test_missing_mcp_oauth_grant_returns_401_in_discovery_and_offers_chat_reconnect(
+    app_modules, monkeypatch, auth_type
+):
     from fastapi import FastAPI
 
     client_class = _in_process_mcp_client_class()
@@ -1967,7 +2006,7 @@ async def test_missing_mcp_oauth_grant_returns_401_in_discovery_and_offers_chat_
     request, form_data, metadata, model = _prepare_chat_payload(
         monkeypatch,
         app_modules,
-        [{**_native_connection(), 'auth_type': 'oauth_2.1'}],
+        [{**_native_connection(), 'auth_type': auth_type}],
         user,
         [tool_id],
         client_class=client_class,
@@ -2226,8 +2265,9 @@ async def test_saving_composio_policy_preserves_native_settings_without_oauth_or
     assert published == [{'count': 2, 'types': ['mcp', 'composio']}]
 
 
+@pytest.mark.parametrize('auth_type', ['oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'])
 @pytest.mark.asyncio
-async def test_native_mcp_oauth_discovery_verification_remains_separate(app_modules, monkeypatch):
+async def test_native_mcp_oauth_discovery_verification_remains_separate(app_modules, monkeypatch, auth_type):
     metadata = {
         'issuer': 'https://native.example',
         'authorization_endpoint': 'https://native.example/authorize',
@@ -2270,7 +2310,7 @@ async def test_native_mcp_oauth_discovery_verification_remains_separate(app_modu
     monkeypatch.setattr(app_modules.configs.aiohttp, 'ClientSession', lambda **_kwargs: Session())
     monkeypatch.setattr(app_modules.configs, 'MCPClient', forbidden_mcp)
     connection = _native_connection()
-    connection['auth_type'] = 'oauth_2.1'
+    connection['auth_type'] = auth_type
     result = await app_modules.configs.verify_tool_servers_config(
         SimpleNamespace(state=SimpleNamespace()),
         app_modules.configs.ToolServerConnection.model_validate(connection),
@@ -3027,6 +3067,16 @@ async def test_erp_mcp_statement_reconcile_relays_owned_current_turn_bytes(app_m
             ('statement_reconcile', {'file_id': remote_id, 'target_account_id': 'account-1'}),
             ('statement_reconcile', {'file_id': remote_id, 'target_account_id': 'account-1'}),
         ]
+
+        specs = await app_modules.tools.get_tool_specs(request, f'server:mcp:{server_id}', user)
+        assert specs == {'specs': [{'name': 'statement_reconcile', 'description': 'Reconcile one statement.'}]}
+        assert ERPClient.instances[-1].closed
+        raw_client, raw_specs = await app_modules.tool_utils.connect_mcp_server(request, server_id, user, {})
+        try:
+            assert not any(spec['name'] == 'statement_reconcile' for spec in raw_specs)
+            assert 'statement_reconcile' not in raw_client.tool_definitions
+        finally:
+            await raw_client.disconnect()
     finally:
         await close_session()
         server.shutdown()
@@ -3667,7 +3717,11 @@ async def test_tool_dispatch_preserves_server_owned_mcp_arguments(app_modules, m
         )
     else:
         async def config_get_many(*_keys):
-            return {'task.model.default': None, 'task.model.external': None, 'task.tools.prompt_template': ''}
+            return {
+                'system_model.default': None,
+                'system_model.external': None,
+                'system_model.tools.prompt_template': '',
+            }
 
         async def completion(*_args, **_kwargs):
             return {'choices': [{'message': {'content': json.dumps({'name': 'echo', 'parameters': arguments})}}]}
@@ -4447,6 +4501,85 @@ async def test_stream_error_or_disabled_tool_choice_never_executes_mcp_tool(app_
             assert any(item.get('type') == 'function_call_output' and item.get('status') == 'completed' for item in output)
     finally:
         await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
+
+
+@pytest.mark.asyncio
+async def test_parallel_join_keeps_visible_events_and_saved_run_in_sync(app_modules, monkeypatch):
+    from open_webui.runs import response_streams
+    from open_webui.utils import subagents
+    from starlette.responses import StreamingResponse
+
+    middleware = app_modules.middleware
+    user = _user('alice')
+    request, form_data, metadata, model = _prepare_chat_payload(
+        monkeypatch, app_modules, [], user, [], client_class=_in_process_mcp_client_class()
+    )
+    request.app.state.redis = None
+    metadata.update(chat_id='parallel-chat', message_id='parallel-message', run_id='parallel-run')
+    form_data['metadata'] = metadata
+
+    async def child_result():
+        return {'status': 'completed', 'summary': 'Worker finding'}
+
+    async def delegate_task(parallel):
+        assert parallel is True
+        subagents.parallel_subagents.get()['deleg_fixture'] = ('Check a fact', asyncio.create_task(child_result()))
+        return 'Worker dispatched'
+
+    spec = {'name': 'delegate_task', 'parameters': {'type': 'object', 'properties': {'parallel': {'type': 'boolean'}}}}
+    metadata['tools'] = {
+        'delegate_task': {'type': 'builtin', 'tool_id': 'builtin:delegate_task', 'spec': spec, 'callable': delegate_task},
+        'wait_for_subagents': {'type': 'builtin', 'tool_id': 'builtin:wait_for_subagents'},
+    }
+    form_data['tools'] = [{'type': 'function', 'function': spec}]
+
+    emitted, requests, saved_during_draft = [], [], []
+
+    async def emit(event):
+        emitted.append(copy.deepcopy(event))
+
+    def response(delta, finish_reason='stop'):
+        async def chunks():
+            yield f'data: {json.dumps({"choices": [{"delta": delta, "finish_reason": None}]})}\n\n'
+            if delta.get('content') == 'Unfinished draft':
+                saved_during_draft.append(copy.deepcopy(response_streams['parallel-run']))
+            yield f'data: {json.dumps({"choices": [{"delta": {}, "finish_reason": finish_reason}]})}\n\n'
+            yield 'data: [DONE]\n\n'
+
+        return StreamingResponse(chunks(), media_type='text/event-stream')
+
+    async def complete(_request, payload, _user, **_kwargs):
+        requests.append(copy.deepcopy(payload['messages']))
+        return response({'content': 'Unfinished draft' if len(requests) == 1 else 'Final answer'})
+
+    async def no_result(*_args, **_kwargs):
+        return None
+
+    for name in ('outlet_filter_handler', 'background_tasks_handler', 'publish_chat_finished_event'):
+        monkeypatch.setattr(middleware, name, no_result)
+    for name in ('get_message_by_id_and_message_id', 'upsert_message_to_chat_by_id_and_message_id', 'get_chat_title_by_id'):
+        monkeypatch.setattr(middleware.Chats, name, no_result)
+    monkeypatch.setattr(middleware.ChatMessages, 'has_queued_message', no_result)
+    monkeypatch.setattr(subagents, 'has_upcoming_reply', no_result)
+    monkeypatch.setattr(middleware, 'generate_chat_completion', complete)
+
+    call = {
+        'index': 0, 'id': 'call-delegate', 'type': 'function',
+        'function': {'name': 'delegate_task', 'arguments': '{"parallel": true}'},
+    }
+    ctx = {
+        'request': request, 'form_data': form_data, 'user': user, 'model': model,
+        'metadata': metadata, 'events': [], 'tasks': None, 'event_emitter': emit, 'event_caller': None,
+    }
+    await middleware.streaming_chat_response_handler(response({'tool_calls': [call]}, 'tool_calls'), ctx)
+
+    assert len(requests) == 2 and 'Worker finding' in json.dumps(requests[-1])
+    assert saved_during_draft and 'Unfinished draft' not in json.dumps(saved_during_draft)
+    assert 'Unfinished draft' not in json.dumps(emitted)
+    sequences = [event['data']['sequence'] for event in emitted if 'sequence' in event['data']]
+    assert sequences and sequences == list(range(1, len(sequences) + 1))
+    assert ctx['assistant_message']['content'] == 'Final answer'
+    assert 'parallel-run' not in response_streams
 
 
 @pytest_asyncio.fixture

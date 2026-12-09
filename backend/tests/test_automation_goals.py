@@ -185,3 +185,85 @@ def test_goal_request_rejects_invalid_turns_and_checkpoints():
     ):
         with pytest.raises(ValidationError):
             GoalRequest.model_validate(invalid)
+
+
+def test_automation_trigger_migration_keeps_legacy_goals():
+    from importlib import import_module
+    from pathlib import Path
+
+    import sqlalchemy as sa
+    from alembic.config import Config
+    from alembic.operations import Operations
+    from alembic.runtime.environment import EnvironmentContext
+    from alembic.script import ScriptDirectory
+
+    versions = 'open_webui.migrations.versions'
+    base = import_module(f'{versions}.d4e5f6a7b8c9_add_automation_tables')
+    folders = import_module(f'{versions}.959eaac8f909_add_automation_folder_id')
+    migration = import_module(f'{versions}.68fed817af47_automation_triggers_and_actions')
+    script = ScriptDirectory(str(Path(migration.__file__).resolve().parents[1]))
+    rrule = 'DTSTART:20261103T090000\nRRULE:FREQ=DAILY;INTERVAL=2'
+    goal = {'criteria': 'Verify every record.', 'max_turns': 2}
+    machine = {'server_id': 'owner-machine', 'cwd': '/work'}
+    webhook = {'token': 'stored-test-token', 'allow_get': True}
+    target = {'type': 'chat', 'new_chat': False, 'chat_id': 'ongoing'}
+    legacy = [
+        {'prompt': 'Checklist', 'model_id': 'owner-model', 'rrule': rrule, 'terminal': machine, 'goal': goal},
+        {'prompt': 'Goal toggle', 'model_id': 'owner-model', 'goal': True, 'webhook': webhook},
+        {'prompt': 'One turn', 'model_id': 'owner-model', 'target': target, 'goal': False},
+    ]
+    next_run_at = 1_900_000_000_000_000_000
+    with sa.create_engine('sqlite://').begin() as db, EnvironmentContext(Config(), script) as env:
+        env.configure(connection=db)
+        with Operations.context(env.get_context()):
+            base.upgrade()
+            folders.upgrade()
+            automations = sa.Table('automation', sa.MetaData(), autoload_with=db)
+            runs = sa.Table('automation_run', sa.MetaData(), autoload_with=db)
+            db.execute(
+                automations.insert(),
+                [
+                    dict(
+                        id=str(i),
+                        user_id='owner',
+                        folder_id='folder',
+                        name=data['prompt'],
+                        data=data,
+                        is_active=True,
+                        created_at=1,
+                        updated_at=1,
+                        next_run_at=next_run_at if i == 0 else None,
+                    )
+                    for i, data in enumerate(legacy)
+                ],
+            )
+            db.execute(runs.insert().values(id='previous-run', automation_id='0', status='partial', created_at=1))
+            migration.upgrade()
+
+            upgraded = db.execute(automations.select().order_by(automations.c.id)).mappings().all()
+            assert upgraded[0]['data']['triggers'] == [{'type': 'schedule', 'rrule': rrule}]
+            assert upgraded[0]['data']['action'] == {
+                'type': 'prompt',
+                'prompt': 'Checklist',
+                'model_id': 'owner-model',
+                'machine': machine,
+                'target': None,
+                'goal': True,
+            }
+            assert upgraded[0]['next_run_at'] == next_run_at
+            assert upgraded[0]['user_id'] == 'owner' and upgraded[0]['folder_id'] == 'folder'
+            assert upgraded[1]['data']['triggers'] == [{'type': 'webhook', **webhook}]
+            assert upgraded[1]['data']['action']['goal'] is True
+            assert upgraded[2]['data']['triggers'] == []
+            assert upgraded[2]['data']['action']['target'] == target
+            assert upgraded[2]['data']['action']['goal'] is False
+            assert db.execute(sa.text('SELECT state FROM automation WHERE id = :id'), {'id': '0'}).scalar_one() is None
+            assert db.execute(sa.text('SELECT status, output FROM automation_run')).one() == ('partial', None)
+
+            migration.downgrade()
+            restored = db.execute(automations.select().order_by(automations.c.id)).mappings().all()
+            assert restored[0]['data']['goal'] is True
+            assert restored[0]['data']['machine'] == machine
+            assert restored[0]['data']['rrule'] == rrule
+            assert restored[1]['data']['goal'] is True and restored[1]['data']['webhook'] == webhook
+            assert restored[2]['data']['goal'] is False and restored[2]['data']['target'] == target

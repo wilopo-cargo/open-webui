@@ -25,6 +25,7 @@ from open_webui.models.channels import (
 )
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
+from open_webui.models.teams import Teams
 from open_webui.models.messages import (
     Message,
     MessageForm,
@@ -48,8 +49,9 @@ from open_webui.socket.main import (
     leave_room_for_users,
     sio,
 )
-from open_webui.tasks import create_task
+from open_webui.runs import create_run, get_response_streams_by_chat_id
 from open_webui.utils.access_control import filter_allowed_access_grants, has_permission, validate_access_grants
+from open_webui.utils.access_control.files import get_accessible_folder_files
 from open_webui.utils.apps import (
     check_app_channel_access,
     create_app_message,
@@ -60,7 +62,7 @@ from open_webui.utils.apps import (
 )
 from open_webui.utils.auth import get_admin_user, get_verified_user, get_verified_user_by_id
 from open_webui.utils.channels import extract_mentions, replace_mentions
-from open_webui.utils.files import get_image_base64_from_file_id
+from open_webui.utils.files import FILE_CONTENT_URL_PATTERN, get_image_base64_from_file_id
 from open_webui.utils.models import (
     get_all_models,
     get_filtered_models,
@@ -117,18 +119,22 @@ def get_channel_permitted_group_and_user_ids(
 
     user_ids = []
     group_ids = []
+    team_ids = []
 
     for grant in channel.access_grants:
         if grant.permission != permission:
             continue
         if grant.principal_type == 'group':
             group_ids.append(grant.principal_id)
+        elif grant.principal_type == 'team':
+            team_ids.append(grant.principal_id)
         elif grant.principal_type == 'user' and grant.principal_id != '*':
             user_ids.append(grant.principal_id)
 
     return {
         'user_ids': list(dict.fromkeys(user_ids)),
         'group_ids': list(dict.fromkeys(group_ids)),
+        'team_ids': list(dict.fromkeys(team_ids)),
     }
 
 
@@ -145,8 +151,24 @@ async def get_channel_member_user_ids(
     if group_ids:
         for member_ids in (await Groups.get_group_user_ids_by_ids(group_ids, db=db, include_inherited=True)).values():
             user_ids.extend(member_ids)
+    user_ids.extend(await Teams.get_user_ids_by_team_ids(permitted_ids.get('team_ids') or [], db=db))
 
     return list(dict.fromkeys([*user_ids, channel.user_id]))
+
+
+async def get_current_message(
+    request: Request, message_id: str, db: Optional[AsyncSession] = None
+) -> Optional[MessageModel]:
+    """A model reply still being written is read from its response stream; the saved copy lags behind."""
+    message = await Messages.get_message_by_id(message_id, db=db)
+    if not message or not (message.meta or {}).get('model_id') or (message.meta or {}).get('done'):
+        return message
+
+    for stream in await get_response_streams_by_chat_id(request.app.state.redis, f'channel:{message.channel_id}'):
+        if stream.get('message_id') == message.id:
+            message.content = stream.get('content', '')
+            message.data = {**(message.data or {}), 'output': stream.get('output') or []}
+    return message
 
 
 # Channels Enabled Dependency
@@ -1133,7 +1155,7 @@ async def send_notification(request, channel, message, active_user_ids, db=None)
             if enable_user_webhooks and u.settings:
                 await publish_event(
                     request,
-                    EVENTS.CHANNEL_MESSAGE,
+                    EVENTS.CHANNEL_MESSAGE_POSTED,
                     subject_id=channel.id,
                     subject_type='channel',
                     data={
@@ -1235,6 +1257,52 @@ async def app_channel_reply_handler(channel_id, message_id, user_id):
             )
 
 
+async def get_accessible_message_files(
+    entries: Optional[list[dict]], user: UserModel, db: Optional[AsyncSession] = None
+) -> list[dict]:
+    """Filter channel message attachments to those the poster can read."""
+    entries = [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    if not entries:
+        return []
+
+    access_entries = []
+    for entry in entries:
+        url = entry.get('url')
+        if entry.get('type') != 'image' or not isinstance(url, str):
+            access_entries.append(entry)
+        elif url.startswith(('data:image/', 'http')):
+            access_entries.append(None)
+        else:
+            # The model reads an image through its URL, so that is the file to check.
+            file_id_match = FILE_CONTENT_URL_PATTERN.match(url)
+            access_entries.append({'type': 'file', 'id': file_id_match.group(1) if file_id_match else url})
+
+    accessible_entries = await get_accessible_folder_files(
+        [access_entry for access_entry in access_entries if access_entry], user, db=db
+    )
+    return [
+        entry
+        for entry, access_entry in zip(entries, access_entries)
+        if access_entry is None or access_entry in accessible_entries
+    ]
+
+
+async def has_access_to_message_files(
+    message: Optional[MessageModel],
+    entries: Optional[list[dict]],
+    user: UserModel,
+    db: Optional[AsyncSession] = None,
+) -> bool:
+    """Check the user's read access to newly attached files."""
+    if not isinstance(entries, list):
+        return entries is None
+
+    # The author may have lost access since posting; only additions need permission.
+    existing_entries = ((message.data or {}).get('files') or []) if message else []
+    added_entries = [entry for entry in entries if entry not in existing_entries]
+    return len(await get_accessible_message_files(added_entries, user, db=db)) == len(added_entries)
+
+
 async def model_response_handler(request, channel, message, user, db=None):
     if not await get_verified_user_by_id(user.id):
         return
@@ -1326,7 +1394,13 @@ async def model_response_handler(request, channel, message, user, db=None):
 
                     thread_history.append(f'{username}: {replace_mentions(thread_message.content)}')
 
-                    thread_message_files = (thread_message.data or {}).get('files', [])
+                    thread_message_files = (
+                        await get_accessible_message_files(
+                            (thread_message.data or {}).get('files'), message_user, db=db
+                        )
+                        if message_user
+                        else []
+                    )
                     for file in thread_message_files:
                         if file.get('type', '') == 'image':
                             images.append(file.get('url', ''))
@@ -1420,6 +1494,9 @@ async def new_message_handler(request: Request, id: str, form_data: MessageForm,
             if not ref or ref.channel_id != channel.id:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.DEFAULT())
 
+    if not await has_access_to_message_files(None, (form_data.data or {}).get('files'), user, db=db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.DEFAULT())
+
     try:
         message = await Messages.insert_new_message(
             form_data, channel.id, user.id, request=request, event_actor=user, db=db
@@ -1451,7 +1528,7 @@ async def new_message_handler(request: Request, id: str, form_data: MessageForm,
 
             if message.parent_id:
                 # If this message is a reply, emit to the parent message as well
-                parent_message = await Messages.get_message_by_id(message.parent_id, db=db)
+                parent_message = await get_current_message(request, message.parent_id, db=db)
 
                 if parent_message:
                     await sio.emit(
@@ -1505,7 +1582,7 @@ async def post_new_message(
         # holding database connections during slow operations (e.g., LLM calls).
         async def background_handler():
             active_user_ids = await get_user_ids_from_room(f'channel:{channel.id}')
-            await create_task(None, app_channel_reply_handler(channel.id, message.id, user.id))
+            await create_run(None, app_channel_reply_handler(channel.id, message.id, user.id))
             await model_response_handler(request, channel, message, user)
             await send_notification(
                 request,
@@ -1587,7 +1664,7 @@ async def get_channel_message_data(
         if user.role != 'admin' and not await channel_has_access(user.id, channel, permission='read', db=db):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.DEFAULT())
 
-    message = await Messages.get_message_by_id(message_id, db=db)
+    message = await get_current_message(request, message_id, db=db)
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
@@ -1779,9 +1856,13 @@ async def update_message_by_id(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.DEFAULT())
 
     form_data.meta = None
+
+    if not await has_access_to_message_files(message, (form_data.data or {}).get('files'), user, db=db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.DEFAULT())
+
     try:
         await Messages.update_message_by_id(message_id, form_data, db=db)
-        message = await Messages.get_message_by_id(message_id, db=db)
+        message = await get_current_message(request, message_id, db=db)
 
         if message:
             await sio.emit(
@@ -1855,7 +1936,7 @@ async def add_reaction_to_message(
 
     try:
         await Messages.add_reaction_to_message(message_id, user.id, form_data.name, db=db)
-        message = await Messages.get_message_by_id(message_id, db=db)
+        message = await get_current_message(request, message_id, db=db)
 
         await sio.emit(
             'events:channel',
@@ -1928,7 +2009,7 @@ async def remove_reaction_by_id_and_user_id_and_name(
     try:
         await Messages.remove_reaction_by_id_and_user_id_and_name(message_id, user.id, form_data.name, db=db)
 
-        message = await Messages.get_message_by_id(message_id, db=db)
+        message = await get_current_message(request, message_id, db=db)
 
         await sio.emit(
             'events:channel',
@@ -2026,7 +2107,7 @@ async def delete_message_by_id(
 
         if message.parent_id:
             # If this message is a reply, emit to the parent message as well
-            parent_message = await Messages.get_message_by_id(message.parent_id, db=db)
+            parent_message = await get_current_message(request, message.parent_id, db=db)
 
             if parent_message:
                 await sio.emit(

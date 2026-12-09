@@ -7,7 +7,7 @@ export type BridgeSubmission = {
 	chatId?: string;
 	userMessageId?: string;
 	assistantMessageId?: string;
-	taskIds?: string[];
+	runIds?: string[];
 };
 
 type ContextMessage = {
@@ -71,7 +71,7 @@ type VoiceTurn = {
 	inputId: string;
 	userId: string;
 	assistantId?: string;
-	taskIds?: string[];
+	runIds?: string[];
 	modelId: string;
 	finished: boolean;
 	approval: boolean;
@@ -785,10 +785,10 @@ export class RealtimeCall {
 		);
 	}
 
-	private delegate(callId: string, inputId: string, response?: VoiceSpeech) {
+	private delegate(callId: string, inputId: string | undefined, response?: VoiceSpeech) {
 		if (this.calls.has(callId)) return;
-		const input = this.inputs.get(inputId);
-		if (!input) throw new Error('Function has no transcribed input');
+		const input = inputId ? this.inputs.get(inputId) : undefined;
+		if (!inputId || !input) throw new Error('Function has no transcribed input');
 		if (response) response.delegated = true;
 		if ([...this.calls.values()].some((call) => call.inputId === inputId)) {
 			const text = 'This input has already been delegated.';
@@ -847,7 +847,7 @@ export class RealtimeCall {
 					return;
 				}
 				turn.assistantId = result.assistantMessageId;
-				turn.taskIds = result.taskIds;
+				turn.runIds = result.runIds;
 				if (response) this.saveSpeech(response);
 				this.update();
 			})
@@ -926,7 +926,7 @@ export class RealtimeCall {
 			call_id: this.callId,
 			input_item_id: inputId ?? turn?.inputId,
 			function_call_id: turn?.callId,
-			task_ids: turn?.taskIds,
+			run_ids: turn?.runIds,
 			model: this.model,
 			speech
 		};

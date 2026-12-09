@@ -20,7 +20,7 @@ async def _check():
     from open_webui.utils.misc import convert_output_to_messages
     from open_webui.utils.session_pool import close_session, get_session
     from open_webui.utils.subscriptions import claude
-    from open_webui.utils.tool_calling import final_answer_payload
+    from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT, final_answer_payload
 
     token = {'access_token': 'test-only'}
     counts = Counter()
@@ -356,8 +356,15 @@ async def _check():
         assert final['system'] == preserved_prefix['system']
         assert final['tools'] == preserved_prefix['tools']
         assert final['tool_choice'] == {'type': 'none'}
-        assert final['messages'][-1]['role'] == 'system'
-        assert final['messages'][1]['content'] == preserved_native['content']
+        # Only append the final instruction, after the tool results in the last native user turn.
+        assert final['messages'][:-1] == restored['messages'][:-1]
+        assert final['messages'][-1] == {
+            'role': 'user',
+            'content': [
+                *restored['messages'][-1]['content'],
+                {'type': 'text', 'text': FINAL_ANSWER_PROMPT},
+            ],
+        }
         recached = copy.deepcopy(current)
         recached['messages'][0]['content'][0]['cache_control'] = {'type': 'ephemeral', 'ttl': '1h'}
         assert claude._payload(recached)['messages'][1]['content'] == preserved_native['content']

@@ -16,13 +16,15 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
 	import Tags from './common/Tags.svelte';
-	import { slugify } from '$lib/utils';
-	import { WEBUI_API_BASE_URL } from '$lib/constants';
+	import { compressImage, slugify } from '$lib/utils';
+	import { uploadFile } from '$lib/apis/files';
+	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import {
 		verifyToolServerConnection,
 		registerOAuthClient,
 		initiateOAuthRedirect
 	} from '$lib/apis/configs';
+	import { settings } from '$lib/stores';
 	import AccessControlModal from '$lib/components/workspace/common/AccessControlModal.svelte';
 	import AccessButton from '$lib/components/common/AccessButton.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -37,13 +39,14 @@
 	export let edit = false;
 
 	export let connection: any = null;
+	export let openapi = false;
 
 	let inputElement = null;
 
 	// Earlier wording, kept so i18n:parse does not drop its translations:
 	// $i18n.t('MCP support is experimental and its specification changes often, which can lead to incompatibilities. OpenAPI specification support is directly maintained by the Open WebUI team, making it the more reliable option for compatibility.')
 	// $i18n.t('Read more →')
-	let type = 'openapi'; // 'openapi', 'mcp', 'composio'
+	let type = 'mcp'; // 'openapi', 'mcp', 'composio'
 
 	let url = '';
 
@@ -80,6 +83,34 @@
 	let name = '';
 	let description = '';
 
+	// The connector's image, shown in connector lists and the chat tool picker.
+	let profileImageUrl = '';
+	let profileImageInput: HTMLInputElement;
+	const profileImageTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+	// Stored as a link to the uploaded file, like model profile images.
+	$: profileImageSrc = profileImageUrl
+		? profileImageUrl.startsWith('/')
+			? `${WEBUI_BASE_URL}${profileImageUrl}`
+			: profileImageUrl
+		: `${WEBUI_BASE_URL}/static/favicon.png`;
+
+	const profileImageHandler = async (event: Event) => {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || !profileImageTypes.includes(file.type)) return;
+
+		const dataUrl = await new Promise<string>((resolve, reject) => {
+			const reader = new FileReader();
+			reader.onload = () => resolve(`${reader.result}`);
+			reader.onerror = reject;
+			reader.readAsDataURL(file);
+		});
+		// Resizing would drop GIF animation, so GIFs are kept as they are.
+		profileImageUrl =
+			file.type === 'image/gif' ? dataUrl : `${await compressImage(dataUrl, 250, 250)}`;
+	};
+
 	let oauthClientInfo = null;
 
 	let oauthClientId = '';
@@ -97,8 +128,8 @@
 	const inputClass =
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
-		'bg-transparent pr-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
-	const oauthAuthTypes = ['oauth_2.1', 'oauth_2.1_static'];
+		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+	const oauthAuthTypes = ['oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'];
 	$: verifyLabel = oauthAuthTypes.includes(auth_type)
 		? $i18n.t('Check OAuth Discovery')
 		: $i18n.t('Verify Connection');
@@ -116,7 +147,7 @@
 		rows = composioToolkitRows,
 		values: any = {
 			key: composioKey,
-			info: { id, name, description },
+			info: { id, name, description, profile_image_url: profileImageUrl },
 			config: {
 				enable,
 				function_name_filter_list: functionNameFilterList,
@@ -193,7 +224,11 @@
 			info: {
 				id: connectionId,
 				name: values.info?.name ?? '',
-				description: values.info?.description ?? ''
+				description: values.info?.description ?? '',
+				profile_image_url:
+					typeof values.info?.profile_image_url === 'string'
+						? values.info.profile_image_url || undefined
+						: undefined
 			}
 		};
 	};
@@ -286,9 +321,11 @@
 			client_secret?: string;
 			oauth_server_url?: string;
 			oauth_scope?: string;
+			auth_type?: string;
 		} = {
 			url: url,
 			client_id: id,
+			auth_type,
 			...(oauthScope ? { oauth_scope: oauthScope } : {}),
 			...(auth_type === 'oauth_2.1_static'
 				? { client_secret: oauthClientSecret, oauth_server_url: oauthServerUrl }
@@ -296,7 +333,19 @@
 		};
 
 		const res = await registerOAuthClient(localStorage.token, formData, 'mcp').catch((err) => {
-			toast.error($i18n.t('Registration failed'));
+			// Some servers advertise registration but only accept their partners (Dropbox, Figma).
+			if (auth_type === 'oauth_2.1') {
+				auth_type = 'oauth_2.1_static';
+				toast.error(
+					$i18n.t(
+						"This server doesn't allow automatic registration. Enter your own Client ID and Client Secret."
+					)
+				);
+			} else if (auth_type === 'oauth_2.1_cimd') {
+				toast.error(`${err}`);
+			} else {
+				toast.error($i18n.t('Registration failed'));
+			}
 			return null;
 		});
 
@@ -319,7 +368,7 @@
 			verifyingComposio = true;
 			try {
 				// The native API helper logs raw validation errors, which may include a project key.
-				const response = await fetch(`${WEBUI_API_BASE_URL}/configs/tool_servers/verify`, {
+				const response = await fetch(`${WEBUI_API_BASE_URL}/configs/connectors/verify`, {
 					method: 'POST',
 					headers: {
 						'Content-Type': 'application/json',
@@ -398,6 +447,7 @@
 				id,
 				name,
 				description,
+				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
 				...(oauthAuthTypes.includes(auth_type)
 					? {
 							...(oauthServerUrl ? { oauth_server_url: oauthServerUrl } : {}),
@@ -466,11 +516,10 @@
 					return;
 				}
 
-				if (type === 'composio') type = 'openapi';
 				composioKey = '';
 				composioToolkitRows = [{ toolkit: '', tools: '', authConfigId: '' }];
 
-				if (data.type) type = data.type;
+				type = data.type || 'openapi';
 				if (data.url) url = data.url;
 
 				if (data.spec_type) spec_type = data.spec_type;
@@ -486,6 +535,7 @@
 					id = data.info.id ?? '';
 					name = data.info.name ?? '';
 					description = data.info.description ?? '';
+					profileImageUrl = data.info.profile_image_url ?? '';
 					oauthScope = data.info.oauth_scope ?? '';
 					oauthResourceParameter = data.info.oauth_resource_parameter ?? 'auto';
 				}
@@ -527,10 +577,11 @@
 						key,
 
 						info: {
-							id: id,
-							name: name,
-							description: description,
-							...(type === 'mcp' && ['oauth_2.1', 'oauth_2.1_static'].includes(auth_type)
+							id,
+							name,
+							description,
+							...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
+							...(type === 'mcp' && oauthAuthTypes.includes(auth_type)
 								? {
 										...(oauthScope ? { oauth_scope: oauthScope } : {}),
 										oauth_resource_parameter: oauthResourceParameter
@@ -548,12 +599,36 @@
 		saveAs(blob, `tool-server-${id || name || 'export'}.json`);
 	};
 
+	const saveProfileImage = async () => {
+		if (!profileImageUrl.startsWith('data:')) return true;
+
+		try {
+			const blob = await (await fetch(profileImageUrl)).blob();
+			if (!profileImageTypes.includes(blob.type)) throw new Error();
+			const uploaded = await uploadFile(
+				localStorage.token,
+				new File([blob], `profile.${blob.type.split('/')[1]}`, { type: blob.type }),
+				null,
+				false,
+				false
+			);
+			if (!uploaded?.id) throw new Error();
+			profileImageUrl = `/api/v1/files/${uploaded.id}/content`;
+			return true;
+		} catch (error) {
+			toast.error(typeof error === 'string' ? error : $i18n.t('Failed to upload file.'));
+			return false;
+		}
+	};
+
 	const submitHandler = async () => {
 		if (type === 'composio') {
 			const payload = getComposioConnection();
 			if (!payload) return;
 			loading = true;
 			try {
+				if (!(await saveProfileImage())) return;
+				payload.info.profile_image_url = profileImageUrl || undefined;
 				await onSubmit(payload);
 				show = false;
 				init(null);
@@ -614,6 +689,11 @@
 			}
 		}
 
+		if (!(await saveProfileImage())) {
+			loading = false;
+			return;
+		}
+
 		const connection = {
 			type,
 			url,
@@ -636,6 +716,7 @@
 				id: id,
 				name: name,
 				description: description,
+				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
 				...(type === 'mcp' && oauthAuthTypes.includes(auth_type)
 					? {
 							...(oauthScope ? { oauth_scope: oauthScope } : {}),
@@ -662,7 +743,7 @@
 	};
 
 	const init = async (value: any) => {
-		type = value?.type || 'openapi';
+		type = value ? value.type || 'openapi' : openapi ? 'openapi' : 'mcp';
 		url = value?.url ?? '';
 		spec_type = value?.spec_type ?? 'url';
 		spec = value?.spec ?? '';
@@ -685,6 +766,7 @@
 		id = value?.info?.id ?? '';
 		name = value?.info?.name ?? '';
 		description = value?.info?.description ?? '';
+		profileImageUrl = value?.info?.profile_image_url ?? '';
 		oauthClientInfo = value?.info?.oauth_client_info ?? null;
 		oauthClientId = value?.info?.oauth_client_id ?? '';
 		oauthClientSecret = value?.info?.oauth_client_secret ?? '';
@@ -740,6 +822,11 @@
 						{$i18n.t('Export')}
 					</button>
 				</div>
+				<AccessButton
+					on:click={() => {
+						showAccessControlModal = true;
+					}}
+				/>
 				<button
 					class="self-center"
 					aria-label={$i18n.t('Close Configure Connection Modal')}
@@ -798,6 +885,35 @@
 						</div>
 
 						<div class="flex gap-2">
+							<div class="relative shrink-0 self-end mb-0.5">
+								<input
+									bind:this={profileImageInput}
+									type="file"
+									hidden
+									accept={profileImageTypes.join(',')}
+									on:change={profileImageHandler}
+								/>
+								<Tooltip content={$i18n.t('Upload')}>
+									<button
+										class="block size-7 overflow-hidden rounded-lg"
+										type="button"
+										aria-label={$i18n.t('Upload')}
+										on:click={() => profileImageInput.click()}
+									>
+										<img src={profileImageSrc} alt="" class="size-full object-cover" />
+									</button>
+								</Tooltip>
+								{#if profileImageUrl}
+									<button
+										class="absolute -end-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-base-0 text-base-500 shadow-sm hover:text-base-900 dark:bg-base-850 dark:text-base-400 dark:hover:text-base-0"
+										type="button"
+										aria-label={$i18n.t('Remove')}
+										on:click={() => (profileImageUrl = '')}
+									>
+										<XMark className="size-2.5" strokeWidth="2.5" />
+									</button>
+								{/if}
+							</div>
 							<div class="flex flex-col flex-1">
 								<div class="flex justify-between mb-0.5">
 									<label for="enter-name" class={`text-xs text-base-500`}>{$i18n.t('Name')}</label>
@@ -822,7 +938,9 @@
 										{:else}
 											{$i18n.t('ID')}
 											{#if type !== 'composio'}
-												<span class="opacity-50">({$i18n.t('optional')})</span>
+												<span class={($settings?.highContrastMode ?? false) ? '' : 'opacity-50'}
+													>({$i18n.t('optional')})</span
+												>
 											{/if}
 										{/if}</label
 									>
@@ -854,9 +972,7 @@
 						</div>
 
 						<div class="flex flex-col w-full mt-1 mb-1.5">
-							<label for="description" class={`mb-0.5 text-xs text-base-500`}
-								>{$i18n.t('Description')}</label
-							>
+							<label for="description" class="sr-only">{$i18n.t('Description')}</label>
 
 							<div class="flex-1">
 								<input
@@ -975,7 +1091,10 @@
 										{#if verifyingComposio}<Spinner />{/if}
 									</button>
 									<Tooltip content={enable ? $i18n.t('Enabled') : $i18n.t('Disabled')}>
-										<Switch bind:state={enable} />
+										<Switch
+											bind:state={enable}
+											ariaLabel={$i18n.t('Toggle whether current connection is active.')}
+										/>
 									</Tooltip>
 								</div>
 								<p class="text-xs text-base-500">
@@ -1004,7 +1123,7 @@
 											required
 										/>
 
-										<Tooltip content={verifyLabel} className="shrink-0 flex items-center mr-1">
+										<Tooltip content={verifyLabel} className="shrink-0 flex items-center me-1">
 											<button
 												class="self-center p-1 bg-transparent hover:bg-base-100 dark:hover:bg-base-850 rounded-lg transition"
 												on:click={() => {
@@ -1030,7 +1149,10 @@
 										</Tooltip>
 
 										<Tooltip content={enable ? $i18n.t('Enabled') : $i18n.t('Disabled')}>
-											<Switch bind:state={enable} />
+											<Switch
+												bind:state={enable}
+												ariaLabel={$i18n.t('Toggle whether current connection is active.')}
+											/>
 										</Tooltip>
 									</div>
 								</div>
@@ -1117,6 +1239,7 @@
 												{#if type === 'mcp'}
 													<option value="oauth_2.1">{$i18n.t('OAuth 2.1')}</option>
 													<option value="oauth_2.1_static">{$i18n.t('OAuth 2.1 (Static)')}</option>
+													<option value="oauth_2.1_cimd">{$i18n.t('OAuth 2.1 (CIMD)')}</option>
 												{/if}
 											</select>
 										</div>
@@ -1145,6 +1268,14 @@
 													class={`flex items-center text-xs self-center translate-y-[1px] text-base-500`}
 												>
 													{$i18n.t('Uses OAuth 2.1 Dynamic Client Registration')}
+												</div>
+											{:else if auth_type === 'oauth_2.1_cimd'}
+												<div
+													class={`flex items-center text-xs self-center translate-y-[1px] text-base-500`}
+												>
+													{$i18n.t(
+														'Uses OAuth 2.1 Client ID Metadata Documents (needs a public HTTPS WEBUI_URL)'
+													)}
 												</div>
 											{:else if auth_type === 'oauth_2.1_static'}
 												<div class="flex flex-col gap-1.5 w-full mt-0.5">
@@ -1180,6 +1311,7 @@
 								<button
 									type="button"
 									class="flex items-center gap-1 text-xs text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-200 transition mt-2"
+									aria-expanded={showAdvanced}
 									on:click={() => (showAdvanced = !showAdvanced)}
 								>
 									<svg
@@ -1197,13 +1329,6 @@
 									{$i18n.t('Advanced')}
 								</button>
 							{/if}
-
-							<AccessButton
-								className="mt-2"
-								on:click={() => {
-									showAccessControlModal = true;
-								}}
-							/>
 						</div>
 
 						{#if showAdvanced && type !== 'composio'}
@@ -1362,24 +1487,24 @@
 							</div>
 						{/if}
 
-						<hr class=" border-base-100/50 dark:border-base-700/10 my-2.5 w-full" />
+						{#if showAdvanced || type === 'composio'}
+							<div class="flex flex-col w-full mt-2">
+								<label for="function-name-filter-list" class={`mb-0.5 text-xs text-base-500`}
+									>{$i18n.t('Function Name Filter List')}</label
+								>
 
-						<div class="flex flex-col w-full mt-2">
-							<label for="function-name-filter-list" class={`mb-1 text-xs text-base-500`}
-								>{$i18n.t('Function Name Filter List')}</label
-							>
-
-							<div class="flex-1">
-								<input
-									id="function-name-filter-list"
-									class={`w-full text-sm ${inputClass}`}
-									type="text"
-									bind:value={functionNameFilterList}
-									placeholder={$i18n.t('Enter function name filter list (e.g. func1, !func2)')}
-									autocomplete="off"
-								/>
+								<div class="flex-1">
+									<input
+										id="function-name-filter-list"
+										class={`w-full text-sm ${inputClass}`}
+										type="text"
+										bind:value={functionNameFilterList}
+										placeholder={$i18n.t('Enter function name filter list (e.g. func1, !func2)')}
+										autocomplete="off"
+									/>
+								</div>
 							</div>
-						</div>
+						{/if}
 					</div>
 
 					<div class="flex justify-between items-center pt-3 text-xs">
@@ -1417,7 +1542,7 @@
 	</div>
 </Modal>
 
-<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants />
+<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants allowTeams={false} />
 
 <ConfirmDialog
 	bind:show={showDeleteConfirmDialog}
