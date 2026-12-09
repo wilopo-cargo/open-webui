@@ -58,6 +58,9 @@ def public_model_params(params):
     )
     if 'compact_token_threshold' in params:
         public['compact_token_threshold'] = params['compact_token_threshold']
+    effort = params.get('reasoning_effort')
+    if isinstance(effort, str) and effort:
+        public['reasoning_effort'] = effort
     return public
 
 

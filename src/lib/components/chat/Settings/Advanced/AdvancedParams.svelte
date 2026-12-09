@@ -1,5 +1,6 @@
 <script lang="ts">
 	import UserSettingRow from '../UserSettingRow.svelte';
+	import ReasoningEffortSelect from '$lib/components/common/ReasoningEffortSelect.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
 	import Textarea from '$lib/components/common/Textarea.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
@@ -17,6 +18,7 @@
 	export let admin = false;
 	export let custom = false;
 	export let layout: 'stack' | 'grid' = 'stack';
+	export let showReasoningEffort = true;
 
 	const defaultParams = {
 		// Advanced
@@ -531,54 +533,33 @@
 		{/if}
 	</div>
 
-	<div class=" py-0.5 w-full justify-between">
-		<Tooltip
-			content={$i18n.t('settings.personal.general.parameters.reasoningEffort.description')}
-			placement="top-start"
-			className="inline-tooltip"
-		>
-			<UserSettingRow
-				let:labelId
-				className="w-full py-0.5"
-				labelClassName="self-center font-normal underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
+	{#if showReasoningEffort}
+		<div class="py-0.5 w-full justify-between">
+			<Tooltip
+				content={$i18n.t('settings.personal.general.parameters.reasoningEffort.description')}
+				placement="top-start"
+				className="inline-tooltip"
 			>
-				<span slot="label">
-					{$i18n.t('settings.personal.general.parameters.reasoningEffort.label')}
-				</span>
-				<button
-					id={`${labelId}-control`}
-					class="p-1 px-3 text-xs flex rounded-sm transition shrink-0 outline-hidden font-normal text-base-900 dark:text-base-100"
-					type="button"
-					on:click={() => {
-						params.reasoning_effort = (params?.reasoning_effort ?? null) === null ? 'medium' : null;
-						onParamChange('reasoning_effort', params.reasoning_effort);
-					}}
+				<UserSettingRow
+					let:labelId
+					className="w-full py-0.5"
+					labelClassName="self-center font-normal underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
 				>
-					{#if (params?.reasoning_effort ?? null) === null}
-						<span class="ml-2 self-center"> {$i18n.t('Default')} </span>
-					{:else}
-						<span class="ml-2 self-center"> {$i18n.t('Custom')} </span>
-					{/if}
-				</button>
-			</UserSettingRow>
-		</Tooltip>
-
-		{#if (params?.reasoning_effort ?? null) !== null}
-			<div class="flex mt-0.5 space-x-2">
-				<div class=" flex-1">
-					<input
-						class="text-sm w-full bg-transparent outline-hidden outline-none font-normal text-base-900 dark:text-base-100"
-						type="text"
-						aria-label={$i18n.t('settings.personal.general.parameters.reasoningEffort.label')}
-						placeholder={$i18n.t('Enter reasoning effort')}
-						bind:value={params.reasoning_effort}
-						on:change={() => onParamChange('reasoning_effort', params.reasoning_effort ?? null)}
-						autocomplete="off"
+					<span slot="label">
+						{$i18n.t('settings.personal.general.parameters.reasoningEffort.label')}
+					</span>
+					<ReasoningEffortSelect
+						id={`${labelId}-control`}
+						value={params.reasoning_effort ?? null}
+						onChange={(value) => {
+							params.reasoning_effort = value;
+							onParamChange('reasoning_effort', value);
+						}}
 					/>
-				</div>
-			</div>
-		{/if}
-	</div>
+				</UserSettingRow>
+			</Tooltip>
+		</div>
+	{/if}
 
 	<div class=" py-0.5 w-full justify-between">
 		<Tooltip

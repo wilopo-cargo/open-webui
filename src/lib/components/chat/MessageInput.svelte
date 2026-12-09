@@ -93,6 +93,7 @@
 	import VoiceRecording from './MessageInput/VoiceRecording.svelte';
 	import ModelSelector from './ModelSelector.svelte';
 	import ModelControls from './MessageInput/ModelControls.svelte';
+	import { reasoningEffortOptions } from '../common/ReasoningEffortSelect.svelte';
 
 	import ToolServersModal from './ToolServersModal.svelte';
 	import SkillsModal from './SkillsModal.svelte';
@@ -120,6 +121,9 @@
 	import MachineMenu from './MessageInput/MachineMenu.svelte';
 	import PlusAlt from '../icons/PlusAlt.svelte';
 	import Dropdown from '../common/Dropdown.svelte';
+	import DropdownMenu from '../common/DropdownMenu.svelte';
+	import Check from '../icons/Check.svelte';
+	import ChevronDown from '../icons/ChevronDown.svelte';
 
 	import CommandSuggestionList from './MessageInput/CommandSuggestionList.svelte';
 	import Knobs from '../icons/Knobs.svelte';
@@ -3029,6 +3033,45 @@
 												triggerClassName="items-center gap-1.5 rounded-lg pl-2 pr-1.5 py-1 text-[0.8125rem] font-normal text-base-600 transition-colors duration-100 hover:bg-base-50/40 hover:text-base-700 dark:text-base-300 dark:hover:bg-base-800/40 dark:hover:text-base-200"
 											/>
 										</div>
+										{#if selectedModels.length === 1 && selectedModels[0] && ($_user?.role === 'admin' || (($_user?.permissions?.chat?.controls ?? true) && ($_user?.permissions?.chat?.params ?? true)))}
+											{@const modelParams = (atSelectedModel ?? $models?.find((model) => model.id === selectedModels[0]))?.info?.params}
+											{@const modelEffort = modelParams && 'reasoning_effort' in modelParams ? modelParams.reasoning_effort : null}
+											{@const override = params.reasoning_effort ?? null}
+											{@const effort = override ?? (typeof modelEffort === 'string' ? modelEffort : null)}
+											{@const options = reasoningEffortOptions($i18n, effort)}
+											{@const label = options.find(({ value }) => value === effort)?.label}
+											<Dropdown align="end" visualViewportAware closeOnSelect>
+												<button
+													type="button"
+													aria-label={`${$i18n.t('settings.personal.general.parameters.reasoningEffort.label')}: ${label}`}
+													class="flex max-w-24 shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-normal text-base-600 transition-colors hover:bg-base-50/40 hover:text-base-700 focus-visible:outline-2 dark:text-base-300 dark:hover:bg-base-800/40 dark:hover:text-base-200"
+												>
+													<span class="truncate">{label}</span>
+													<ChevronDown className="size-3 shrink-0" />
+												</button>
+												<DropdownMenu slot="content" className="min-w-28">
+													{#each options as { value, label } (value)}
+														<button
+															type="button"
+															role="menuitemradio"
+															aria-checked={override === value}
+															class="focus-ring text-base-700 dark:text-base-100"
+															on:click={() => {
+																params.reasoning_effort = value;
+																onParamChange('reasoning_effort', value);
+															}}
+														>
+															<span class="min-w-0 flex-1 text-start"
+																>{value === null && typeof modelEffort === 'string'
+																	? `${label} (${reasoningEffortOptions($i18n, modelEffort).find((option) => option.value === modelEffort)?.label})`
+																	: label}</span
+															>
+															{#if override === value}<Check className="size-3! shrink-0" />{/if}
+														</button>
+													{/each}
+												</DropdownMenu>
+											</Dropdown>
+										{/if}
 									{/if}
 									<ModelControls
 										selectedModels={selectedModelIds}
