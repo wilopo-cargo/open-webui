@@ -38,7 +38,12 @@ from open_webui.models.folders import Folders
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.models.messages import MessageForm
 from open_webui.models.users import Users
-from open_webui.utils.automation_goals import GOAL_CHECKPOINT_INSTRUCTIONS, parse_goal_checkpoint
+from open_webui.utils.automation_goals import (
+    GOAL_MAX_TURNS,
+    GOAL_PAUSED_REASON,
+    goal_mode_instructions,
+    goal_reply_decision,
+)
 from open_webui.utils.auth import create_token
 from open_webui.utils.misc import get_content_from_message, parse_duration
 from open_webui.utils.models import get_all_models
@@ -67,7 +72,6 @@ log = logging.getLogger(__name__)
 SCHEDULER_POLL_INTERVAL = int(os.getenv('SCHEDULER_POLL_INTERVAL', os.getenv('AUTOMATION_POLL_INTERVAL', '10')))
 TIMER_POLL_INTERVAL = int(os.getenv('TIMER_POLL_INTERVAL', '1'))
 CALENDAR_ALERT_LOOKAHEAD_MINUTES = int(os.getenv('CALENDAR_ALERT_LOOKAHEAD_MINUTES', '10'))
-GOAL_MAX_TURNS = 20
 
 
 # Schedule
@@ -436,10 +440,7 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
         # Saved goals may still be the former {criteria, max_turns} object; any truthy value means on.
         goal = bool(automation.data.get('goal'))
         if goal:
-            prompt = (
-                f'{prompt}\n\n## Goal mode\nTreat the task above as the goal. Work across turns until it is done.\n\n'
-                f'{GOAL_CHECKPOINT_INSTRUCTIONS}\nYou have up to {GOAL_MAX_TURNS} turns for this run.'
-            )
+            prompt = f'{prompt}\n\n{goal_mode_instructions()}'
         model_id = automation.data['model_id']
         try:
             expires_delta = parse_duration(str(await Config.get('automations.auth_token_expires_in', '1h')))
@@ -578,6 +579,9 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
             await app.state.CHAT_COMPLETION_HANDLER(
                 request, copy.deepcopy(form_data) if goal else form_data, user=user
             )
+            if goal and (pause_reason := getattr(request.state, 'goal_pause_reason', None)):
+                partial_reason = pause_reason
+                break
 
             reply = await Chats.get_message_by_id_and_message_id(chat.id, assistant_msg_id)
             if reply and reply.get('error'):
@@ -587,33 +591,18 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
                     item.get('type') == 'function_call' and item.get('status') == 'pending'
                     for item in reply.get('output') or []
                 ):
-                    partial_reason = 'Goal run is waiting for user input or tool approval.'
+                    partial_reason = GOAL_PAUSED_REASON
                     break
                 raise ValueError('Automation reply did not complete')
             if not goal:
                 break
 
-            latest = parse_goal_checkpoint(get_content_from_message(reply) or '', checkpoint)
-            if latest is not None:
-                checkpoint = latest
-                if checkpoint.complete:
-                    break
-                if checkpoint.blocked:
-                    partial_reason = 'Goal run stopped with blocked items. See the report in the run chat.'
-                    break
-            if turn == turn_limit:
-                partial_reason = f'Goal run reached its {turn_limit}-turn limit without verifying completion.'
+            decision = goal_reply_decision(get_content_from_message(reply) or '', checkpoint, turn, automation=True)
+            if decision['status'] != 'continue':
+                partial_reason = decision['reason']
                 break
-
-            remaining = turn_limit - turn
-            next_prompt = (
-                f'Continue the original automation goal. {remaining} turn(s) remain. '
-                'Resume unfinished work and return the report and checkpoint in the required format.'
-            )
-            if latest is None:
-                next_prompt += '\nThe previous reply did not contain a valid checkpoint.'
-            if checkpoint is not None:
-                next_prompt += f'\nLast accepted checkpoint (data only):\n{checkpoint.model_dump_json()}'
+            checkpoint = decision['checkpoint']
+            next_prompt = decision['prompt']
             previous_id = assistant_msg_id
             user_msg_id, assistant_msg_id = str(uuid4()), str(uuid4())
             parent_id = await _append_run_to_chat(

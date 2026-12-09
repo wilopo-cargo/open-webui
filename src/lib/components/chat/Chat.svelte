@@ -243,6 +243,7 @@
 		machineContext?: MachineContext | null;
 		chatVariables?: Record<string, any>;
 		submit?: boolean;
+		goalModeEnabled?: boolean;
 		selectedModels: string[];
 		params: Record<string, any>;
 		history: typeof history;
@@ -671,6 +672,24 @@
 	let selectedVideoModelId = '';
 	let webSearchEnabled = false;
 	let codeInterpreterEnabled = false;
+	type GoalTurn = { turn: number; checkpoint: Record<string, unknown> | null };
+	type GoalDecision = {
+		status: 'continue' | 'complete' | 'partial' | 'waiting';
+		reason: string | null;
+		checkpoint: GoalTurn['checkpoint'];
+		prompt: string | null;
+	};
+	type ActiveGoalTurn = { request: GoalTurn; messageId: string | null };
+
+	let goalModeEnabled = false;
+	// Only the view that sent this turn can continue it.
+	let activeGoal: ActiveGoalTurn | null = null;
+	const handleGoalModeToggle = (enabled: boolean) => {
+		goalModeEnabled = enabled;
+		if (!enabled) activeGoal = null;
+	};
+	$: if (selectedModelIds.length > 1) handleGoalModeToggle(false);
+
 	let webSearchActive = false;
 	let showWebSearchConfirm = false;
 	let pendingWebSearchPrompt: string | null = null;
@@ -1279,6 +1298,7 @@
 	};
 
 	const navigateHandler = async () => {
+		handleGoalModeToggle(false);
 		cacheOpenChat();
 		loading = true;
 		selectedFolder.set(null);
@@ -1325,6 +1345,8 @@
 	};
 
 	const initEmbeddedDraft = async () => {
+		activeGoal = null;
+		goalModeEnabled = embeddedDraft?.goalModeEnabled ?? false;
 		const signal = startChatLoad();
 		modelDefaults = null;
 		machineContext = embeddedDraft?.machineContext ?? null;
@@ -2162,6 +2184,7 @@
 					autoScrollToBottom();
 				} else if (type === 'chat:active') {
 					if (!data?.active) {
+						if (activeGoal?.messageId === event.message_id) activeGoal = null;
 						taskIds = null;
 						if ($chatId && !$temporaryChat && hasPendingAssistantLeaf(event?.message_id ?? null)) {
 							await loadChat();
@@ -2179,7 +2202,45 @@
 						await chatCompletionEventHandler(data, message, event.chat_id, event.shared);
 					}
 					autoScrollToBottom();
+				} else if (type === 'chat:goal') {
+					const decision: GoalDecision | null = data;
+					if (
+						!decision ||
+						!goalModeEnabled ||
+						!activeGoal ||
+						activeGoal.messageId !== event.message_id ||
+						event.chat_id !== $chatId
+					)
+						return;
+
+					const { turn } = activeGoal.request;
+					activeGoal = null;
+					if (decision.status === 'complete') {
+						toast.success($i18n.t('Goal completed'));
+					} else if (decision.status === 'waiting') {
+						toast.warning($i18n.t('Waiting for your input'));
+					} else if (decision.status === 'partial') {
+						toast.warning($i18n.t('Partial: {{reason}}', { reason: decision.reason }));
+					} else if (
+						decision.status === 'continue' &&
+						decision.prompt &&
+						message.id === history.currentId &&
+						message.done &&
+						!message.error &&
+						messageQueue.length === 0
+					) {
+						try {
+							await submitPrompt(decision.prompt, [], null, {
+								turn: turn + 1,
+								checkpoint: decision.checkpoint
+							});
+						} catch (error) {
+							toast.error(String(error));
+						}
+					}
+					return;
 				} else if (type === 'chat:tasks:cancel') {
+					if (activeGoal?.messageId === event.message_id) activeGoal = null;
 					for (const interaction of browserInteractions) {
 						if (interaction.messageId === event.message_id) {
 							resolveBrowserInteraction(interaction, { status: 'cancelled', answers: {} });
@@ -2585,6 +2646,7 @@
 			});
 
 		return () => {
+			activeGoal = null;
 			try {
 				cacheOpenChat();
 				cancelBrowserInteractions();
@@ -3314,6 +3376,7 @@
 		temporary,
 		url = initialPage || preserveTabs ? undefined : $page.url
 	} = {}) => {
+		handleGoalModeToggle(false);
 		if (!loading && !$temporaryChat) void saveDraft(getChatInputDraft(), getDraftChatId(), false);
 		const destinationFolder = $selectedFolder
 			? (structuredClone($selectedFolder) as FolderDetails)
@@ -3999,6 +4062,8 @@
 	// The backend queues messages sent to your own saved chat while a reply runs; the reply ends at its next
 	// step and they are answered next. Files on a machine stay in this browser's queue.
 	const usesBackendQueue = (messageFiles: any[] = []) =>
+		// Goal turns must be sent by this view; backend-queued replies inherit the previous turn's settings.
+		!goalModeEnabled &&
 		($settings?.enableMessageQueue ?? true) &&
 		!$temporaryChat &&
 		!!$chatId &&
@@ -4115,13 +4180,14 @@
 	};
 
 	// Takes back a message whose chat could not be set up; it returns to the input after any draft.
-	const unsendMessage = async (id: string) => {
+	const unsendMessage = async (id: string, restoreDraft = true) => {
 		const message = history.messages[id];
 		const parent = history.messages[message?.parentId];
 		if (parent) parent.childrenIds = parent.childrenIds.filter((childId: string) => childId !== id);
 		delete history.messages[id];
 		if (history.currentId === id) history.currentId = message.parentId;
 		history = history;
+		if (!restoreDraft) return;
 		files = [...files, ...(message.files ?? [])];
 		// An emptied chat shows the placeholder's input again.
 		await tick();
@@ -4384,6 +4450,15 @@
 			usage
 		} = data;
 
+		// Native agents can pause for approval without sending a goal decision.
+		if (
+			activeGoal?.messageId === message.id &&
+			message.model?.startsWith('agent:') &&
+			done === false &&
+			output?.some((item) => item.type === 'function_call' && item.status === 'pending')
+		)
+			activeGoal = null;
+
 		if (error) {
 			if (shared) message.error = error;
 			else handleOpenAIError(error, message);
@@ -4513,7 +4588,8 @@
 	const submitPrompt = async (
 		inputContent: string,
 		inputFiles: any[],
-		bridgeRequest: { userMessageId: string; modelId: string } | null = null
+		bridgeRequest: { userMessageId: string; modelId: string } | null = null,
+		continuation: GoalTurn | null = null
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
@@ -4526,6 +4602,13 @@
 			messageInput?.setText(prompt);
 			return { status: 'deferred' as const };
 		}
+		const goal: ActiveGoalTurn | null =
+			goalModeEnabled && selectedModelIds.length === 1 && !bridgeRequest
+				? { request: continuation ?? { turn: 1, checkpoint: null }, messageId: null }
+				: null;
+		if (continuation && !goal) return { status: 'rejected' as const };
+		activeGoal = goal;
+
 		const _files = structuredClone(inputFiles);
 
 		chatFiles.push(
@@ -4597,12 +4680,15 @@
 			processing = '';
 		}
 		if (_chatId === null) {
-			if (!existingUserMessage && history === currentHistory) await unsendMessage(userMessageId);
+			if (activeGoal === goal) activeGoal = null;
+			if (!existingUserMessage && history === currentHistory)
+				await unsendMessage(userMessageId, !continuation);
 			return { status: 'rejected' as const };
 		}
 
 		return await sendMessage(history, userMessageId, {
-			modelId: bridgeRequest?.modelId ?? null
+			modelId: bridgeRequest?.modelId ?? null,
+			goal
 		});
 	};
 
@@ -5086,6 +5172,8 @@
 			return { status: 'deferred' };
 		}
 
+		activeGoal = null;
+
 		// Uploads need the chat first. Otherwise the message shows at once and submitPrompt sets
 		// up the chat, which can take several round trips (e.g. a folder's working directory).
 		if (
@@ -5182,13 +5270,15 @@
 			modelId = null,
 			modelIdx = null,
 			regenerationPrompt = null,
-			regenerationMessageId = null
+			regenerationMessageId = null,
+			goal = null
 		}: {
 			messages?: any[] | null;
 			modelId?: string | null;
 			modelIdx?: number | null;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
+			goal?: ActiveGoalTurn | null;
 		} = {}
 	) => {
 		const parent = _history.messages[parentId];
@@ -5323,7 +5413,8 @@
 						// Send message_ids even for single-column regenerations to preserve modelIdx on reload.
 						messageIdsList: messageIdsList.length > 0 ? messageIdsList : undefined,
 						regenerationPrompt,
-						regenerationMessageId
+						regenerationMessageId,
+						goal
 					}
 				);
 				submittedTaskIds =
@@ -5341,7 +5432,7 @@
 		};
 	};
 
-	const getFeatures = () => {
+	const getFeatures = (goal: GoalTurn | null = null) => {
 		let features = {};
 
 		if ($config?.features)
@@ -5376,7 +5467,7 @@
 			features = { ...features, memory: true };
 		}
 
-		return features;
+		return goal ? { ...features, goal } : features;
 	};
 
 	const getStopTokens = () => {
@@ -5404,12 +5495,14 @@
 			messageIdsList,
 			regenerationPrompt,
 			regenerationMessageId,
-			continueResponse = false
+			continueResponse = false,
+			goal = null
 		}: {
 			messageIdsList?: Array<{ model_id: string; message_id: string }>;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
 			continueResponse?: boolean;
+			goal?: ActiveGoalTurn | null;
 		} = {}
 	) => {
 		const responseMessage = _history.messages[responseMessageId];
@@ -5547,6 +5640,26 @@
 			$config?.features?.enable_tool_servers && (model.info?.meta?.capabilities?.terminal ?? true);
 		const useChatVariablesFallback = !_chatId || $temporaryChat || isTemporaryChatId(_chatId);
 
+		const currentGoal =
+			goal &&
+			activeGoal === goal &&
+			goalModeEnabled &&
+			selectedModelIds.length === 1 &&
+			$chatId === _chatId &&
+			history.currentId === responseMessageId
+				? goal
+				: null;
+		if (!currentGoal && goal && goal.request.turn > 1) {
+			// Stop or toggle-off may win while the continuation is being staged.
+			if ($chatId === _chatId && history.currentId === responseMessageId) {
+				delete history.messages[responseMessageId];
+				history.currentId = userMessage.id;
+				await unsendMessage(userMessage.id, false);
+			}
+			return null;
+		}
+		if (currentGoal) currentGoal.messageId = responseMessageId;
+
 		const res = await generateOpenAIChatCompletion(
 			localStorage.token,
 			{
@@ -5578,7 +5691,7 @@
 				skill_ids: skillIds.length > 0 ? skillIds : undefined,
 				machine_id: machineEnabled && requestMachineId ? requestMachineId : null,
 				machine_cwd: !_chatId ? requestMachineCwd : undefined,
-				features: getFeatures(),
+				features: getFeatures(currentGoal?.request),
 				variables: {
 					...getPromptVariables(
 						$user?.name,
@@ -5622,6 +5735,7 @@
 			},
 			`${WEBUI_BASE_URL}/api`
 		).catch(async (error) => {
+			if (activeGoal === currentGoal) activeGoal = null;
 			console.log(error);
 
 			let errorMessage = error;
@@ -5747,6 +5861,7 @@
 	};
 
 	const handleOpenAIError = (error, responseMessage) => {
+		if (activeGoal?.messageId === responseMessage.id) activeGoal = null;
 		const responseFailed = responseMessage.done && responseMessage.error;
 		const errorMessage = getErrorMessage(error, $i18n.t('Server connection failed'));
 		responseMessage.error = { content: errorMessage };
@@ -5764,6 +5879,7 @@
 		const responseMessage = messageId ? history.messages[messageId] : null;
 		if (responseMessage && (responseMessage.user_id ?? chat?.user_id ?? $user?.id) !== $user?.id)
 			return;
+		activeGoal = null;
 		eventTarget.dispatchEvent(new CustomEvent('voice:cancel_animation'));
 		cancelBrowserInteractions();
 		if (bridge?.connected && responseMessage) responseMessage.bridgeStopping = true;
@@ -6101,6 +6217,7 @@
 			temporary: $temporaryChat,
 			machineId: $selectedMachineId,
 			machineContext,
+			goalModeEnabled,
 			controls: getChatInputControls(),
 			prompt: text ?? '',
 			files: inputFiles,
@@ -6808,6 +6925,8 @@
 										{pendingOAuthTools}
 										{oauthRedirectHandler}
 										bind:webSearchEnabled
+										{goalModeEnabled}
+										onGoalModeToggle={handleGoalModeToggle}
 										bind:atSelectedModel
 										bind:showCommands
 										bind:dragged
@@ -6946,6 +7065,8 @@
 										{pendingOAuthTools}
 										{oauthRedirectHandler}
 										bind:webSearchEnabled
+										{goalModeEnabled}
+										onGoalModeToggle={handleGoalModeToggle}
 										bind:atSelectedModel
 										bind:showCommands
 										bind:dragged
@@ -7032,6 +7153,8 @@
 									bind:selectedVideoModelId
 									bind:codeInterpreterEnabled
 									bind:webSearchEnabled
+									{goalModeEnabled}
+									onGoalModeToggle={handleGoalModeToggle}
 									bind:atSelectedModel
 									bind:showCommands
 									bind:dragged

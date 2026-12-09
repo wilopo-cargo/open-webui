@@ -271,6 +271,8 @@
 	export let selectedVideoModelId = '';
 	export let webSearchEnabled = false;
 	export let codeInterpreterEnabled = false;
+	export let goalModeEnabled = false;
+	export let onGoalModeToggle: ((enabled: boolean) => void) | null = null;
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 
@@ -2741,6 +2743,35 @@
 											{/if}
 										</svelte:fragment>
 									</InputMenu>
+
+									{#if onGoalModeToggle}
+										<Tooltip content={$i18n.t('Goal mode')} placement="top">
+											<button
+												type="button"
+												aria-label={$i18n.t('Goal mode')}
+												aria-pressed={goalModeEnabled}
+												disabled={disabled || selectedModelIds.length > 1}
+												on:click={() => onGoalModeToggle?.(!goalModeEnabled)}
+												class="ml-1 flex h-[1.875rem] shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-50 {goalModeEnabled
+													? 'bg-sky-50 text-sky-700 hover:bg-sky-100 dark:bg-sky-400/10 dark:text-sky-300'
+													: 'text-base-700 hover:bg-base-100/40 dark:text-base-0 dark:hover:bg-base-800/40'}"
+											>
+												<svg
+													aria-hidden="true"
+													viewBox="0 0 24 24"
+													fill="none"
+													stroke="currentColor"
+													stroke-width="1.75"
+													class="size-4"
+												>
+													<circle cx="12" cy="12" r="9" />
+													<circle cx="12" cy="12" r="5" />
+													<circle cx="12" cy="12" r="1" />
+												</svg>
+												{$i18n.t('Goal')}
+											</button>
+										</Tooltip>
+									{/if}
 
 									<div
 										aria-hidden="true"

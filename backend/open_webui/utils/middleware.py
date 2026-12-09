@@ -89,6 +89,12 @@ from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.audit import log_model_usage
 from open_webui.utils.auth import get_verified_user_by_id
+from open_webui.utils.automation_goals import (
+    GOAL_PAUSED_REASON,
+    GOAL_SIGN_IN_REASON,
+    goal_mode_instructions,
+    goal_reply_decision,
+)
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
@@ -2456,7 +2462,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     form_data = await convert_url_images_to_base64(form_data, user=user)
 
-    event_caller = await get_event_call(metadata)
+    event_caller = await get_chat_event_caller(request, metadata, event_emitter)
 
     extra_params = {
         '__event_emitter__': event_emitter,
@@ -2644,6 +2650,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         form_data['messages'],
                         append=True,
                     )
+
+    if goal := metadata.get('goal'):
+        form_data['messages'] = add_or_update_system_message(
+            goal_mode_instructions(goal['turn']), form_data['messages'], append=True
+        )
 
     form_data['messages'] = set_tool_approval_prompt(form_data['messages'])
     tool_ids = form_data.pop('tool_ids', None)
@@ -2966,6 +2977,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                             )
                         elif is_composio:
                             raise ValueError(error_content) from None
+                        if recovery_status == 'auth_needed':
+                            await emit_chat_goal(request, event_emitter, metadata, pause_reason=GOAL_SIGN_IN_REASON)
                         continue
                     if result is None:
                         continue
@@ -3425,7 +3438,20 @@ async def preload_skills(messages: list[dict], skill_ids: set[str], tool: dict |
     return output
 
 
-async def get_event_emitter_and_caller(metadata):
+async def get_chat_event_caller(request, metadata, event_emitter):
+    caller = await get_event_call(metadata)
+    if not caller or not (metadata.get('goal') or getattr(request.state, 'automation_goal_turn', False) is True):
+        return caller
+
+    async def call(event):
+        if event.get('type') in {'confirmation', 'input', 'request:user_input', 'request:elicitation'}:
+            await emit_chat_goal(request, event_emitter, metadata, pause_reason=GOAL_PAUSED_REASON)
+        return await caller(event)
+
+    return call
+
+
+async def get_event_emitter_and_caller(request, metadata):
     event_emitter = None
     event_caller = None
 
@@ -3438,13 +3464,13 @@ async def get_event_emitter_and_caller(metadata):
     # event_caller needs session_id — it calls back to a specific
     # websocket session (used by direct tools, pyodide code interpreter).
     if metadata.get('session_id') and metadata.get('chat_id') and metadata.get('message_id'):
-        event_caller = await get_event_call(metadata)
+        event_caller = await get_chat_event_caller(request, metadata, event_emitter)
 
     return event_emitter, event_caller
 
 
 async def build_chat_response_context(request, form_data, user, model, metadata, tasks, events):
-    event_emitter, event_caller = await get_event_emitter_and_caller(metadata)
+    event_emitter, event_caller = await get_event_emitter_and_caller(request, metadata)
     assistant_message = None
     if metadata.get('assistant_message_id'):
         # Preserve the original output before request conversion strips it from temporary chats.
@@ -3554,7 +3580,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
     if not isinstance(output, list):
         return False
 
-    event_emitter, event_caller = await get_event_emitter_and_caller(metadata)
+    event_emitter, event_caller = await get_event_emitter_and_caller(request, metadata)
     citation_source_ids = metadata.setdefault('citation_source_ids', {})
     get_source_context(
         message.get('sources') or metadata.get('sources', []), citation_source_ids, include_content=False
@@ -4351,6 +4377,29 @@ async def outlet_filter_handler(ctx):
         log.debug('Error running outlet filters: %s', e)
 
 
+async def emit_chat_goal(request, event_emitter, metadata, output=None, *, pause_reason=None, finish_reason=None):
+    if pause_reason is not None and getattr(request.state, 'automation_goal_turn', False) is True:
+        # Automation turns do not send chat:goal. Report the first pause to their runner.
+        if not getattr(request.state, 'goal_pause_reason', None):
+            request.state.goal_pause_reason = pause_reason
+        return
+
+    goal = metadata.get('goal')
+    if (
+        not goal
+        or not event_emitter
+        or not metadata.get('session_id')
+        or metadata.get('goal_paused')
+        or finish_reason in {'failed', 'cancelled', 'canceled', 'error'}
+    ):
+        return
+    if pause_reason is not None:
+        # Live tool interactions can resume this reply, but not the frontend goal loop.
+        metadata['goal_paused'] = True
+    decision = goal_reply_decision(get_output_text(output), goal['checkpoint'], goal['turn'], pause_reason=pause_reason)
+    await event_emitter({'type': 'chat:goal', 'data': decision})
+
+
 async def non_streaming_chat_response_handler(response, ctx):
     request = ctx['request']
 
@@ -4422,10 +4471,11 @@ async def non_streaming_chat_response_handler(response, ctx):
             # Native tools only run on the streaming path; still finish the turn.
             tool_calls = choices[0].get('message', {}).get('tool_calls') if choices else None
 
+            goal_reply = metadata.get('goal') and 'error' not in response_data
             if (continuing and 'error' not in response_data) or (
-                not continuing and choices and (content or response_output or tool_calls)
+                not continuing and choices and (content or response_output or tool_calls or goal_reply)
             ):
-                if content or response_output or tool_calls or continuing:
+                if content or response_output or tool_calls or continuing or goal_reply:
                     if not continuing:
                         await event_emitter(
                             {
@@ -4539,6 +4589,11 @@ async def non_streaming_chat_response_handler(response, ctx):
                                 'output': response_output,
                                 **({'usage': usage} if usage else {}),
                             },
+                        )
+
+                    if 'error' not in response_data:
+                        await emit_chat_goal(
+                            request, event_emitter, metadata, response_output, finish_reason=finish_reason
                         )
 
                     await publish_chat_finished_event(request, user, metadata, title, content, response_output)
@@ -4986,6 +5041,7 @@ async def streaming_chat_response_handler(response, ctx):
 
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
+            response_failed = False
             last_response_id = None
 
             def is_message_continuation() -> bool:
@@ -5059,6 +5115,8 @@ async def streaming_chat_response_handler(response, ctx):
                 return error if isinstance(error, (str, dict)) else str(error)
 
             async def emit_message_error(error_content):
+                nonlocal response_failed
+                response_failed = True
                 if save_to_chat:
                     await Chats.upsert_message_to_chat_by_id_and_message_id(
                         metadata['chat_id'],
@@ -5071,6 +5129,10 @@ async def streaming_chat_response_handler(response, ctx):
                         'data': {'error': {'content': error_content}},
                     }
                 )
+
+            async def emit_paused_completion():
+                await event_emitter({'type': 'chat:completion', 'data': {'output': full_output()}})
+                await emit_chat_goal(request, event_emitter, metadata, pause_reason=GOAL_PAUSED_REASON)
 
             reasoning_tags_param = metadata.get('params', {}).get('reasoning_tags')
             DETECT_REASONING_TAGS = reasoning_tags_param is not False
@@ -6295,7 +6357,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 form_data,
                                 metadata,
                             )
-                        await event_emitter({'type': 'chat:completion', 'data': {'output': full_output()}})
+                        await emit_paused_completion()
                         return
                     elif ask_user_staged:
                         # Live questions await the socket callback, not the saved-chat resolver.
@@ -6317,14 +6379,7 @@ async def streaming_chat_response_handler(response, ctx):
                             form_data,
                             metadata,
                         )
-                        await event_emitter(
-                            {
-                                'type': 'chat:completion',
-                                'data': {
-                                    'output': full_output(),
-                                },
-                            }
-                        )
+                        await emit_paused_completion()
                         return
 
                     await emit_output()
@@ -6473,7 +6528,7 @@ async def streaming_chat_response_handler(response, ctx):
                         await pause_for_tool_approval(
                             metadata['chat_id'], metadata['message_id'], full_output(), form_data, metadata
                         )
-                        await event_emitter({'type': 'chat:completion', 'data': {'output': full_output()}})
+                        await emit_paused_completion()
                         return
 
                     await emit_output()
@@ -6956,6 +7011,8 @@ async def streaming_chat_response_handler(response, ctx):
                         'data': data,
                     }
                 )
+                if not response_failed:
+                    await emit_chat_goal(request, event_emitter, metadata, current_output, finish_reason=finish_reason)
 
                 ctx['assistant_message'] = {
                     'content': get_output_text(current_output)
