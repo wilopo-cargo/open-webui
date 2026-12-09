@@ -24,7 +24,7 @@ def test_goal_checkpoint_protocol():
             'next_step': '',
             **changes,
         }
-        return f'Report\n\n```automation-goal\n{json.dumps(checkpoint)}\n```'
+        return f'Report\n\n```goal-checkpoint\n{json.dumps(checkpoint)}\n```'
 
     checked = {'status': 'checked', 'note': 'Verified record A'}
     pending = {'status': 'pending', 'note': 'Resume at page 4, cursor: `004:x`'}
@@ -46,6 +46,7 @@ def test_goal_checkpoint_protocol():
 
     progress = parse_goal_checkpoint(early_final, initial)
     assert progress is not None and not progress.complete and not progress.blocked
+    assert parse_goal_checkpoint(early_final.replace('```goal-checkpoint', '```automation-goal', 1), initial) == progress
     assert progress.items['B'].note == pending['note']
     assert parse_goal_checkpoint(reply(items={'A': checked}), progress) is None
     assert parse_goal_checkpoint(reply(items={**discovered, 'C': checked}, next_step='Resume B'), progress) is None
@@ -112,13 +113,15 @@ def test_goal_turn_decisions():
         'next_step': 'Verify record A',
         'needs_user': False,
     }
-    reply = f'Report\n\n```automation-goal\n{json.dumps(checkpoint)}\n```'
+    reply = f'Report\n\n```goal-checkpoint\n{json.dumps(checkpoint)}\n```'
     decision = goal_reply_decision(reply, None, 1)
     assert decision['status'] == 'continue'
     assert decision['reason'] is None
     assert decision['checkpoint'] == checkpoint
     assert decision['prompt'].startswith('Continue the original goal. 19 turn(s) remain. ')
-    assert json.loads(decision['prompt'].splitlines()[-1]) == checkpoint
+    opening, data, closing = decision['prompt'].splitlines()[-3:]
+    assert (opening, closing) == ('```goal-checkpoint', '```')
+    assert json.loads(data) == checkpoint
     assert GoalRequest.model_validate({'turn': 2, 'checkpoint': decision['checkpoint']}).model_dump() == {
         'turn': 2,
         'checkpoint': checkpoint,
@@ -135,7 +138,7 @@ def test_goal_turn_decisions():
     assert goal_mode_instructions(2).endswith('This is turn 2. 18 turn(s) remain after this reply.')
 
     waiting = {**checkpoint, 'needs_user': True, 'next_step': 'Provide the record ID.'}
-    waiting_reply = f'Report\n\n```automation-goal\n{json.dumps(waiting)}\n```'
+    waiting_reply = f'Report\n\n```goal-checkpoint\n{json.dumps(waiting)}\n```'
     assert goal_reply_decision(waiting_reply, checkpoint, 2, automation=True) == {
         'status': 'waiting',
         'reason': 'Goal run needs user input. Provide the record ID.',
@@ -156,7 +159,7 @@ def test_goal_turn_decisions():
         }
 
     completed = {**checkpoint, 'items': {'A': {'status': 'checked', 'note': 'Verified row 4'}}, 'next_step': ''}
-    reply = f'Report\n\n```automation-goal\n{json.dumps(completed)}\n```'
+    reply = f'Report\n\n```goal-checkpoint\n{json.dumps(completed)}\n```'
     assert goal_reply_decision(reply, checkpoint, GOAL_MAX_TURNS) == {
         'status': 'complete',
         'reason': None,

@@ -16,6 +16,7 @@
 	import FloatingButtons from '../ContentRenderer/FloatingButtons.svelte';
 	import { createMessagesList, replaceOutsideCode } from '$lib/utils';
 	import { getCitations } from '$lib/utils/citations';
+	import { stripGoalCheckpoint } from '$lib/utils/goalCheckpoint';
 
 	/**
 	 * Extracts all top-level <details>...</details> blocks from content,
@@ -130,12 +131,14 @@
 	};
 
 	/** @param {string} messageContent */
-	const formatMessageContent = (messageContent) =>
-		model?.info?.meta?.capabilities?.citations == false
-			? replaceOutsideCode(messageContent, (segment) =>
+	const formatMessageContent = (messageContent) => {
+		const report = stripGoalCheckpoint(messageContent);
+		return model?.info?.meta?.capabilities?.citations == false
+			? replaceOutsideCode(report, (segment) =>
 					segment.replace(/\s*(\[(?:\d+(?:#[^,\]\s]+)?(?:,\s*\d+(?:#[^,\]\s]+)?)*)\])+/g, '')
 				)
-			: messageContent;
+			: report;
+	};
 
 	const initialContent = content;
 	const initialOutputText = getOutputText(output);
@@ -335,7 +338,7 @@
 			/>
 		</div>
 	{:else}
-		{@const extracted = extractDetailsBlocks(content)}
+		{@const extracted = extractDetailsBlocks(stripGoalCheckpoint(content))}
 
 		{#if extracted.detailsContent}
 			<!-- Render structural blocks (tool calls, reasoning, etc.) through Markdown -->

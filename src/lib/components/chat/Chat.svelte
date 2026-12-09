@@ -105,6 +105,7 @@
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
 	import { routeAvatarAnimation } from '$lib/utils/voice-avatar';
 	import { createTemporaryChatId, isSavedChatId, isTemporaryChatId } from '$lib/utils/chatId';
+	import { stripGoalCheckpoint } from '$lib/utils/goalCheckpoint';
 	import { canUseTemporaryChats } from '$lib/utils/settings-access';
 	import { resolveLocalizedModelPromptSuggestions } from '$lib/utils/localizedContent';
 	import { resumeTemporaryChat } from '$lib/apis';
@@ -4536,8 +4537,9 @@
 				await processNextInQueue(chatId);
 				return;
 			}
-			const visibleContent =
-				getOutputText(message?.output) || removeAllDetails(message?.content ?? '');
+			const visibleContent = stripGoalCheckpoint(
+				getOutputText(message?.output) || removeAllDetails(message?.content ?? '')
+			);
 
 			if ($settings.responseAutoCopy) {
 				copyToClipboard(visibleContent);

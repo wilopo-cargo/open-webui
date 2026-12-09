@@ -9,6 +9,7 @@
 	import { resolveChatMessageToolCall } from '$lib/apis/chats';
 	import { settings } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
+	import { stripGoalCheckpoint } from '$lib/utils/goalCheckpoint';
 
 	import Markdown from './Markdown.svelte';
 	import ConsecutiveDetailsGroup from './Markdown/ConsecutiveDetailsGroup.svelte';
@@ -130,7 +131,7 @@
 					toolbar_id: commentToolbarId
 				}}
 			>
-				{displayItem.text}
+				{stripGoalCheckpoint(displayItem.text)}
 			</div>
 		{/if}
 	{:else if displayItem.type === 'visualization'}

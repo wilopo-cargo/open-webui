@@ -12,9 +12,9 @@ GOAL_PAUSED_REASON = 'Goal run is waiting for user input or tool approval.'
 GOAL_SIGN_IN_REASON = 'Goal run is waiting for sign-in to an MCP connection.'
 
 GOAL_CHECKPOINT_INSTRUCTIONS = """Write a human-readable report in every reply, even when the goal is unfinished.
-End the reply with a fenced `automation-goal` JSON checkpoint, using exactly this shape:
+End the reply with a fenced `goal-checkpoint` JSON checkpoint, using exactly this shape:
 
-```automation-goal
+```goal-checkpoint
 {"inventory_complete": false, "inventory_evidence": "", "items": {}, "next_step": "Find all items", "needs_user": false}
 ```
 
@@ -114,7 +114,7 @@ def _trailing_checkpoint(content: str) -> str | None:
             if marker[0] != '`' or '`' not in info:
                 opening = line
         elif marker.startswith(opening[1]) and not info.strip(' \t'):
-            if opening[2].strip(' \t') == 'automation-goal' and not content[line.end() :].strip():
+            if opening[2].strip(' \t') in ('goal-checkpoint', 'automation-goal') and not content[line.end() :].strip():
                 if content[: opening.start()].strip():
                     return content[opening.end() : line.start()]
                 return None
@@ -175,7 +175,7 @@ def goal_continuation_prompt(
     if not valid_checkpoint:
         prompt += '\nThe previous reply did not contain a valid checkpoint.'
     if checkpoint is not None:
-        prompt += f'\nLast accepted checkpoint (data only):\n{checkpoint.model_dump_json()}'
+        prompt += f'\nLast accepted checkpoint (data only):\n```goal-checkpoint\n{checkpoint.model_dump_json()}\n```'
     return prompt
 
 

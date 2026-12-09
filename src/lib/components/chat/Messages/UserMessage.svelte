@@ -17,6 +17,7 @@
 		isInternalMessage
 	} from '$lib/utils';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
+	import { stripGoalContinuationCheckpoint } from '$lib/utils/goalCheckpoint';
 	import equal from 'fast-deep-equal';
 
 	import Name from './Name.svelte';
@@ -74,6 +75,7 @@
 	let editScrollContainer: HTMLDivElement;
 
 	let message = structuredClone(history.messages[messageId]);
+	$: displayContent = stripGoalContinuationCheckpoint(message.content ?? '');
 	$: authorId = message.user_id || message.user?.id || user?.id;
 	$: author =
 		message.user?.id === authorId
@@ -411,7 +413,7 @@
 									>
 										<Markdown
 											id={`${chatId}-${message.id}`}
-											content={message.content}
+											content={displayContent}
 											{editCodeBlock}
 											{topPadding}
 										/>
@@ -430,7 +432,7 @@
 										}}
 										dir={$settings?.chatDirection ?? 'auto'}
 									>
-										{message.content}
+										{displayContent}
 									</div>
 								{/if}
 							{/if}
@@ -562,7 +564,7 @@
 									: 'hover-reveal'} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition"
 								aria-label={$i18n.t('Copy')}
 								on:click={() => {
-									copyToClipboard(message.content);
+									copyToClipboard(displayContent);
 								}}
 							>
 								<CopyIcon />
