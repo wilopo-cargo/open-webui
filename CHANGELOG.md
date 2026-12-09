@@ -51,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve deferred Tool Search dispatch and the ERP bridge's static OAuth and current-turn CSV constraints. Before any production upgrade, back up the database and associated data and use a coordinated restart. See [`deployment/README.md`](deployment/README.md).
 - Use Blacksmith's Ubuntu 24.04 x64 runner for the standard GHCR-only `linux/amd64` image workflow, and disable all other GitHub Actions workflows, including production deployment and release automation.
 - Merge upstream [0.13.5](https://github.com/open-webui/open-webui/releases/tag/v0.13.5). Back up all application data and stop all workers before migrating chat history.
-- Upgrade the Wilopo fork from 0.13.5 to [0.14.0](https://github.com/open-webui/open-webui/releases/tag/v0.14.0). Back up the database and application data, then upgrade all instances together.
+- Upgrade the Wilopo fork from 0.13.5 to [0.14.0](https://github.com/open-webui/open-webui/releases/tag/v0.14.0). Existing Goal mode stays enabled when set and keeps its 20-turn limit. Automation API clients now send `data.action` and `data.triggers`; background generation and active chat runs use `/api/v1/system_model` and `/api/v1/runs`.
+- Before upgrading production, verify a restorable backup of the database and associated data. Stop all instances and workers for the migration; mixed-version rolling updates are unsupported. Local verification covered fresh startup, browser onboarding and migration of a seeded 0.13.5 SQLite database, including saved chats, tools, connector settings and an inactive goal with a webhook. PostgreSQL, live providers and production deployment were not tested.
 
 ## [0.14.0] - 2026-12-07
 
