@@ -420,7 +420,7 @@ async def _check():
             )
             async with get_async_db_context() as db:
                 db.add(Model(id='preset-local', user_id='alice', base_model_id=raw, name='Knowledge preset', is_active=True,
-                             params={'system': 'Saved system context', 'model_controls': {}},
+                             params={'system': 'Saved system context', 'reasoning_effort': 'high', 'model_controls': {}},
                              meta=automation_meta, created_at=0, updated_at=0))
                 await AccessGrants.replace_access_grants(db, 'model', 'preset-local', [{'principal_type': 'user', 'principal_id': 'bob', 'permission': 'read'}])
                 db.add(Model(id='preset-shared', user_id='alice', base_model_id=shared_raw, name='Shared preset', is_active=True,
@@ -435,6 +435,7 @@ async def _check():
             bob_models = await core.get_model_overlay(request_for('bob'), users['bob'])
             assert alice_models['preset-local']['info']['meta']['knowledge'][0]['id'] == 'attached-knowledge'
             assert alice_models['preset-local']['info']['meta']['toolIds'] == ['attached-tool']
+            assert alice_models['preset-local']['info']['params'] == {'reasoning_effort': 'high'}
             assert 'preset-local' not in bob_models and raw not in bob_models
             assert app.state.MODELS == {} and app.state.OPENAI_MODELS == {}
             await check_model_access(users['alice'], alice_models['preset-local'])

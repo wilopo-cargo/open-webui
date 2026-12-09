@@ -48,6 +48,7 @@
 	import { uploadFile, deleteFileById } from '$lib/apis/files';
 
 	import AdvancedParams from '$lib/components/chat/Settings/Advanced/AdvancedParams.svelte';
+	import ReasoningEffortSelect from '$lib/components/common/ReasoningEffortSelect.svelte';
 	import ModelControls from '$lib/components/admin/Settings/Models/ModelControls.svelte';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import Tags from '$lib/components/common/Tags.svelte';
@@ -252,7 +253,7 @@
 		(info.base_model_id ? null : model);
 
 	$: modifiedParamCount = Object.entries(params).reduce((count, [key, value]) => {
-		if (key === 'system' || key === 'model_controls') return count;
+		if (key === 'system' || key === 'reasoning_effort' || key === 'model_controls') return count;
 		if (key === 'custom_params') {
 			return count + Object.keys(value ?? {}).filter((name) => name.trim()).length;
 		}
@@ -1503,6 +1504,23 @@
 									<ProviderDetails model={reportedModel} />
 								</div>
 							{/if}
+							<div
+								class="mt-2 grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-2 px-1 text-xs font-normal sm:grid-cols-[8rem_minmax(0,1fr)]"
+							>
+								<div class="text-base-600 dark:text-base-400">
+									<ModelSettingsLabel
+										label={$i18n.t('settings.personal.general.parameters.reasoningEffort.label')}
+										description={$i18n.t('settings.personal.general.parameters.reasoningEffort.description')}
+									/>
+								</div>
+								<div class="min-w-0">
+									<ReasoningEffortSelect
+										disabled={readOnly}
+										value={params.reasoning_effort ?? null}
+										onChange={(value) => (params.reasoning_effort = value)}
+									/>
+								</div>
+							</div>
 							<section class="mt-4">
 								<div class="space-y-2 px-1">
 									<div
@@ -1657,7 +1675,13 @@
 
 									{#if showAdvanced}
 										<fieldset disabled={readOnly} class="min-w-0 my-2 pl-3">
-											<AdvancedParams admin={true} custom={true} layout="grid" bind:params />
+											<AdvancedParams
+												admin={true}
+												custom={true}
+												layout="grid"
+												showReasoningEffort={false}
+												bind:params
+											/>
 										</fieldset>
 									{/if}
 									<fieldset disabled={readOnly} class="min-w-0">

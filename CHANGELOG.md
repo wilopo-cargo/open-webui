@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A **reasoning effort** dropdown next to the chat model selector (Default, Low, Medium, High, Extra high). It sets the effort for the current chat; Default uses the model's configured effort. Model editors set that default with a new **Reasoning Effort** row, and Advanced Params use the same dropdown instead of free text. Values that are already saved but not on the list are kept.
 - **Goal mode** for automations that start a new chat per run. Set completion criteria and a turn limit. The automation continues from its saved checklist and reports **Partial** if work is blocked or the turn limit is reached before the checklist is complete.
 - In Admin Settings → Connections → Access, administrators can make a shared Codex connection **Public** for approved, signed-in users. Public grants inference only and preserves model and preset permissions. Switching back to Private preserves explicit user and group grants.
 - In saved streaming chats with native tool calling and Full access, `delegate_task` can use `parallel: true` to run a sub-agent while the parent keeps working. The parent can call `wait_for_subagents`; otherwise Open WebUI collects the results before sending the final reply. Foreground and detached background delegation are unchanged.
