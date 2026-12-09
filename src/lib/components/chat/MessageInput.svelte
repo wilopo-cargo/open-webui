@@ -3035,9 +3035,10 @@
 										</div>
 										{#if selectedModels.length === 1 && selectedModels[0] && ($_user?.role === 'admin' || (($_user?.permissions?.chat?.controls ?? true) && ($_user?.permissions?.chat?.params ?? true)))}
 											{@const modelParams = (atSelectedModel ?? $models?.find((model) => model.id === selectedModels[0]))?.info?.params}
-											{@const modelEffort = modelParams && 'reasoning_effort' in modelParams ? modelParams.reasoning_effort : null}
+											{@const personalEffort = $settings?.params?.reasoning_effort}
+											{@const inheritedEffort = typeof personalEffort === 'string' && personalEffort ? personalEffort : modelParams && 'reasoning_effort' in modelParams ? modelParams.reasoning_effort : null}
 											{@const override = params.reasoning_effort ?? null}
-											{@const effort = override ?? (typeof modelEffort === 'string' ? modelEffort : null)}
+											{@const effort = override ?? (typeof inheritedEffort === 'string' ? inheritedEffort : null)}
 											{@const options = reasoningEffortOptions($i18n, effort)}
 											{@const label = options.find(({ value }) => value === effort)?.label}
 											<Dropdown align="end" visualViewportAware closeOnSelect>
@@ -3062,8 +3063,8 @@
 															}}
 														>
 															<span class="min-w-0 flex-1 text-start"
-																>{value === null && typeof modelEffort === 'string'
-																	? `${label} (${reasoningEffortOptions($i18n, modelEffort).find((option) => option.value === modelEffort)?.label})`
+																>{value === null && typeof inheritedEffort === 'string'
+																	? `${label} (${reasoningEffortOptions($i18n, inheritedEffort).find((option) => option.value === inheritedEffort)?.label})`
 																	: label}</span
 															>
 															{#if override === value}<Check className="size-3! shrink-0" />{/if}
