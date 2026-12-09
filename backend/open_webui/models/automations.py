@@ -1,7 +1,7 @@
 import logging
 import secrets
 import time
-from typing import Annotated, Literal, Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 from open_webui.models.notifications import emit_changes
@@ -9,7 +9,7 @@ from open_webui.models.access_grants import AccessGrant, AccessGrantResponse, Ac
 from open_webui.models.users import UserResponse
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.misc import json_text_variants
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, String, Text, cast, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -120,11 +120,6 @@ def keep_webhook_token(webhook: Optional[dict], previous: Optional[dict]) -> Opt
     return {**webhook, 'token': (previous or {}).get('token') or new_webhook_token()}
 
 
-class AutomationGoal(BaseModel):
-    criteria: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
-    max_turns: int = Field(default=4, strict=True, ge=2, le=20)
-
-
 class AutomationData(BaseModel):
     prompt: str
     model_id: str
@@ -132,13 +127,22 @@ class AutomationData(BaseModel):
     machine: Optional[AutomationMachineConfig] = None
     target: Optional[AutomationTarget] = None
     webhook: Optional[AutomationWebhook] = None
-    goal: Optional[AutomationGoal] = None
+    # On: the prompt is the goal, and the run continues turn by turn until its checklist is done.
+    goal: bool = False
 
     @model_validator(mode='after')
     def _goal_destination(self):
         if self.goal and self.target and (self.target.type != 'chat' or not self.target.new_chat):
             raise ValueError('Goal mode requires a new chat for each run')
         return self
+
+    @model_validator(mode='before')
+    @classmethod
+    def _former_goal_settings(cls, data):
+        # Automations saved before Goal mode became a toggle kept criteria and a turn limit under `goal`.
+        if isinstance(data, dict) and isinstance(data.get('goal'), dict):
+            data = {**data, 'goal': True}
+        return data
 
     @model_validator(mode='before')
     @classmethod

@@ -57,7 +57,7 @@
 	let is_active = true;
 	let webhookEnabled = false;
 	let webhookAllowGet = false;
-	let goal: AutomationData['goal'] = null;
+	let goal = false;
 	let goalError = '';
 	$: canEditGoal = !automation || automation.user_id === $user?.id;
 
@@ -149,9 +149,7 @@
 					// An untouched schedule keeps its stored start date.
 					rrule: sourceRrule && rrule === savedRrule ? sourceRrule : rrule,
 					webhook: webhookEnabled ? { allow_get: webhookAllowGet } : null,
-					goal: canEditGoal
-						? goal && { ...goal, criteria: goal.criteria.trim() }
-						: automation?.data.goal,
+					goal: canEditGoal ? goal : !!automation?.data.goal,
 					machine: machineServerId
 						? { server_id: machineServerId, cwd: machineCwd.trim() || undefined }
 						: undefined,
@@ -198,8 +196,7 @@
 
 		machineServerId = automationMachineOf((automation ?? cloneFrom)?.data)?.server_id ?? '';
 		machineCwd = automationMachineOf((automation ?? cloneFrom)?.data)?.cwd ?? '';
-		const sourceGoal = (automation ?? cloneFrom)?.data.goal;
-		goal = sourceGoal ? { ...sourceGoal } : null;
+		goal = !!(automation ?? cloneFrom)?.data.goal;
 		if (automation) {
 			name = automation.name;
 			prompt = automation.data.prompt;

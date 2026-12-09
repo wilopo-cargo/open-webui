@@ -31,7 +31,7 @@ from open_webui.utils.machines import automation_machine_of, machine_id_of
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.internal.db import get_async_db
-from open_webui.models.automations import AutomationGoal, AutomationModel, AutomationRuns, Automations
+from open_webui.models.automations import AutomationModel, AutomationRuns, Automations
 from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
@@ -67,6 +67,7 @@ log = logging.getLogger(__name__)
 SCHEDULER_POLL_INTERVAL = int(os.getenv('SCHEDULER_POLL_INTERVAL', os.getenv('AUTOMATION_POLL_INTERVAL', '10')))
 TIMER_POLL_INTERVAL = int(os.getenv('TIMER_POLL_INTERVAL', '1'))
 CALENDAR_ALERT_LOOKAHEAD_MINUTES = int(os.getenv('CALENDAR_ALERT_LOOKAHEAD_MINUTES', '10'))
+GOAL_MAX_TURNS = 20
 
 
 # Schedule
@@ -432,12 +433,12 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
             return
 
         prompt = fill_variables(await prompt_template(automation.data['prompt'], user), variables, strict=False)
-        goal_data = automation.data.get('goal')
-        goal = AutomationGoal.model_validate(goal_data) if goal_data is not None else None
+        # Saved goals may still be the former {criteria, max_turns} object; any truthy value means on.
+        goal = bool(automation.data.get('goal'))
         if goal:
             prompt = (
-                f'{prompt}\n\n## Goal completion criteria\n{goal.criteria}\n\n'
-                f'{GOAL_CHECKPOINT_INSTRUCTIONS}\nYou have up to {goal.max_turns} turns for this run.'
+                f'{prompt}\n\n## Goal mode\nTreat the task above as the goal. Work across turns until it is done.\n\n'
+                f'{GOAL_CHECKPOINT_INSTRUCTIONS}\nYou have up to {GOAL_MAX_TURNS} turns for this run.'
             )
         model_id = automation.data['model_id']
         try:
@@ -570,10 +571,10 @@ async def _execute_automation(app, automation: AutomationModel, variables: Optio
             )
         checkpoint = None
         partial_reason = None
-        turn_limit = goal.max_turns if goal else 1
+        turn_limit = GOAL_MAX_TURNS if goal else 1
         for turn in range(1, turn_limit + 1):
             # The chat pipeline mutates the payload. Keep the owner/model defaults for each turn.
-            request.state.automation_goal_turn = goal is not None
+            request.state.automation_goal_turn = goal
             await app.state.CHAT_COMPLETION_HANDLER(
                 request, copy.deepcopy(form_data) if goal else form_data, user=user
             )

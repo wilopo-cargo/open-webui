@@ -137,7 +137,7 @@
 	let savedRrule = '';
 	let webhookEnabled = false;
 	let webhookAllowGet = false;
-	let goal: AutomationData['goal'] = null;
+	let goal = false;
 	let goalError = '';
 	$: allowWebhook = !!$config?.features?.enable_automation_webhooks;
 	$: hookUrl = getAutomationHookUrl(automation);
@@ -157,7 +157,7 @@
 		machineCwd = automationMachineOf(source.data)?.cwd ?? '';
 		webhookEnabled = !!source.data.webhook;
 		webhookAllowGet = !!source.data.webhook?.allow_get;
-		goal = source.data.goal ? { ...source.data.goal } : null;
+		goal = !!source.data.goal;
 		await tick();
 		scheduleDropdown?.parseRrule(source.data.rrule);
 		savedRrule = scheduleDropdown?.buildRrule?.() ?? source.data.rrule;
@@ -179,9 +179,7 @@
 			machineServerId !== (automationMachineOf(automation.data)?.server_id ?? '') ||
 			machineCwd.trim() !== (automationMachineOf(automation.data)?.cwd ?? '') ||
 			rruleNow(scheduleTick) !== savedRrule ||
-			(canEdit &&
-				(goal?.criteria.trim() !== automation.data.goal?.criteria ||
-					goal?.max_turns !== automation.data.goal?.max_turns)) ||
+			(canEdit && goal !== !!automation.data.goal) ||
 			webhookEnabled !== !!automation.data.webhook ||
 			(webhookEnabled && webhookAllowGet !== !!automation.data.webhook?.allow_get));
 
@@ -235,9 +233,7 @@
 					// An untouched schedule keeps its stored start date.
 					rrule: rrule === savedRrule ? automation.data.rrule : rrule,
 					webhook: webhookEnabled ? { allow_get: webhookAllowGet } : null,
-					goal: canEdit
-						? goal && { ...goal, criteria: goal.criteria.trim() }
-						: automation.data.goal,
+					goal: canEdit ? goal : !!automation.data.goal,
 					machine: machineServerId
 						? { server_id: machineServerId, cwd: machineCwd.trim() || undefined }
 						: undefined,
