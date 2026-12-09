@@ -45,9 +45,11 @@ async def _check():
     from open_webui.models.groups import Group, GroupMember
     from open_webui.models.models import Model, Models
     from open_webui.models.oauth_sessions import OAuthSession, OAuthSessions
+    from open_webui.models.teams import Team, TeamMember
     from open_webui.models.tools import Tool
     from open_webui.models.users import User, UserModel
     from open_webui.routers import subscriptions as router
+    from open_webui.routers import system_model
     from open_webui.routers.audio import realtime as realtime_router
     from open_webui.routers.auths import delete_oauth_session_by_provider
     from open_webui.routers.chats import CompactChatForm, compact_chat_by_id
@@ -68,7 +70,7 @@ async def _check():
 
     tables = [User.__table__, Group.__table__, GroupMember.__table__, Model.__table__,
               AccessGrant.__table__, OAuthSession.__table__, Config.__table__, Chat.__table__, ChatMessage.__table__,
-              Tool.__table__, Auth.__table__]
+              Tool.__table__, Auth.__table__, Team.__table__, TeamMember.__table__]
     async with async_engine.begin() as db:
         await db.run_sync(lambda connection: User.metadata.create_all(connection, tables=tables))
 
@@ -229,6 +231,7 @@ async def _check():
     app.dependency_overrides[get_verified_user] = authenticated
     app.include_router(router.router, prefix='/api/v1/subscriptions')
     app.include_router(realtime_router.router, prefix='/audio')
+    app.include_router(system_model.router, prefix='/api/v1/system_model')
 
     captured_audit = []
     audited_app = AuditLoggingMiddleware(app, audit_level=AuditLevel.REQUEST_RESPONSE)
@@ -709,6 +712,17 @@ async def _check():
                 assert 'SECRET-' not in streamed.text
             assert any(item.get('type') == 'function_call_output' and item.get('call_id') == 'call-local' for provider, body in wire if provider == 'codex' for item in body['input'])
             assert any(block.get('type') == 'tool_result' and block.get('tool_use_id') == 'call-local' for provider, body in wire if provider == 'claude' for message in body['messages'] for block in message['content'] if isinstance(block, dict))
+
+            # The new System Model route resolves personal presets without exposing them to other callers.
+            await Config.upsert({'system_model.title.enable': True})
+            title_url = '/api/v1/system_model/title/completions'
+            title_body = {'model': 'preset-local', 'messages': [{'role': 'user', 'content': 'Give this chat a title'}]}
+            title = await client.post(title_url, headers={'x-test-user': 'alice'}, json=title_body)
+            assert title.status_code == 200, title.text
+            assert title.json()['choices'][0]['message']['content'] == 'local answer'
+            before = counts[('codex', 'inference')]
+            assert (await client.post(title_url, headers={'x-test-user': 'bob'}, json=title_body)).status_code == 404
+            assert counts[('codex', 'inference')] == before
 
             assert (await api('PATCH', '/' + personal_id, data={'enabled': False})).status_code == 200
             assert raw not in {model['id'] for model in await core.get_subscription_models(users['alice'])}

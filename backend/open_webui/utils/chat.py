@@ -165,7 +165,7 @@ async def dispatch_chat_completion(
                 messages.append({'role': 'user', 'content': task_body['prompt']})
             messages += [{'role': 'assistant', 'content': content} for content in task_body.get('responses') or []]
             routing_form_data = {**form_data, 'messages': messages}
-        selected_model_id, strategy = await resolve_router_model(model['id'], routing_form_data, user)
+        selected_model_id, strategy = await resolve_router_model(request, model['id'], routing_form_data, user)
         form_data['model'] = selected_model_id
 
         # Bypassed recursion still needs to authorize a target selected here.
