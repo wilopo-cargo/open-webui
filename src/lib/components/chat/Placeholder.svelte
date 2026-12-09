@@ -78,6 +78,8 @@
 	export let selectedVideoModelId = '';
 	export let codeInterpreterEnabled = false;
 	export let webSearchEnabled = false;
+	export let goalModeEnabled = false;
+	export let onGoalModeToggle: ((enabled: boolean) => void) | null = null;
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 	export let oauthRedirectHandler: Function = () => {};
@@ -184,6 +186,8 @@
 		bind:selectedVideoModelId
 		bind:codeInterpreterEnabled
 		bind:webSearchEnabled
+		{goalModeEnabled}
+		{onGoalModeToggle}
 		bind:atSelectedModel
 		bind:showCommands
 		bind:dragged

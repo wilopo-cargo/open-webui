@@ -25,7 +25,7 @@ from fastapi import (
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers
@@ -235,6 +235,7 @@ from open_webui.utils.auth import (
     get_verified_user,
     is_valid_token,
 )
+from open_webui.utils.automation_goals import GOAL_PAUSED_REASON, GoalRequest, goal_mode_instructions
 from open_webui.utils.chat import (
     register_temporary_chat_session,
     chat_completed as chat_completed_handler,
@@ -261,11 +262,12 @@ from open_webui.utils.middleware import (
     background_tasks_handler,
     build_chat_response_context,
     disconnect_mcp_clients,
+    emit_chat_goal,
     process_chat_payload,
     process_chat_response,
     publish_chat_failed_event,
 )
-from open_webui.utils.misc import get_response_error_detail, merge_model_params
+from open_webui.utils.misc import add_or_update_system_message, get_response_error_detail, merge_model_params
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.models import (
     check_model_access,
@@ -1129,6 +1131,17 @@ async def chat_completion(
     form_data: dict,
     user=Depends(get_verified_user),
 ):
+    goal = None
+    features = form_data.get('features')
+    if isinstance(features, dict):
+        # Unlike other features, goal state belongs to this turn, not queued or delegated turns.
+        goal_data = features.pop('goal', False)
+        if goal_data is not False:
+            try:
+                goal = GoalRequest.model_validate(goal_data).model_dump()
+            except ValidationError as e:
+                raise HTTPException(400, 'Invalid features.goal') from e
+
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
 
@@ -1308,6 +1321,9 @@ async def chat_completion(
             # Single-model fallback
             message_ids = [{'model_id': model_id, 'message_id': form_data.pop('id', None)}]
 
+        if goal is not None and len(message_ids) != 1:
+            raise HTTPException(400, 'Goal mode requires one model')
+
         user_message = form_data.pop('user_message', None) or form_data.pop('parent_message', None)
         if any(str(assistant_message.get('model_id', '')).startswith('agent:') for assistant_message in message_ids):
             if agent_model is None or len(message_ids) != 1 or message_ids[0]['model_id'] != model_id:
@@ -1382,6 +1398,8 @@ async def chat_completion(
                 'model_controls': model_controls,
             },
         }
+        if goal is not None and not (automation_id or metadata['internal']):
+            metadata['goal'] = goal
 
         if is_new_chat:
             metadata['chat_id'] = str(uuid4())
@@ -1764,7 +1782,21 @@ async def chat_completion(
                 if model.get('agent'):
                     from open_webui.utils.agents.runner import run as run_agent
 
+                    if goal := metadata.get('goal'):
+                        form_data['messages'] = add_or_update_system_message(
+                            goal_mode_instructions(goal['turn']), form_data.get('messages') or [], append=True
+                        )
                     response = await run_agent(request, form_data, user, metadata, model)
+                    if goal:
+                        reply = await Chats.get_message_by_id_and_message_id(metadata['chat_id'], metadata['message_id'])
+                        if reply and not reply.get('error'):
+                            await emit_chat_goal(
+                                request,
+                                await get_event_emitter(metadata),
+                                metadata,
+                                reply.get('output'),
+                                pause_reason=None if reply.get('done') else GOAL_PAUSED_REASON,
+                            )
                     if tasks and TASKS.TITLE_GENERATION in tasks:
                         title_tasks = {TASKS.TITLE_GENERATION: tasks[TASKS.TITLE_GENERATION]}
                         ctx = await build_chat_response_context(
@@ -1782,6 +1814,10 @@ async def chat_completion(
                     request, form_data, user, metadata, model
                 )
                 if paused:
+                    if metadata.get('goal'):
+                        await emit_chat_goal(
+                            request, await get_event_emitter(metadata), metadata, pause_reason=GOAL_PAUSED_REASON
+                        )
                     return {'status': True, 'chat_id': metadata.get('chat_id'), 'paused': True}
                 # Titled after routing, on the model the router picked.
                 if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and model.get('owned_by') == 'router':

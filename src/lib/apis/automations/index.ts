@@ -43,7 +43,7 @@ export type AutomationData = {
 	terminal?: AutomationMachineConfig; // former name of machine, on automations saved before the rename
 	target?: AutomationTarget | null;
 	webhook?: AutomationWebhook | null;
-	goal?: { criteria: string; max_turns: number } | null;
+	goal?: boolean;
 };
 
 // Filled by the server, not the Run form.

@@ -39,6 +39,7 @@
 	import { resolveLocalizedModelName } from '$lib/utils/localizedContent';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import { getCarriedSources } from '$lib/utils/citations';
+	import { stripGoalCheckpoint } from '$lib/utils/goalCheckpoint';
 	import equal from 'fast-deep-equal';
 
 	import Name from './Name.svelte';
@@ -243,8 +244,9 @@
 		(model?.info?.meta?.capabilities?.status_updates ?? true) &&
 		statusEntries.length > 0 &&
 		!(statusEntries.at(-1)?.hidden ?? false);
-	$: visibleResponseContent =
-		getOutputText(message.output) || removeAllDetails(message.content ?? '');
+	$: visibleResponseContent = stripGoalCheckpoint(
+		getOutputText(message.output) || removeAllDetails(message.content ?? '')
+	);
 	$: hasResponseContent = Boolean((message.content ?? '').trim() || message.output?.length);
 
 	let edit = false;
