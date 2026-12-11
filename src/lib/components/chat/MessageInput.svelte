@@ -135,8 +135,9 @@
 	import StatusDetails from './StatusDetails.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
 	import { machineIdOf } from '$lib/utils/machines';
+	import { getToolApprovalFields } from './Messages/structuredOutput';
 
-	const { models, temporary, getCurrentDirectory } = getChatContext();
+	const { models, temporary, getCurrentDirectory, composerToolApproval } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 	export let selectedMachineId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
@@ -212,6 +213,23 @@
 		onConfirm: (_value: any) => {},
 		onCancel: () => {}
 	};
+	let resolvingComposerApproval = false;
+	const resolveComposerApproval = async (approved: boolean) => {
+		const approval = $composerToolApproval;
+		if (!approval || resolvingComposerApproval) return;
+		resolvingComposerApproval = true;
+		try {
+			await approval.resolve(approved);
+		} finally {
+			resolvingComposerApproval = false;
+		}
+	};
+
+	$: composerSurface = `rounded-3xl border ${
+		$temporary
+			? 'border-dashed border-base-300/70 dark:border-base-700/70'
+			: 'border-base-200/60 dark:border-base-800/40'
+	} bg-base-0/80 dark:bg-[color-mix(in_oklab,var(--color-base-850)_55%,var(--color-base-900))]/90 backdrop-blur-md dark:text-base-100`;
 
 	$: isActive =
 		!askUser?.show &&
@@ -2226,18 +2244,80 @@
 							</div>
 						{/if}
 
+						{#if $composerToolApproval}
+							{@const approval = $composerToolApproval}
+							{@const fields = getToolApprovalFields(approval.arguments)}
+							<section
+								aria-label={$i18n.t('Waiting for approval')}
+								class="w-full px-3 py-2.5 {composerSurface}"
+							>
+								<p role="status" class="text-sm font-semibold text-base-900 dark:text-base-100">
+									{$i18n.t('Waiting for approval')}
+								</p>
+								<p class="mt-0.5 text-xs wrap-anywhere text-base-500 dark:text-base-400">
+									{approval.name || $i18n.t('Tool call')}
+								</p>
+								{#if fields.length}
+									<dl class="mt-1.5 max-h-32 space-y-1 overflow-y-auto text-sm">
+										{#each fields as { label, value }}
+											<div class="flex items-baseline gap-1.5">
+												<dt
+													class="max-w-[45%] wrap-anywhere font-medium text-base-600 dark:text-base-400"
+												>
+													{label || $i18n.t('Input')}:
+												</dt>
+												<dd
+													class="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere font-medium text-base-900 dark:text-base-100"
+												>
+													{#if value === null}
+														{$i18n.t('None')}
+													{:else if Array.isArray(value)}
+														{$i18n.t('Empty list')}
+													{:else if typeof value === 'object'}
+														{$i18n.t('Empty object')}
+													{:else if value === ''}
+														{$i18n.t('Empty')}
+													{:else if typeof value === 'boolean'}
+														{value ? $i18n.t('Yes') : $i18n.t('No')}
+													{:else}
+														{String(value)}
+													{/if}
+												</dd>
+											</div>
+										{/each}
+									</dl>
+								{/if}
+								<div class="mt-2.5 flex w-full gap-2">
+									<button
+										type="button"
+										disabled={resolvingComposerApproval}
+										class="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-green-600/40 bg-green-600/10 px-2 text-sm font-semibold text-green-800 transition-colors hover:bg-green-600/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600 disabled:opacity-60 dark:text-green-300"
+										on:click={() => resolveComposerApproval(true)}
+									>
+										<Check className="size-4 shrink-0" />
+										{$i18n.t('Allow')}
+									</button>
+									<button
+										type="button"
+										disabled={resolvingComposerApproval}
+										class="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-red-600/40 bg-red-600/10 px-2 text-sm font-semibold text-red-800 transition-colors hover:bg-red-600/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 disabled:opacity-60 dark:text-red-300"
+										on:click={() => resolveComposerApproval(false)}
+									>
+										<XMark className="size-4 shrink-0" />
+										{$i18n.t('Deny')}
+									</button>
+								</div>
+							</section>
+						{/if}
+
 						<div
 							id={inputId === 'chat-input' ? 'message-input-container' : `${inputId}-wrapper`}
 							data-composer-id={inputId}
 							inert={disabled && !isActive}
-							class="flex-1 flex flex-col relative w-full shadow-[0_6px_24px_-4px_rgba(0,0,0,0.1)] rounded-3xl border {$temporary
-								? 'border-dashed border-base-300/70 dark:border-base-700/70'
-								: ' border-base-200/60 dark:border-base-800/40'} {($settings?.highContrastMode ??
-							false)
+							class="flex-1 flex flex-col relative w-full shadow-[0_6px_24px_-4px_rgba(0,0,0,0.1)] {composerSurface} {($settings?.highContrastMode ??
+								false)
 								? 'focus-within:outline focus-within:outline-2 focus-within:-outline-offset-2 focus-within:outline-blue-500 [&_.ProseMirror:focus-visible]:outline-none!'
-								: ''} {disabled && !isActive
-								? 'opacity-60'
-								: ''} transition px-0.5 bg-base-0/80 dark:bg-[color-mix(in_oklab,var(--color-base-850)_55%,var(--color-base-900))]/90 backdrop-blur-md dark:text-base-100"
+								: ''} {disabled && !isActive ? 'opacity-60' : ''} transition px-0.5"
 							dir={$settings?.chatDirection === 'auto' ? undefined : $settings?.chatDirection}
 						>
 							{#if atSelectedModel !== undefined}

@@ -3280,6 +3280,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     for name in function_names
                 ]
                 await ensure_unique_tool_names(function_names, mcp_tools_dict)
+                always_ask_tools = client.approval_required_tools if native_connection is not None else ()
                 manager_name = None
                 for tool_spec, function_name in zip(tool_specs, function_names):
                     original_name = tool_spec['name']
@@ -3308,7 +3309,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                             callable_,
                             server_id,
                         )
-                    mcp_tools_dict[function_name] = {
+                    tool = {
                         'spec': spec,
                         'callable': callable_,
                         'type': 'mcp',
@@ -3316,6 +3317,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         'mcp_tool_name': original_name,
                         'direct': False,
                     }
+                    if original_name in always_ask_tools:
+                        tool['mcp_approval_target'] = (
+                            server_id,
+                            original_name,
+                            native_connection.get('url', ''),
+                            native_connection.get('tether'),
+                        )
+                    mcp_tools_dict[function_name] = tool
 
                 if is_composio:
                     form_data['messages'] = add_or_update_system_message(
@@ -3791,6 +3800,9 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
     """Execute a resolved call; resumed approvals use the same validation and loop policy."""
     name = tool_call.get('name', '')
     tool = metadata.get('tools', {}).get(name)
+    if tool and tool_call.get('requires_explicit_approval') is True and not tool.get('mcp_approval_target'):
+        tool_call['status'] = 'failed'
+        return {}, 'Error: Tool approval no longer applies. Request the tool again.', None, None
     error = (
         prepare_tool_call(
             tool_call,
@@ -3832,18 +3844,16 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         tool_call['status'] = 'pending'
         raise ToolApprovalRequired
     try:
-        if requires_approval and (
-            not event_caller
-            or await event_caller(
-                {
-                    'type': 'confirmation',
-                    'data': {'tool_call': {'id': tool_call.get('call_id'), 'name': name, 'arguments': params}},
-                }
-            )
-            is not True
-        ):
-            tool_call['status'] = 'failed'
-            return params, 'Error: tool call was not approved.', tool, tool_type
+        if requires_approval:
+            confirmation = {'id': tool_call.get('call_id'), 'name': name, 'arguments': params}
+            if tool.get('mcp_approval_target'):
+                confirmation['requires_explicit_approval'] = True
+            if (
+                not event_caller
+                or await event_caller({'type': 'confirmation', 'data': {'tool_call': confirmation}}) is not True
+            ):
+                tool_call['status'] = 'failed'
+                return params, 'Error: tool call was not approved.', tool, tool_type
 
         tool_call['started_at'] = time.time()
         started = time.perf_counter()
@@ -3917,6 +3927,24 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             )
     normalize_messages_for_model(form_data)
 
+    tools = metadata.get('tools', {})
+    automatic = metadata.get('params', {}).get('tool_approval_mode') in {'full', 'auto'}
+
+    def next_resumable(pending):
+        for entry in pending:
+            name = entry.get('name')
+            if name == 'ask_user':
+                continue
+            if tools.get(name, {}).get('mcp_approval_target'):
+                grant = metadata.get('tool_approval_grant')
+                if grant and grant[0] == (entry.get('call_id') or entry.get('id')):
+                    return entry
+                # A stale continuation must not claim this call or skip over it.
+                return None
+            if automatic or entry.get('approved') is True:
+                return entry
+        return None
+
     while True:
         async with Chats.edit_message_output(chat_id, message_id) as saved:
             if not saved:
@@ -3925,21 +3953,12 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             pending = pending_tool_calls(output)
             if any(entry.get('status') == 'in_progress' for entry in pending):
                 return True
-            item = next(
-                (
-                    entry
-                    for entry in pending
-                    if entry.get('name') != 'ask_user'
-                    and (
-                        entry.get('approved') is True
-                        or metadata.get('params', {}).get('tool_approval_mode') in {'full', 'auto'}
-                    )
-                ),
-                None,
-            )
+            item = next_resumable(pending)
             if item is None:
                 if pending:
                     pending[0]['status'] = 'pending'
+                    if tools.get(pending[0].get('name'), {}).get('mcp_approval_target'):
+                        pending[0].pop('approved', None)
                 # A stale continuation must not start another model response.
                 return True
             item['call_id'] = item.get('call_id') or item['id']
@@ -4006,6 +4025,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                     if entry.get('call_id') == item['call_id'] and entry.get('type') == 'function_call'
                 )
                 target.update(item)
+                target.pop('approved', None)
                 target['status'] = 'pending'
             if event_emitter:
                 await event_emitter({'type': 'chat:completion', 'data': {'done': False, 'output': output}})
@@ -4042,9 +4062,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         if not pending:
             message['output'] = output
             return False
-        if metadata.get('params', {}).get('tool_approval_mode') not in {'full', 'auto'} and not any(
-            entry.get('approved') is True for entry in pending
-        ):
+        if next_resumable(pending) is None:
             return True
 
 
@@ -4063,6 +4081,10 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
             and item.get('call_id') not in result_call_ids
             and item.get('status') != 'rejected'
         ):
+            tool = metadata.get('tools', {}).get(item.get('name'), {})
+            if tool.get('mcp_approval_target') and 'approval_fingerprint' not in item:
+                # Calls staged behind another approval have not reached the execution gate yet.
+                await requires_tool_approval(form_data, metadata, item, tool, JSONCodec.loads(item['arguments']))
             if not has_pending_approval:
                 item['status'] = 'pending'
                 has_pending_approval = True
@@ -6648,7 +6670,11 @@ async def streaming_chat_response_handler(response, ctx):
                         not resolved_calls
                         or final_answer_requested
                         or any(
-                            not error and call.get('function', {}).get('name') == 'ask_user'
+                            not error
+                            and (
+                                (name := call.get('function', {}).get('name')) == 'ask_user'
+                                or (save_to_chat and tools.get(name, {}).get('mcp_approval_target'))
+                            )
                             for call, error in resolved_calls
                         )
                     )
@@ -6686,6 +6712,10 @@ async def streaming_chat_response_handler(response, ctx):
                             status='failed' if error else item.get('status', 'in_progress'),
                         )
                         tool = metadata.get('tools', {}).get(item['name'])
+                        if tool and tool.get('mcp_approval_target'):
+                            # A new call does not inherit approval fields from a provider item.
+                            for field in ('approved', 'approval_fingerprint', 'requires_explicit_approval'):
+                                item.pop(field, None)
                         error = error or (
                             prepare_tool_call(
                                 item,
@@ -6758,7 +6788,13 @@ async def streaming_chat_response_handler(response, ctx):
                     # Provider calls have been resolved and staged; execute their saved items directly.
                     response_tool_calls = [output_by_call_id[call['id']] for call in response_tool_calls]
                     tool_results = {}
-                    if tool_approval_mode != 'auto':
+                    review_serially = tool_approval_mode == 'auto' or (
+                        save_to_chat
+                        and any(
+                            tools.get(call.get('name'), {}).get('mcp_approval_target') for call in response_tool_calls
+                        )
+                    )
+                    if not review_serially:
                         parallel_calls = []
                         delegate_calls = []
                         for call in response_tool_calls:
@@ -6792,7 +6828,7 @@ async def streaming_chat_response_handler(response, ctx):
                     for tool_call in response_tool_calls:
                         tool_call_id = tool_call['call_id']
                         tool_function_name = tool_call.get('name', '')
-                        if tool_approval_mode == 'auto':
+                        if review_serially:
                             try:
                                 tool_results[tool_call_id] = await execute_tool_call(
                                     form_data, metadata, event_caller, tool_call, tool_history

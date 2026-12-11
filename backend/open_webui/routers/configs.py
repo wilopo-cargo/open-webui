@@ -49,6 +49,7 @@ from open_webui.utils.tool_search import ToolSearchError, validate_decisions_con
 from open_webui.utils.tools import (
     get_tool_server_data,
     get_tool_server_url,
+    mcp_always_ask_tools,
     set_machines,
     set_tool_servers,
 )
@@ -131,6 +132,9 @@ async def import_config(request: Request, form_data: ImportConfigForm, user=Depe
     connections = form_data.config.get('tool_server.connections')
     if isinstance(connections, list):
         try:
+            for connection in connections:
+                if isinstance(connection, dict) and isinstance(config := connection.get('config'), dict):
+                    mcp_always_ask_tools(config)
             form_data.config['tool_server.connections'] = [
                 ToolServerConnection.model_validate(connection).model_dump()
                 if isinstance(connection, dict) and connection.get('type') == 'composio'
@@ -145,6 +149,8 @@ async def import_config(request: Request, form_data: ImportConfigForm, user=Depe
                     'fixed API URL/path, and toolkit/tool policy. No configuration was changed.'
                 ),
             ) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
     from open_webui.utils.mfa import update_mfa_config
 
     await update_mfa_config(request, form_data.config)
@@ -365,6 +371,12 @@ class ToolServerConnection(BaseModel):
     composio: ComposioPolicy | None = None
 
     model_config = ConfigDict(extra='allow')
+
+    @field_validator('config')
+    @classmethod
+    def validate_always_ask_tools(cls, config: dict | None) -> dict | None:
+        mcp_always_ask_tools(config)
+        return config
 
     @model_validator(mode='after')
     def validate_composio_connection(self):

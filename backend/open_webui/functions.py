@@ -224,6 +224,13 @@ async def generate_function_chat_completion(request, form_data, user, models: di
     model_info = await Models.get_model_by_id(model_id)
 
     metadata = form_data.pop('metadata', {})
+    tools = metadata.get('tools')
+    if tools and any(tool.get('mcp_approval_target') for tool in tools.values()):
+        # Pipe functions can execute these callables outside the chat approval gate.
+        metadata = {
+            **metadata,
+            'tools': {name: tool for name, tool in tools.items() if not tool.get('mcp_approval_target')},
+        }
 
     files = metadata.get('files') or []
     tool_ids = metadata.get('tool_ids', [])
