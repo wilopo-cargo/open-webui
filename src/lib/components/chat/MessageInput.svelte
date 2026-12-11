@@ -136,7 +136,7 @@
 	import { getChatContext } from '$lib/components/chat/context';
 	import { machineIdOf } from '$lib/utils/machines';
 
-	const { models, temporary, getCurrentDirectory } = getChatContext();
+	const { models, temporary, getCurrentDirectory, composerToolApproval } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 	export let selectedMachineId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
@@ -211,6 +211,17 @@
 		timeoutMs: null,
 		onConfirm: (_value: any) => {},
 		onCancel: () => {}
+	};
+	let resolvingComposerApproval = false;
+	const resolveComposerApproval = async (approved: boolean) => {
+		const approval = $composerToolApproval;
+		if (!approval || resolvingComposerApproval) return;
+		resolvingComposerApproval = true;
+		try {
+			await approval.resolve(approved);
+		} finally {
+			resolvingComposerApproval = false;
+		}
 	};
 
 	$: isActive =
@@ -2224,6 +2235,50 @@
 									/>
 								</div>
 							</div>
+						{/if}
+
+						{#if $composerToolApproval}
+							{@const approval = $composerToolApproval}
+							{@const input =
+								typeof approval.arguments === 'string'
+									? approval.arguments
+									: JSON.stringify(approval.arguments)}
+							<section
+								aria-label={$i18n.t('Waiting for approval')}
+								class="w-full rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5"
+							>
+								<p role="status" class="text-sm font-semibold text-base-900 dark:text-base-100">
+									{$i18n.t('Waiting for approval')}
+								</p>
+								<p class="mt-0.5 text-sm break-all text-base-700 dark:text-base-300">
+									{approval.name || $i18n.t('Tool call')}
+								</p>
+								{#if input && input !== '{}'}
+									<pre
+										class="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all text-xs text-base-600 dark:text-base-300"
+									>{input}</pre>
+								{/if}
+								<div class="mt-2.5 flex w-full gap-2">
+									<button
+										type="button"
+										disabled={resolvingComposerApproval}
+										class="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-green-600/40 bg-green-600/10 px-2 text-sm font-semibold text-green-800 transition-colors hover:bg-green-600/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600 disabled:opacity-60 dark:text-green-300"
+										on:click={() => resolveComposerApproval(true)}
+									>
+										<Check className="size-4 shrink-0" />
+										{$i18n.t('Allow')}
+									</button>
+									<button
+										type="button"
+										disabled={resolvingComposerApproval}
+										class="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-red-600/40 bg-red-600/10 px-2 text-sm font-semibold text-red-800 transition-colors hover:bg-red-600/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 disabled:opacity-60 dark:text-red-300"
+										on:click={() => resolveComposerApproval(false)}
+									>
+										<XMark className="size-4 shrink-0" />
+										{$i18n.t('Deny')}
+									</button>
+								</div>
+							</section>
 						{/if}
 
 						<div

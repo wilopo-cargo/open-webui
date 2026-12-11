@@ -25,6 +25,7 @@
 	export let allowEmbeds = false;
 	export let compactPreview = false;
 	export let resolvable = false;
+	export let composerApprovalCallId: string | null = null;
 	export let resolving = false;
 	export let onResolve: (approved: boolean) => void = () => {};
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
@@ -286,6 +287,7 @@
 				attributes={token.attributes}
 				resultContent={token.text}
 				{resolvable}
+				{composerApprovalCallId}
 				{resolving}
 				{onResolve}
 			/>
