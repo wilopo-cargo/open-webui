@@ -194,6 +194,31 @@ function parseJSONStringValue(value: unknown): unknown {
 	return parsed;
 }
 
+export function getToolApprovalFields(raw: unknown): { label: string; value: unknown }[] {
+	const fields: { label: string; value: unknown }[] = [];
+	const args = parseJSONStringValue(raw);
+	if (args === undefined || args === '') return fields;
+
+	const append = (value: unknown, label: string) => {
+		if (value !== null && typeof value === 'object') {
+			const isList = Array.isArray(value);
+			const entries = Object.entries(value);
+			if (entries.length || (!label && !isList)) {
+				for (const [key, child] of entries) {
+					const words = isList ? String(Number(key) + 1) : key.replace(/[_-]+/g, ' ');
+					const part = words.charAt(0).toUpperCase() + words.slice(1);
+					append(child, label ? `${label} · ${part}` : part);
+				}
+				return;
+			}
+		}
+		fields.push({ label, value });
+	};
+
+	append(args, '');
+	return fields;
+}
+
 function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputItem) {
 	if (!callItem || !resultItem || callItem.name !== 'display_file') {
 		return null;
