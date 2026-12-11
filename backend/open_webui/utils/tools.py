@@ -370,6 +370,18 @@ async def _connect_mcp_server(
             function_name_filter_list = function_name_filter_list.split(',')
 
         tool_specs = await client.list_tool_specs()
+        is_erp = bool(ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID)
+        if is_erp:
+            # MCP defaults to non-read-only when a tool does not declare the hint.
+            always_ask_tools = {
+                *always_ask_tools,
+                *(
+                    name
+                    for name, definition in client.tool_definitions.items()
+                    if (definition.get('annotations') or {}).get('readOnlyHint') is not True
+                ),
+            }
+        client.approval_required_tools = always_ask_tools
         if function_name_filter_list:
             tool_specs = [spec for spec in tool_specs if is_string_allowed(spec['name'], function_name_filter_list)]
             client.tool_definitions = {
@@ -381,7 +393,7 @@ async def _connect_mcp_server(
             tool_specs = [spec for spec in tool_specs if spec['name'] not in always_ask_tools]
             for name in always_ask_tools:
                 client.tool_definitions.pop(name, None)
-        if ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID and not include_chat_only:
+        if is_erp and not include_chat_only:
             # The raw MCP proxy and scheduled code have no owned current-turn CSV to relay.
             tool_specs = [spec for spec in tool_specs if spec['name'] != 'statement_reconcile']
             client.tool_definitions.pop('statement_reconcile', None)

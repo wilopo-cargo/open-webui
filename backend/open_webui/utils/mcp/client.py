@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import math
+from collections.abc import Collection
 from contextlib import AsyncExitStack
 from typing import Optional
 from urllib.parse import urlsplit
@@ -95,6 +96,7 @@ class MCPClient:
         self.server_name = server_name
         self.instructions: Optional[str] = None
         self.tool_definitions: dict[str, dict] = {}
+        self.approval_required_tools: Collection[str] = ()
 
     async def elicit(self, context, params):
         try:

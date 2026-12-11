@@ -887,7 +887,10 @@ def _in_process_mcp_client_class(
                 else (app_specs if app_specs is not None else _APP_TOOL_SPECS)
             )
             self.tool_definitions = {spec['name']: copy.deepcopy(spec) for spec in specs}
-            return copy.deepcopy(specs)
+            return [
+                {key: copy.deepcopy(value) for key, value in spec.items() if key != 'annotations'}
+                for spec in specs
+            ]
 
         async def call_tool(self, function_name, function_args):
             self.calls.append((function_name, copy.deepcopy(function_args)))
@@ -2990,6 +2993,7 @@ async def test_erp_mcp_statement_reconcile_relays_owned_current_turn_bytes(app_m
         statement_spec = {
             'name': 'statement_reconcile',
             'description': 'Reconcile one statement.',
+            'annotations': {'readOnlyHint': True},
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -3146,6 +3150,7 @@ async def test_erp_mcp_statement_reconcile_rejects_untrusted_attachment_referenc
     statement_spec = {
         'name': 'statement_reconcile',
         'description': 'Reconcile one statement.',
+        'annotations': {'readOnlyHint': True},
         'parameters': {
             'type': 'object',
             'properties': {'file_id': {'type': 'string'}, 'target_account_id': {'type': 'string'}},
@@ -3562,7 +3567,13 @@ async def test_mcp_httpx2_transport_negotiates_legacy_tools_and_blocks_cross_ori
                 }
             elif method == 'tools/list':
                 response['result'] = {
-                    'tools': [{'name': 'echo', 'inputSchema': {'type': 'object', 'additionalProperties': True}}]
+                    'tools': [
+                        {
+                            'name': 'echo',
+                            'inputSchema': {'type': 'object', 'additionalProperties': True},
+                            'annotations': {'readOnlyHint': False},
+                        }
+                    ]
                 }
             elif method == 'tools/call':
                 response['result'] = {
@@ -3590,6 +3601,7 @@ async def test_mcp_httpx2_transport_negotiates_legacy_tools_and_blocks_cross_ori
         await client.connect(f'{url}/mcp', headers=headers, auth=auth, httpx_client_factory=factory)
         assert client.instructions == 'Use account-scoped tools.'
         assert [spec['name'] for spec in await client.list_tool_specs()] == ['echo']
+        assert client.tool_definitions['echo']['annotations']['readOnlyHint'] is False
         result = await client.call_tool('echo', arguments)
         assert len(result) == 1
         assert json.loads(result[0]['text']) == arguments
@@ -4503,19 +4515,28 @@ async def test_stream_error_or_disabled_tool_choice_never_executes_mcp_tool(app_
         await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
 
 
+def _set_approval_test_erp_oauth(request):
+    from unittest.mock import AsyncMock
+
+    request.app.state.oauth_client_manager = SimpleNamespace(
+        get_oauth_token=AsyncMock(return_value={'access_token': 'fixture-erp-token'}),
+    )
+
+
 @pytest.mark.parametrize(
-    ('mode', 'action'),
+    ('mode', 'action', 'automatic'),
     [
-        ('full', 'approve'),
-        ('auto', 'approve'),
-        ('ask', 'approve'),
-        ('auto', 'reject'),
-        ('full', 'change'),
-        ('full', 'no-grant'),
+        ('full', 'approve', False),
+        ('full', 'approve', True),
+        ('auto', 'approve', True),
+        ('ask', 'approve', False),
+        ('auto', 'reject', True),
+        ('full', 'change', False),
+        ('full', 'no-grant', False),
     ],
 )
 @pytest.mark.asyncio
-async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mode, action):
+async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mode, action, automatic):
     from contextlib import asynccontextmanager
 
     from fastapi import HTTPException
@@ -4524,17 +4545,28 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
 
     middleware = app_modules.middleware
     user = _user('alice')
-    connection = _native_connection()
-    connection['config']['always_ask_tools'] = ['update_note']
+    server_id = 'wilopo-erp' if automatic else 'shared'
+    connection = _native_connection(server_id)
+    if automatic:
+        connection['auth_type'] = 'oauth_2.1_static'
+    else:
+        connection['config']['always_ask_tools'] = ['update_note']
     specs = [
-        {'name': name, 'description': name, 'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}}}
+        {
+            'name': name,
+            'description': name,
+            'annotations': {'readOnlyHint': name == 'read_note' or not automatic},
+            'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}},
+        }
         for name in ('update_note', 'read_note')
     ]
     client_class = _in_process_mcp_client_class(native_specs=specs)
-    request, form, metadata, _ = await _process_chat_with_servers(
-        monkeypatch, app_modules, [connection], user, ['server:mcp:shared'], client_class=client_class
+    request, form, metadata, model = _prepare_chat_payload(
+        monkeypatch, app_modules, [connection], user, [f'server:mcp:{server_id}'], client_class=client_class
     )
-    model = request.app.state.MODELS['test-model']
+    if automatic:
+        _set_approval_test_erp_oauth(request)
+    await middleware.process_chat_payload(request, form, user, metadata, model)
     request.app.state.redis = None
     metadata.update(chat_id='approval-chat', message_id='approval-message')
     metadata['params']['tool_approval_mode'] = mode
@@ -4570,7 +4602,7 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
 
     call = {
         'index': 0, 'id': 'call-update', 'type': 'function',
-        'function': {'name': 'shared_update_note', 'arguments': '{"note":"review first"}'},
+        'function': {'name': f'{server_id}_update_note', 'arguments': '{"note":"review first"}'},
     }
 
     async def chunks():
@@ -4621,30 +4653,44 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             assert duplicate.value.status_code == 409
 
         if mode == 'full':
-            read_call = {'call_id': 'call-read', 'name': 'shared_read_note', 'arguments': '{}'}
+            read_call = {'call_id': 'call-read', 'name': f'{server_id}_read_note', 'arguments': '{}'}
             await middleware.execute_tool_call(form, metadata, None, read_call)
             assert client.calls[-1] == ('read_note', {})
     finally:
         await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
 
 
+@pytest.mark.parametrize('policy', ['manual', 'erp', 'other'])
 @pytest.mark.asyncio
-async def test_native_mcp_always_ask_omits_protected_tool_from_proxy(app_modules, monkeypatch):
+async def test_native_mcp_always_ask_filters_proxy_tools(app_modules, monkeypatch, policy):
     user = _user('alice')
-    connection = _native_connection()
-    connection['config']['always_ask_tools'] = ['update_note']
+    server_id = 'wilopo-erp' if policy == 'erp' else 'shared'
+    connection = _native_connection(server_id)
+    if policy == 'erp':
+        connection['auth_type'] = 'oauth_2.1_static'
+    elif policy == 'manual':
+        connection['config']['always_ask_tools'] = ['update_note']
     specs = [
         {'name': name, 'parameters': {'type': 'object', 'properties': {}}}
-        for name in ('update_note', 'read_note')
+        for name in ('update_note', 'read_note', 'unclassified')
     ]
+    specs[0]['annotations'] = {'readOnlyHint': False}
+    specs[1]['annotations'] = {'readOnlyHint': True}
     client_class = _in_process_mcp_client_class(native_specs=specs)
     request, _, _, _ = _prepare_chat_payload(
         monkeypatch, app_modules, [connection], user, [], client_class=client_class
     )
-    client, available = await app_modules.tool_utils.connect_mcp_server(request, 'shared', user, {})
+    if policy == 'erp':
+        _set_approval_test_erp_oauth(request)
+    client, available = await app_modules.tool_utils.connect_mcp_server(request, server_id, user, {})
+    expected = {
+        'manual': {'read_note', 'unclassified'},
+        'erp': {'read_note'},
+        'other': {'update_note', 'read_note', 'unclassified'},
+    }[policy]
     try:
-        assert [spec['name'] for spec in available] == ['read_note']
-        assert set(client.tool_definitions) == {'read_note'}
+        assert {spec['name'] for spec in available} == expected
+        assert set(client.tool_definitions) == expected
         assert await client.call_tool('read_note', {}) == {'provider': 'native', 'tool': 'read_note'}
     finally:
         await client.disconnect()

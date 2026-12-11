@@ -3280,7 +3280,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     for name in function_names
                 ]
                 await ensure_unique_tool_names(function_names, mcp_tools_dict)
-                always_ask_tools = ((native_connection or {}).get('config') or {}).get('always_ask_tools', ())
+                always_ask_tools = client.approval_required_tools if native_connection is not None else ()
                 manager_name = None
                 for tool_spec, function_name in zip(tool_specs, function_names):
                     original_name = tool_spec['name']
