@@ -13,6 +13,7 @@ from typing import (
     Awaitable,
     Callable,
     Optional,
+    Sequence,
     Type,
     get_args,
     get_type_hints,
@@ -289,6 +290,15 @@ async def _require_erp_mcp_oauth_token(request, user, server_id: str) -> None:
         raise MCPAuthRequiredError('ERP authorization is unavailable; reconnect the ERP MCP server.')
 
 
+def mcp_always_ask_tools(config: dict | None) -> Sequence[str]:
+    if not config or 'always_ask_tools' not in config:
+        return ()
+    names = config['always_ask_tools']
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ValueError('config.always_ask_tools must be an array of strings')
+    return names
+
+
 async def connect_mcp_server(
     request,
     server_id: str,
@@ -300,7 +310,7 @@ async def connect_mcp_server(
     """Resolve an MCP server connection, authenticate, and return (client, tool_specs).
 
     Returns None if the server is not found or access is denied. Only chat resolution
-    and the read-only chat tool catalog should include tools that need a current turn.
+    and the read-only chat tool catalog should include tools that need a current turn or approval.
     """
     if not ENABLE_TOOL_SERVERS:
         log.debug('MCP resolution skipped: external plugins are disabled')
@@ -321,12 +331,14 @@ async def _connect_mcp_server(
     extra_params: dict,
     mcp_server_connection: dict,
     *,
-    include_chat_only: bool,
+    include_chat_only: bool = False,
 ) -> tuple[MCPClient, list[dict]]:
     """Connect using a saved configuration already checked for user access."""
     _validate_erp_mcp_connection(mcp_server_connection, server_id)
     await _require_erp_mcp_oauth_token(request, user, server_id)
 
+    connection_config = mcp_server_connection.get('config') or {}
+    always_ask_tools = mcp_always_ask_tools(connection_config)
     metadata = extra_params.get('__metadata__', {})
 
     async def get_headers(refresh=False):
@@ -353,7 +365,7 @@ async def _connect_mcp_server(
             auth=auth,
             **({'tether': mcp_server_connection['tether']} if mcp_server_connection.get('tether') else {}),
         )
-        function_name_filter_list = (mcp_server_connection.get('config') or {}).get('function_name_filter_list', '')
+        function_name_filter_list = connection_config.get('function_name_filter_list', '')
         if isinstance(function_name_filter_list, str):
             function_name_filter_list = function_name_filter_list.split(',')
 
@@ -365,6 +377,10 @@ async def _connect_mcp_server(
                 for name, tool in client.tool_definitions.items()
                 if is_string_allowed(name, function_name_filter_list)
             }
+        if always_ask_tools and (not include_chat_only or metadata.get('automation_id') or metadata.get('internal')):
+            tool_specs = [spec for spec in tool_specs if spec['name'] not in always_ask_tools]
+            for name in always_ask_tools:
+                client.tool_definitions.pop(name, None)
         if ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID and not include_chat_only:
             # The raw MCP proxy and scheduled code have no owned current-turn CSV to relay.
             tool_specs = [spec for spec in tool_specs if spec['name'] != 'statement_reconcile']

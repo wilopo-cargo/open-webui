@@ -936,7 +936,10 @@
 			if (isTemporaryChatId($chatId)) {
 				if (browserApprovalMode !== 'full') return;
 				for (const interaction of browserInteractions) {
-					if (interaction.data?.tool_call) resolveBrowserInteraction(interaction, true);
+					const toolCall = interaction.data?.tool_call;
+					if (toolCall && !toolCall.requires_explicit_approval) {
+						resolveBrowserInteraction(interaction, true);
+					}
 				}
 				return;
 			}
@@ -955,6 +958,7 @@
 					return (
 						item?.type === 'function_call' &&
 						item?.name !== 'ask_user' &&
+						!item?.requires_explicit_approval &&
 						(item?.status === 'pending' || item?.status === 'requires_approval') &&
 						callId &&
 						!resultCallIds.has(callId)
@@ -2194,6 +2198,7 @@
 			}
 			if (
 				interactionData?.tool_call &&
+				!interactionData.tool_call.requires_explicit_approval &&
 				isTemporaryChatId(event.chat_id) &&
 				browserApprovalMode === 'full'
 			) {

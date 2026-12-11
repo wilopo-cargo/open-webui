@@ -4503,6 +4503,165 @@ async def test_stream_error_or_disabled_tool_choice_never_executes_mcp_tool(app_
         await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
 
 
+@pytest.mark.parametrize(
+    ('mode', 'action'),
+    [
+        ('full', 'approve'),
+        ('auto', 'approve'),
+        ('ask', 'approve'),
+        ('auto', 'reject'),
+        ('full', 'change'),
+        ('full', 'no-grant'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mode, action):
+    from contextlib import asynccontextmanager
+
+    from fastapi import HTTPException
+    from open_webui.utils import tool_approval
+    from starlette.responses import StreamingResponse
+
+    middleware = app_modules.middleware
+    user = _user('alice')
+    connection = _native_connection()
+    connection['config']['always_ask_tools'] = ['update_note']
+    specs = [
+        {'name': name, 'description': name, 'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}}}
+        for name in ('update_note', 'read_note')
+    ]
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, form, metadata, _ = await _process_chat_with_servers(
+        monkeypatch, app_modules, [connection], user, ['server:mcp:shared'], client_class=client_class
+    )
+    model = request.app.state.MODELS['test-model']
+    request.app.state.redis = None
+    metadata.update(chat_id='approval-chat', message_id='approval-message')
+    metadata['params']['tool_approval_mode'] = mode
+    form['metadata'] = metadata
+    saved = {'role': 'assistant', 'model': model['id'], 'user_id': user.id}
+    emitted = []
+
+    async def emit(event):
+        emitted.append(copy.deepcopy(event))
+
+    async def save(_chat_id, _message_id, update, **_kwargs):
+        saved.update(copy.deepcopy(update))
+
+    async def load(*_args, **_kwargs):
+        return copy.deepcopy(saved)
+
+    async def accessible_chat(*_args, **_kwargs):
+        return SimpleNamespace(user_id=user.id, chat={'params': {'tool_approval_mode': mode}})
+
+    @asynccontextmanager
+    async def edit_output(*_args, **_kwargs):
+        yield saved
+
+    async def no_result(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(middleware.Chats, 'get_message_by_id_and_message_id', load)
+    monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', save)
+    monkeypatch.setattr(middleware.Chats, 'get_accessible_chat_by_id', accessible_chat)
+    monkeypatch.setattr(middleware.Chats, 'edit_message_output', edit_output)
+    monkeypatch.setattr(middleware, 'emit_chat_goal', no_result)
+    monkeypatch.setattr(tool_approval, 'get_event_emitter', no_result)
+
+    call = {
+        'index': 0, 'id': 'call-update', 'type': 'function',
+        'function': {'name': 'shared_update_note', 'arguments': '{"note":"review first"}'},
+    }
+
+    async def chunks():
+        yield f'data: {json.dumps({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": None}]})}\n\n'
+        yield 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+        yield 'data: [DONE]\n\n'
+
+    ctx = {
+        'request': request, 'form_data': form, 'user': user, 'model': model, 'metadata': metadata,
+        'events': [], 'tasks': None, 'event_emitter': emit, 'event_caller': None,
+    }
+    client = client_class.instances[0]
+    try:
+        await middleware.streaming_chat_response_handler(StreamingResponse(chunks(), media_type='text/event-stream'), ctx)
+        item = next(item for item in saved['output'] if item.get('call_id') == 'call-update')
+        assert client.calls == []
+        assert item['status'] == 'pending'
+        assert item['requires_explicit_approval'] is True
+        assert json.loads(item['arguments']) == {'note': 'review first'}
+        assert any(
+            item.get('status') == 'pending' and item.get('call_id') == 'call-update'
+            for event in emitted for item in event.get('data', {}).get('output', [])
+        )
+
+        async def resolve(decision):
+            return await tool_approval.resolve_tool_call_output(
+                metadata['chat_id'], metadata['message_id'],
+                tool_approval.ResolveToolCallForm(call_id='call-update', action=decision), user,
+            )
+
+        if action == 'no-grant':
+            item['approved'] = True
+            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+        else:
+            resolution = await resolve('reject' if action == 'reject' else 'approve')
+            if action == 'change':
+                item['arguments'] = '{"note":"different"}'
+            if resolution['resume'] == 'tools':
+                metadata['tool_approval_grant'] = resolution['approval_grant']
+                await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+        if action in ('change', 'no-grant'):
+            assert client.calls == [] and item['status'] == 'pending'
+            assert item.get('approved') is not True
+        else:
+            assert client.calls == ([('update_note', {'note': 'review first'})] if action == 'approve' else [])
+            with pytest.raises(HTTPException) as duplicate:
+                await resolve('approve')
+            assert duplicate.value.status_code == 409
+
+        if mode == 'full':
+            read_call = {'call_id': 'call-read', 'name': 'shared_read_note', 'arguments': '{}'}
+            await middleware.execute_tool_call(form, metadata, None, read_call)
+            assert client.calls[-1] == ('read_note', {})
+    finally:
+        await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
+
+
+@pytest.mark.asyncio
+async def test_native_mcp_always_ask_omits_protected_tool_from_proxy(app_modules, monkeypatch):
+    user = _user('alice')
+    connection = _native_connection()
+    connection['config']['always_ask_tools'] = ['update_note']
+    specs = [
+        {'name': name, 'parameters': {'type': 'object', 'properties': {}}}
+        for name in ('update_note', 'read_note')
+    ]
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, _, _, _ = _prepare_chat_payload(
+        monkeypatch, app_modules, [connection], user, [], client_class=client_class
+    )
+    client, available = await app_modules.tool_utils.connect_mcp_server(request, 'shared', user, {})
+    try:
+        assert [spec['name'] for spec in available] == ['read_note']
+        assert set(client.tool_definitions) == {'read_note'}
+        assert await client.call_tool('read_note', {}) == {'provider': 'native', 'tool': 'read_note'}
+    finally:
+        await client.disconnect()
+
+
+def test_mcp_always_ask_config_requires_a_list_of_tool_names(app_modules):
+    connection = _native_connection()
+    connection['config']['always_ask_tools'] = ['update_note']
+    parsed = app_modules.configs.ToolServerConnection.model_validate(connection)
+    assert parsed.model_dump()['config']['always_ask_tools'] == ['update_note']
+
+    for malformed in ('update_note', ['update_note', 1]):
+        connection['config']['always_ask_tools'] = malformed
+        with pytest.raises(ValidationError):
+            app_modules.configs.ToolServerConnection.model_validate(connection)
+
+
 @pytest.mark.asyncio
 async def test_parallel_join_keeps_visible_events_and_saved_run_in_sync(app_modules, monkeypatch):
     from open_webui.runs import response_streams
