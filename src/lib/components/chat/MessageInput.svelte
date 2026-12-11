@@ -2254,11 +2254,11 @@
 								<p role="status" class="text-sm font-semibold text-base-900 dark:text-base-100">
 									{$i18n.t('Waiting for approval')}
 								</p>
-								<p class="mt-0.5 text-sm break-all text-base-700 dark:text-base-300">
+								<p class="mt-0.5 text-xs wrap-anywhere text-base-500 dark:text-base-400">
 									{approval.name || $i18n.t('Tool call')}
 								</p>
 								{#if fields.length}
-									<dl class="mt-1 max-h-32 space-y-1 overflow-y-auto text-xs">
+									<dl class="mt-1.5 max-h-32 space-y-1 overflow-y-auto text-sm">
 										{#each fields as { label, value }}
 											<div class="flex items-baseline gap-1.5">
 												<dt
@@ -2267,7 +2267,7 @@
 													{label || $i18n.t('Input')}:
 												</dt>
 												<dd
-													class="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere text-base-800 dark:text-base-200"
+													class="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere font-medium text-base-900 dark:text-base-100"
 												>
 													{#if value === null}
 														{$i18n.t('None')}
