@@ -72,7 +72,7 @@
 				<h2 class="text-sm font-semibold">{$i18n.t('Token usage')}</h2>
 				<p class="text-xs text-base-600 dark:text-base-300">
 					{$i18n.t(
-						'Includes responses to your messages on all branches of this chat, plus its sub-agents and background tasks.'
+						'Includes replies to the chat owner across all branches, plus sub-agents and background tasks.'
 					)}
 				</p>
 			</div>

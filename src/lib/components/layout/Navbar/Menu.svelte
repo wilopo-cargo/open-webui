@@ -72,12 +72,13 @@
 	$: canViewTokenUsage =
 		$visibleControls['chat.usage'] &&
 		active &&
-		!readOnly &&
 		!isTemporary &&
 		isSavedChatId(chat?.id) &&
 		!chat?.meta?.internal &&
 		!!$user?.id &&
-		chat?.user_id === $user.id;
+		!!chat?.user_id &&
+		((!readOnly && chat.user_id === $user.id) ||
+			($user.role === 'admin' && $config?.features?.enable_admin_chat_access));
 	$: if (usageChatId && (!canViewTokenUsage || usageChatId !== chat?.id)) usageChatId = null;
 
 	const getChatAsText = async () => {

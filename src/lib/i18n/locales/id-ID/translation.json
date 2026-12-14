@@ -2003,7 +2003,7 @@
 	"Include": "Sertakan",
 	"Include the current directory in tool instructions.": "Sertakan direktori saat ini dalam instruksi alat.",
 	"Include tools only while your shell is connected.": "Sertakan alat hanya saat shell Anda terhubung.",
-	"Includes responses to your messages on all branches of this chat, plus its sub-agents and background tasks.": "Mencakup respons atas pesan Anda di semua cabang obrolan ini, serta penggunaan sub-agen dan tugas latar belakangnya.",
+	"Includes replies to the chat owner across all branches, plus sub-agents and background tasks.": "Mencakup balasan untuk pemilik obrolan di semua cabang, serta penggunaan subagen dan tugas latar belakang.",
 	"Indexed text": "Teks terindeks",
 	"Influences how quickly the algorithm responds to feedback from the generated text. A lower learning rate will result in slower adjustments, while a higher learning rate will make the algorithm more responsive.": "Memengaruhi seberapa cepat algoritma merespons umpan balik dari teks yang dihasilkan. Learning rate yang lebih rendah akan menghasilkan penyesuaian yang lebih lambat, sedangkan learning rate yang lebih tinggi membuat algoritma lebih responsif.",
 	"Info": "Info",

@@ -14,6 +14,8 @@ def test_chat_token_usage():
 
 
 async def _check():
+    from unittest.mock import patch
+
     import httpx
     from fastapi import FastAPI, HTTPException, Request
     from sqlalchemy import update
@@ -22,7 +24,7 @@ async def _check():
     from open_webui.models.chat_messages import ChatMessage
     from open_webui.models.chat_task_usage import ChatTaskUsage, record_chat_task_usage
     from open_webui.models.chats import Chat
-    from open_webui.routers.chats import router
+    from open_webui.routers import chats
     from open_webui.runs import cleanup_run, create_run
     from open_webui.utils.auth import get_verified_user
     from open_webui.utils.response import merge_usage
@@ -103,7 +105,7 @@ async def _check():
         return SimpleNamespace(id=name, role='admin' if name == 'admin' else 'user')
 
     app.dependency_overrides[get_verified_user] = authenticated
-    app.include_router(router, prefix='/api/v1/chats')
+    app.include_router(chats.router, prefix='/api/v1/chats')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://webui.test') as client:
         async def get(chat_id, user='alice'):
             return await client.get(f'/api/v1/chats/{chat_id}/token-usage',
@@ -120,10 +122,22 @@ async def _check():
         ])
         assert (await get('empty')).json() == dict(**counts(None, None, None, None), legacy=False, rows=[])
         assert (await get('root', user=None)).status_code == 401
-        for response in (await get('root', 'bob'), await get('root', 'admin'), await get('not-found'),
-                         await get('foreground'), await get('temporary:session')):
-            assert response.status_code == 404, response.text
-            assert response.json() == (await get('not-found')).json()
+        missing = await get('not-found')
+        assert missing.status_code == 404
+        for enabled in (False, True):
+            with patch.object(chats, 'ENABLE_ADMIN_CHAT_ACCESS', enabled):
+                assert (await get('root')).json() == complete
+                admin = await get('root', 'admin')
+                if enabled:
+                    assert admin.status_code == 200 and admin.json() == complete
+                else:
+                    assert admin.status_code == 404 and admin.json() == missing.json()
+                for chat_id, viewer in (
+                    ('root', 'bob'), ('foreground', 'alice'), ('foreground', 'admin'),
+                    ('temporary:session', 'alice'), ('temporary:session', 'admin'), ('not-found', 'admin'),
+                ):
+                    denied = await get(chat_id, viewer)
+                    assert denied.status_code == 404 and denied.json() == missing.json()
 
         check = (await get('partial')).json()
         assert check == dict(**counts(10, 5, 24, None, partial=True), legacy=False, rows=[

@@ -2027,7 +2027,7 @@
 	"Include": "",
 	"Include the current directory in tool instructions.": "",
 	"Include tools only while your shell is connected.": "",
-	"Includes responses to your messages on all branches of this chat, plus its sub-agents and background tasks.": "",
+	"Includes replies to the chat owner across all branches, plus sub-agents and background tasks.": "",
 	"Indexed text": "",
 	"Influences how quickly the algorithm responds to feedback from the generated text. A lower learning rate will result in slower adjustments, while a higher learning rate will make the algorithm more responsive.": "",
 	"Info": "",

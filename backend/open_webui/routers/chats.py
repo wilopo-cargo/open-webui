@@ -1550,7 +1550,9 @@ async def get_chat_token_usage_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    usage = await get_chat_token_usage(id, user.id, db, redis=request.app.state.redis)
+    usage = await get_chat_token_usage(
+        id, user.id, db, redis=request.app.state.redis, admin_access=user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS
+    )
     if usage is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     return usage

@@ -65,22 +65,22 @@ def _counts(usage: dict | None, partial: bool = False) -> TokenCounts:
 
 
 async def get_chat_token_usage(
-    chat_id: str, user_id: str, db: AsyncSession, *, redis
+    chat_id: str, viewer_id: str, db: AsyncSession, *, redis, admin_access: bool
 ) -> ChatTokenUsageResponse | None:
     if not is_saved_chat_id(chat_id):
         return None
     internal = Chat.meta['internal'].as_boolean()
     owner_chat = (
         await db.execute(
-            select(Chat.tracks_task_usage).where(Chat.id == chat_id, Chat.user_id == user_id, internal.is_not(True))
+            select(Chat.user_id, Chat.tracks_task_usage).where(Chat.id == chat_id, internal.is_not(True))
         )
     ).one_or_none()
-    if owner_chat is None:
+    if not owner_chat or not owner_chat.user_id or (owner_chat.user_id != viewer_id and not admin_access):
         return None
 
     children = await db.execute(
         select(Chat.id, Chat.tracks_task_usage).where(
-            Chat.user_id == user_id,
+            Chat.user_id == owner_chat.user_id,
             internal.is_(True),
             Chat.meta['type'].as_string() == 'subagent',
             Chat.meta['parent_chat_id'].as_string() == chat_id,
@@ -107,7 +107,9 @@ async def get_chat_token_usage(
     failed = func.coalesce(cast(ChatMessage.error, Text), 'null').notin_(['null', '""', '{}', 'false'])
     messages = await db.execute(
         select(ChatMessage.chat_id, ChatMessage.model_id, ChatMessage.usage, ChatMessage.done, failed).where(
-            ChatMessage.chat_id.in_(chat_ids), ChatMessage.user_id == user_id, ChatMessage.role == 'assistant'
+            ChatMessage.chat_id.in_(chat_ids),
+            ChatMessage.user_id == owner_chat.user_id,
+            ChatMessage.role == 'assistant',
         )
     )
     for message_chat_id, model_id, usage, done, failed in messages:
