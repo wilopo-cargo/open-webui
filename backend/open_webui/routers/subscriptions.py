@@ -55,6 +55,18 @@ class UpdateForm(BaseModel):
         return value
 
 
+class ResetUsageForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    credit_id: str = Field(strict=True, min_length=1, max_length=256)
+
+    @field_validator('credit_id')
+    @classmethod
+    def require_credit_id(cls, value):
+        if not value.strip():
+            raise ValueError('Credit ID is required')
+        return value
+
+
 @router.get('/')
 async def list_connections(user=Depends(get_verified_user)):
     return await subscriptions.list_connections(user)
@@ -83,6 +95,16 @@ async def refresh_models(connection_id: str, user=Depends(get_verified_user)):
 @router.get('/{connection_id}/usage')
 async def get_usage(connection_id: str, user=Depends(get_verified_user)):
     return await subscriptions.get_usage(user, connection_id)
+
+
+@router.get('/{connection_id}/usage/resets')
+async def get_usage_resets(connection_id: str, user=Depends(get_verified_user)):
+    return await subscriptions.get_usage_resets(user, connection_id)
+
+
+@router.post('/{connection_id}/usage/reset')
+async def reset_usage(connection_id: str, form: ResetUsageForm, user=Depends(get_verified_user)):
+    return await subscriptions.reset_usage(user, connection_id, form.credit_id)
 
 
 @router.delete('/{connection_id}')

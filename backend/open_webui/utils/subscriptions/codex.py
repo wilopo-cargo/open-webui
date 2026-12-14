@@ -59,6 +59,7 @@ CLIENT_VERSION = '0.177.4'
 RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses'
 MODELS_URL = f'https://chatgpt.com/backend-api/codex/models?client_version={CLIENT_VERSION}'
 USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
+RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
 IMAGE_MODEL = 'gpt-image-2'
 _IMAGE_GENERATIONS_URL = 'https://chatgpt.com/backend-api/codex/images/generations'
 OAUTH = {
@@ -252,6 +253,24 @@ async def get_usage(token: dict) -> list[dict]:
     from open_webui.utils.subscriptions.usage import codex_windows, fetch_usage
 
     return codex_windows(await fetch_usage(USAGE_URL, _headers(token)))
+
+
+async def list_reset_credits(token: dict) -> list[dict]:
+    from open_webui.utils.subscriptions.usage import codex_reset_credits, fetch_usage
+
+    return codex_reset_credits(await fetch_usage(RESET_CREDITS_URL, _headers(token)))
+
+
+async def consume_reset_credit(token: dict, credit_id: str) -> str:
+    from open_webui.utils.subscriptions.usage import fetch_usage
+
+    result = await fetch_usage(
+        f'{RESET_CREDITS_URL}/consume', _headers(token), payload={'credit_id': credit_id, 'redeem_request_id': str(uuid4())}
+    )
+    code = result.get('code')
+    if code not in ('reset', 'nothing_to_reset', 'no_credit', 'already_redeemed') or type(result.get('windows_reset', 0)) is not int:
+        raise HTTPException(502, 'Provider returned invalid usage reset data.')
+    return code
 
 
 def _decode_generated_image(body: bytearray) -> bytes:
