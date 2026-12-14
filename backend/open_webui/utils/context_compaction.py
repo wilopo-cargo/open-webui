@@ -111,6 +111,8 @@ async def compact_messages(
     if not split.compacted:
         return [*split.system_messages, *split.messages], split.summary, []
 
+    chat_id = metadata.get('chat_id')
+
     new_summary = await _generate_summary(
         request,
         form_data,
@@ -121,10 +123,10 @@ async def compact_messages(
         split.messages,
         split.summary,
         (await _load_config())['prompt_template'],
-        bypass_system_prompt,
+        chat_id=chat_id,
+        bypass_system_prompt=bypass_system_prompt,
     )
 
-    chat_id = metadata.get('chat_id')
     checkpoint = split.messages[0]
     checkpoint_message_id = checkpoint.get('id') or metadata.get('user_message_id') or metadata.get('message_id')
     # Usage reported up to the reply before this turn was counted before the summary.
@@ -217,6 +219,7 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
         messages,
         summary,
         config['prompt_template'],
+        chat_id=chat.id,
     )
     await Chats.upsert_message_to_chat_by_id_and_message_id(
         chat.id, current_id, {'contextSummary': new_summary, 'contextSummaryReplyId': None}, touch=False
@@ -463,6 +466,8 @@ async def _generate_summary(
     messages: list[dict],
     summary: str | None,
     summary_prompt_template: str,
+    *,
+    chat_id: str | None,
     bypass_system_prompt: bool = False,
 ) -> str:
     from open_webui.utils.chat import generate_chat_completion
@@ -514,11 +519,6 @@ async def _generate_summary(
         key: value for key, value in system_model_params.items() if value is not None and value != ''
     }
 
-    metadata = {
-        **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-        'task': 'context_compaction',
-    }
-
     # Replaying the chat request unchanged lets the provider read the history from its prompt cache.
     # A repeated or transformed boundary cannot safely identify the history to discard.
     if (
@@ -545,7 +545,6 @@ async def _generate_summary(
             'model': compaction_model_id,
             'messages': [*copy.deepcopy(form_data['messages']), {'role': 'user', 'content': prompt}],
             'stream': False,
-            'metadata': metadata,
         }
         if form_data.get('tools'):
             payload['tools'] = copy.deepcopy(form_data['tools'])
@@ -555,6 +554,8 @@ async def _generate_summary(
                 form_data=apply_params_to_form_data(payload, models[compaction_model_id], system_model_params),
                 user=user,
                 bypass_system_prompt=bypass_system_prompt,
+                task='context_compaction',
+                task_chat_id=chat_id,
             )
         except Exception:
             response = None
@@ -567,11 +568,12 @@ async def _generate_summary(
         'model': compaction_model_id,
         'messages': [{'role': 'user', 'content': prompt}],
         'stream': False,
-        'metadata': metadata,
     }
 
     payload = apply_params_to_form_data(payload, models[compaction_model_id], system_model_params)
-    response = await generate_chat_completion(request, form_data=payload, user=user)
+    response = await generate_chat_completion(
+        request, form_data=payload, user=user, task='context_compaction', task_chat_id=chat_id
+    )
     text = _response_text(response).strip()
     if text:
         return text

@@ -692,7 +692,8 @@ export const generateMoACompletion = async (
 	token: string = '',
 	model: string,
 	prompt: string,
-	responses: string[]
+	responses: string[],
+	chat_id?: string
 ) => {
 	const controller = new AbortController();
 	let error = null;
@@ -709,7 +710,8 @@ export const generateMoACompletion = async (
 			model: model,
 			prompt: prompt,
 			responses: responses,
-			stream: true
+			stream: true,
+			...(chat_id && { chat_id })
 		})
 	}).catch((err) => {
 		console.error(err);

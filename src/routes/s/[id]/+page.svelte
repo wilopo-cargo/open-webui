@@ -6,7 +6,7 @@
 	import dayjs from 'dayjs';
 	import localizedFormat from 'dayjs/plugin/localizedFormat';
 
-	import { settings, chatId, WEBUI_NAME, models, config, user as sessionUser } from '$lib/stores';
+	import { settings, chatId, WEBUI_NAME, models, config, user as sessionUser, visibleControls } from '$lib/stores';
 	import {
 		convertMessagesToHistory,
 		createMessagesList,
@@ -17,6 +17,7 @@
 	import { getChatByShareId, cloneSharedChatById, forkChatById } from '$lib/apis/chats';
 
 	import Messages from '$lib/components/chat/Messages.svelte';
+	import TokenUsageModal from '$lib/components/chat/TokenUsageModal.svelte';
 
 	import { getUserInfoById, getUserSettings } from '$lib/apis/users';
 	import { getModels } from '$lib/apis';
@@ -27,6 +28,7 @@
 
 	let loaded = false;
 	let forking = false;
+	let showTokenUsage = false;
 
 	let autoScroll = true;
 	let processing = '';
@@ -49,6 +51,14 @@
 	};
 
 	$: messages = createMessagesList(history, history.currentId);
+	// Admin → Users opens the original chat here by ID. A public snapshot uses its share ID.
+	$: canViewTokenUsage =
+		$sessionUser?.role === 'admin' &&
+		$config?.features?.enable_admin_chat_access &&
+		$visibleControls['chat.usage'] &&
+		chat?.id === $page.params.id &&
+		chat?.id !== chat?.share_id &&
+		!chat?.meta?.internal;
 	$: canClone =
 		$sessionUser &&
 		($sessionUser.role === 'admin' || ($sessionUser.permissions?.chat?.import ?? true));
@@ -61,6 +71,7 @@
 	// Web functions
 
 	const loadAndScroll = async () => {
+		showTokenUsage = false;
 		if (await loadSharedChat()) {
 			loaded = true;
 			await tick();
@@ -216,6 +227,9 @@
 </svelte:head>
 
 {#if loaded}
+	{#if canViewTokenUsage && showTokenUsage}
+		<TokenUsageModal chatId={chat.id} onClose={() => (showTokenUsage = false)} />
+	{/if}
 	<div
 		class="h-screen max-h-[100dvh] w-full flex flex-col text-base-700 dark:text-base-100 bg-base-0 dark:bg-base-900"
 	>
@@ -277,6 +291,16 @@
 				<div
 					class="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center gap-2 bg-linear-to-t from-base-0 dark:from-base-900 to-transparent pb-5 pt-10"
 				>
+					{#if canViewTokenUsage}
+						<button
+							type="button"
+							aria-haspopup="dialog"
+							class="pointer-events-auto h-7 shrink-0 rounded-lg bg-base-100 px-2.5 text-xs text-base-800 hover:bg-base-200 dark:bg-base-800 dark:text-base-100 dark:hover:bg-base-700"
+							on:click={() => (showTokenUsage = true)}
+						>
+							{$i18n.t('Token usage')}
+						</button>
+					{/if}
 					<button
 						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 pointer-events-auto"
 						on:click={cloneSharedChat}

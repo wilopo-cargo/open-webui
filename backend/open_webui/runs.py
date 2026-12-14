@@ -400,3 +400,19 @@ async def has_active_runs(redis, chat_id: str) -> bool:
     """Check if a chat has any active runs."""
     run_ids = await list_run_ids_by_item_id(redis, chat_id)
     return len(run_ids) > 0
+
+
+async def any_active_chat_runs(redis, chat_ids: list[str]) -> bool:
+    """Check a chat and its sub-agents without opening a Redis connection per child."""
+    if not redis:
+        return any(item_runs.get(chat_id) for chat_id in chat_ids)
+    if len(chat_ids) == 1:
+        return await has_active_runs(redis, chat_ids[0])
+    pipe = redis.pipeline(transaction=False)
+    for chat_id in chat_ids:
+        pipe.scard(f'{REDIS_ITEM_RUNS_KEY}:{chat_id}')
+    for chat_id, count in zip(chat_ids, await pipe.execute()):
+        # Let the normal lookup discard expired runs.
+        if count and await has_active_runs(redis, chat_id):
+            return True
+    return False

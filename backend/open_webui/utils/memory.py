@@ -652,12 +652,12 @@ Conversation:
             ],
             'stream': False,
             'metadata': {
-                'task': 'memory_review',
-                'chat_id': metadata.get('chat_id'),
                 'message_id': metadata.get('message_id'),
             },
         },
         user=user,
+        task='memory_review',
+        task_chat_id=metadata.get('chat_id'),
     )
 
     if not isinstance(response, dict) or not response.get('choices'):

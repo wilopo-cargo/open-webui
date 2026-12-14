@@ -16,10 +16,14 @@ from uuid import uuid4
 
 import aiohttp
 import regex
+from anyio import CancelScope
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
+from open_webui.models.chat_task_usage import record_chat_task_usage
 from open_webui.models.config import Config
+from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import add_or_update_system_message
+from open_webui.utils.response import get_response_usage
 from open_webui.utils.tool_calling import parse_arguments
 
 SEARCH_TOOL_NAME = 'search_tools'
@@ -365,27 +369,39 @@ def parse_decision_scores(response: dict, expected_names: set[str]) -> dict[str,
     return scores
 
 
-async def post_decisions(payload: dict, base_url: str, api_key: str) -> dict:
+async def post_decisions(
+    payload: dict, base_url: str, api_key: str, *, chat_id: str | None = None, user_id: str | None = None
+) -> dict:
     from open_webui.utils.session_pool import get_session
 
     session = await get_session()
     headers = {'Content-Type': 'application/json'}
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
-    async with session.post(
-        f'{base_url.rstrip("/")}/decisions',
-        json=payload,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=15),
-        ssl=AIOHTTP_CLIENT_SESSION_SSL,
-        allow_redirects=False,
-    ) as response:
-        if response.status != 200:
-            raise ToolSearchError(f'Decisions API request failed: HTTP {response.status}')
-        return await response.json(loads=JSONCodec.loads)
+    capture = user_id and isinstance(chat_id, str) and is_saved_chat_id(chat_id)
+    usage = None
+    try:
+        async with session.post(
+            f'{base_url.rstrip("/")}/decisions',
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=15),
+            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise ToolSearchError(f'Decisions API request failed: HTTP {response.status}')
+            result = await response.json(loads=JSONCodec.loads)
+            if capture and isinstance(result, dict):
+                usage = get_response_usage(result)
+            return result
+    finally:
+        if capture:
+            with CancelScope(shield=True):
+                await record_chat_task_usage(chat_id, user_id, payload.get('model'), 'decisions', usage)
 
 
-async def post_structured_outputs(request, payload: dict, model_id: str, user) -> dict:
+async def post_structured_outputs(request, payload: dict, model_id: str, user, *, chat_id: str | None = None) -> dict:
     """Decisions answers from a connected model's structured output, for providers without a Decisions API."""
     from open_webui.utils.chat import generate_chat_completion
 
@@ -427,9 +443,10 @@ async def post_structured_outputs(request, payload: dict, model_id: str, user) -
                     },
                 },
                 'stream': False,
-                'metadata': {'task': 'decisions'},
             },
             user=user,
+            task='decisions',
+            task_chat_id=chat_id,
         )
         probabilities = JSONCodec.loads(response['choices'][0]['message']['content'])
         return {
@@ -445,7 +462,14 @@ async def post_structured_outputs(request, payload: dict, model_id: str, user) -
 
 
 async def search_tools_with_decisions(
-    query: str, candidates: dict[str, dict], count: int, engine: str = 'decisions', request=None, user=None
+    query: str,
+    candidates: dict[str, dict],
+    count: int,
+    engine: str = 'decisions',
+    request=None,
+    user=None,
+    *,
+    chat_id: str | None = None,
 ) -> list[str]:
     # Structured Outputs asks a connected model the same questions, so threshold and prompt are shared.
     config = await Config.get_many(
@@ -475,9 +499,15 @@ async def search_tools_with_decisions(
                 batch = {name: candidates[name] for name in names[start : start + DECISIONS_BATCH_SIZE]}
                 payload = build_decisions_payload(query, batch, model, config['chat.tool_search.decisions.prompt'])
                 if engine == 'structured_outputs':
-                    result = await post_structured_outputs(request, payload, model_id, user)
+                    result = await post_structured_outputs(request, payload, model_id, user, chat_id=chat_id)
                 else:
-                    result = await post_decisions(payload, base_url, config['chat.tool_search.decisions.api_key'])
+                    result = await post_decisions(
+                        payload,
+                        base_url,
+                        config['chat.tool_search.decisions.api_key'],
+                        chat_id=chat_id,
+                        user_id=user.id if user else None,
+                    )
                 scores.update(parse_decision_scores(result, set(batch)))
     except TimeoutError:
         raise ToolSearchError('Tool search timed out.') from None
@@ -555,7 +585,13 @@ async def search_tools_with_embeddings(query: str, candidates: dict[str, dict], 
 
 
 async def rank_deferred_tools(
-    query: str, candidates: dict[str, dict], count: int = DEFAULT_SEARCH_COUNT, *, request=None, user=None
+    query: str,
+    candidates: dict[str, dict],
+    count: int = DEFAULT_SEARCH_COUNT,
+    *,
+    request=None,
+    user=None,
+    chat_id: str | None = None,
 ) -> list[str]:
     query = (query or '').strip()
     if not query or not candidates:
@@ -567,7 +603,7 @@ async def rank_deferred_tools(
     if engine == 'bm25':
         return search_deferred_tools(query, candidates, count)
     if engine in ('decisions', 'structured_outputs'):
-        return await search_tools_with_decisions(query, candidates, count, engine, request, user)
+        return await search_tools_with_decisions(query, candidates, count, engine, request, user, chat_id=chat_id)
     if engine == 'embeddings':
         try:
             return await search_tools_with_embeddings(query, candidates, count, request, user)

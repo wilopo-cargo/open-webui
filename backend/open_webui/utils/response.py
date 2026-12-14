@@ -158,11 +158,18 @@ def merge_usage(current: dict | None, incoming: dict | None) -> dict:
 
 def update_usage_snapshot(current: dict | None, incoming: dict | None) -> dict:
     """Usage events within one provider call are snapshots, not extra model calls."""
-    result = {**(current or {}), **normalize_usage(incoming or {})}
+    snapshot = normalize_usage(incoming or {})
+    result = {**(current or {}), **snapshot}
     for key in USAGE_DETAIL_KEYS:
         if isinstance((current or {}).get(key), dict) and isinstance((incoming or {}).get(key), dict):
             result[key] = {**current[key], **incoming[key]}
-    if all(key in result for key in ('input_tokens', 'output_tokens')):
+    # Claude's total also includes cache reads and writes. Only derive a missing total for split snapshots.
+    if (
+        'total_tokens' not in snapshot
+        and ('input_tokens' in snapshot or 'output_tokens' in snapshot)
+        and 'input_tokens' in result
+        and 'output_tokens' in result
+    ):
         result['total_tokens'] = result['input_tokens'] + result['output_tokens']
     return result
 

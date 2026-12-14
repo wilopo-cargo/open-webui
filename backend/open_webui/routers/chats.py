@@ -25,6 +25,7 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
+from open_webui.models.chat_token_usage import ChatTokenUsageResponse, get_chat_token_usage
 from open_webui.models.chat_views import ChatViewStateForm, ChatViewStates, read_bounded_view
 from open_webui.models.chats import (
     AggregateChatStats,
@@ -1540,6 +1541,21 @@ async def get_chat_children(request: Request, id: str, user=Depends(get_verified
             )
         )
     return results
+
+
+@router.get('/{id}/token-usage', response_model=ChatTokenUsageResponse)
+async def get_chat_token_usage_by_id(
+    id: str,
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    usage = await get_chat_token_usage(
+        id, user.id, db, redis=request.app.state.redis, admin_access=user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS
+    )
+    if usage is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    return usage
 
 
 @router.get('/{id}/view')

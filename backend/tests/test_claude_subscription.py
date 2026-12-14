@@ -18,6 +18,7 @@ from fastapi import HTTPException
 
 async def _check():
     from open_webui.utils.misc import convert_output_to_messages
+    from open_webui.utils.response import update_usage_snapshot
     from open_webui.utils.session_pool import close_session, get_session
     from open_webui.utils.subscriptions import claude
     from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT, final_answer_payload
@@ -194,6 +195,8 @@ async def _check():
         assert completion['usage']['prompt_tokens'] == 10
         assert completion['usage']['completion_tokens'] == 11
         assert completion['usage']['total_tokens'] == 21
+        assert update_usage_snapshot(None, completion['usage'])['total_tokens'] == 21
+        assert update_usage_snapshot({'input_tokens': 2, 'total_tokens': 2}, {'output_tokens': 11})['total_tokens'] == 13
         assert completion['usage']['prompt_tokens_details'] == {'cached_tokens': 3, 'cache_creation_tokens': 5}
         assert completion['usage']['cache_creation']['ephemeral_5m_input_tokens'] == 5
 

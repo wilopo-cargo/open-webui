@@ -3920,6 +3920,7 @@ async def search_tools(
             count,
             request=__request__,
             user=UserModel(**__user__) if __user__ else None,
+            chat_id=__metadata__.get('chat_id'),
         )
     except ToolSearchError as error:
         return JSONCodec.dumps({'error': str(error)})

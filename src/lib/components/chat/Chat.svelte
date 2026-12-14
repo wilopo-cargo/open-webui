@@ -6300,7 +6300,8 @@
 				localStorage.token,
 				message.model ?? '',
 				message.parentId ? history.messages[message.parentId].content : '',
-				responses
+				responses,
+				isSavedChatId(_chatId) ? _chatId : undefined
 			);
 
 			if (res && res.ok && res.body && generating) {
@@ -6652,6 +6653,7 @@
 	<ChatMenu
 		chat={{
 			id: $chatId,
+			user_id: chat?.id === $chatId ? chat?.user_id : null,
 			archived: chat?.archived ?? false,
 			folder_id: chat?.folder_id,
 			meta: chat?.meta,
@@ -6664,6 +6666,7 @@
 				timestamp: Date.now()
 			}
 		}}
+		active={tabActive && (!fullWidthTabs || mainChatActive)}
 		shareEnabled={!!history.currentId}
 		readOnly={isShared}
 		temporary={$temporaryChat}

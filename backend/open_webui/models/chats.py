@@ -19,6 +19,7 @@ from open_webui.internal.db import Base, JSONField, get_async_db, get_async_db_c
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
+from open_webui.models.chat_task_usage import ChatTaskUsage
 from open_webui.models.folders import Folders
 from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resource_tag_filter
 from open_webui.runs import has_active_runs
@@ -216,6 +217,7 @@ class Chat(Base):  # database table mapping for chat entity
     todos = Column(JSON, nullable=True)
     summary = Column(Text, nullable=True)
     current_message_id = Column(Text, nullable=True)
+    tracks_task_usage = Column(Boolean, nullable=True)
 
     last_read_at = Column(BigInteger, nullable=True)
     timer_at = Column(BigInteger, nullable=True)  # ns due time, set while a timer chat is pending or running
@@ -750,10 +752,16 @@ class ChatTable:
                 }
             )
 
-            chat_item = Chat(**{**chat.model_dump(), 'chat': self._without_history(chat.chat)})
+            messages = self._history_messages(chat.chat, user_id)
+            # A fork brings existing replies but not their background model calls.
+            has_history = any(m.get('role') == 'assistant' and m.get('done') is not False for m in messages.values())
+            chat_item = Chat(
+                **{**chat.model_dump(), 'chat': self._without_history(chat.chat)},
+                tracks_task_usage=None if has_history else True,
+            )
             session.add(chat_item)
             await session.flush()
-            ChatMessages.insert_messages(id, self._history_messages(chat.chat, user_id), db=session)
+            ChatMessages.insert_messages(id, messages, db=session)
             await session.commit()
             return chat
 
@@ -2956,6 +2964,7 @@ class ChatTable:
                 await session.execute(update(AutomationRun).filter_by(chat_id=id).values(chat_id=None))
                 recipients = await delete_resource_comments('chat', select(Chat.id).filter_by(id=id), db=session)
                 await session.execute(delete(ChatMessage).filter_by(chat_id=id))
+                await session.execute(delete(ChatTaskUsage).filter_by(chat_id=id))
                 await delete_resource_tags('chat', select(Chat.id).filter_by(id=id), session)
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(id=id)))
@@ -2976,6 +2985,11 @@ class ChatTable:
                     'chat', select(Chat.id).filter_by(id=id, user_id=user_id), db=session
                 )
                 await session.execute(delete(ChatMessage).filter_by(chat_id=id))
+                await session.execute(
+                    delete(ChatTaskUsage).where(
+                        ChatTaskUsage.chat_id.in_(select(Chat.id).filter_by(id=id, user_id=user_id))
+                    )
+                )
                 await delete_resource_tags('chat', select(Chat.id).filter_by(id=id, user_id=user_id), session)
                 await session.execute(
                     delete(ChatViewState).where(
@@ -3007,6 +3021,7 @@ class ChatTable:
                 await session.execute(
                     delete(ChatMessage).filter(ChatMessage.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
                 )
+                await session.execute(delete(ChatTaskUsage).where(ChatTaskUsage.chat_id.in_(chat_id_subquery)))
                 await delete_resource_tags('chat', select(Chat.id).filter_by(user_id=user_id), session)
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
@@ -3043,6 +3058,7 @@ class ChatTable:
                 )
                 recipients = await delete_resource_comments('chat', chat_ids_stmt, db=session)
                 await session.execute(delete(ChatMessage).filter(ChatMessage.chat_id.in_(chat_ids_stmt)))
+                await session.execute(delete(ChatTaskUsage).where(ChatTaskUsage.chat_id.in_(chat_ids_stmt)))
                 await delete_resource_tags('chat', chat_ids_stmt, session)
                 await session.execute(delete(SharedChatTable).filter(SharedChatTable.chat_id.in_(chat_ids_stmt)))
                 recipients.update(
