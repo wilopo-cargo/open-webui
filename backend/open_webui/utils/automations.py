@@ -853,6 +853,8 @@ async def get_automation_tools(
 
     available = {f'{t["namespace"]}.{t["name"]}': t for t in saved}
     for key, tool in (chat_tools or {}).items():
+        if tool.get('mcp_approval_target'):
+            continue
         if tool.get('type') == 'mcp':
             client = tool.get('client')
             name = tool.get('mcp_tool_name')

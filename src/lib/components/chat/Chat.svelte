@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
-	import type { AppLayoutContext, MachineContext } from '$lib/types';
+	import type { AppLayoutContext, ComposerToolApproval, MachineContext } from '$lib/types';
 	import { setChatContext } from './context';
 	import {
 		estimateRequestTokens,
@@ -118,7 +118,8 @@
 		applyResponseStreamEvent,
 		getOutputText,
 		getPendingAskUserFromMessage,
-		setOutputText
+		setOutputText,
+		type OutputItem
 	} from './Messages/structuredOutput';
 
 	import {
@@ -239,11 +240,13 @@
 	const selectedMachineId = tabbed ? writable(get(_selectedMachineId)) : _selectedMachineId;
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
+	const composerToolApproval = writable<ComposerToolApproval | null>(null);
 	setChatContext({
 		chatId,
 		models,
 		temporary: temporaryChat,
 		audioQueue,
+		composerToolApproval,
 		submitPrompt: (prompt) => submitHandler(prompt),
 		getCurrentDirectory: (machineId) => tabs?.getCurrentDirectory(machineId)
 	});
@@ -936,7 +939,10 @@
 			if (isTemporaryChatId($chatId)) {
 				if (browserApprovalMode !== 'full') return;
 				for (const interaction of browserInteractions) {
-					if (interaction.data?.tool_call) resolveBrowserInteraction(interaction, true);
+					const toolCall = interaction.data?.tool_call;
+					if (toolCall && !toolCall.requires_explicit_approval) {
+						resolveBrowserInteraction(interaction, true);
+					}
 				}
 				return;
 			}
@@ -955,6 +961,7 @@
 					return (
 						item?.type === 'function_call' &&
 						item?.name !== 'ask_user' &&
+						!item?.requires_explicit_approval &&
 						(item?.status === 'pending' || item?.status === 'requires_approval') &&
 						callId &&
 						!resultCallIds.has(callId)
@@ -1178,6 +1185,76 @@
 			runIds = [...(runIds ?? []), ...newRunIds];
 		}
 	};
+
+	const findComposerToolApproval = (
+		chatHistory: typeof history,
+		activeChatId: string,
+		viewerId: string | undefined,
+		ownerId: string | undefined,
+		branchPoint: string | null
+	): ComposerToolApproval | null => {
+		if (!viewerId || !chatHistory.currentId) return null;
+		const branch = createMessagesList(chatHistory, chatHistory.currentId);
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const message = branch[index];
+			if (message.id === branchPoint) break;
+			if (
+				message.role === 'assistant' &&
+				(message.user_id ?? ownerId ?? viewerId) === viewerId &&
+				Array.isArray(message.output)
+			) {
+				const output: OutputItem[] = message.output;
+				const call = output.find(
+					(item) =>
+						item?.type === 'function_call' &&
+						item.status === 'pending' &&
+						item.name !== 'ask_user' &&
+						!item.hidden &&
+						(item.call_id ?? item.id) &&
+						!output.some(
+							(result) =>
+								result.type === 'function_call_output' &&
+								result.call_id === (item.call_id ?? item.id)
+						)
+				);
+				const callId = call?.call_id ?? call?.id;
+				if (call && callId) {
+					return {
+						chatId: activeChatId,
+						messageId: message.id,
+						callId,
+						name: call.name ?? '',
+						arguments: call.arguments,
+						resolve: async (approved) => {
+							try {
+								const res = await resolveChatMessageToolCall(
+									localStorage.token,
+									activeChatId,
+									message.id,
+									callId,
+									approved ? 'approve' : 'reject'
+								);
+								if ($chatId === activeChatId) onToolCallResolved(res);
+							} catch (error) {
+								toast.error(String(error));
+								if ($chatId === activeChatId) await loadChat();
+							}
+						}
+					};
+				}
+			}
+		}
+		return null;
+	};
+
+	$: $composerToolApproval =
+		!loading &&
+		isSavedChatId($chatId) &&
+		!embeddedCollapsed &&
+		!contextOnly &&
+		(!isShared || chat?.write_access)
+			? findComposerToolApproval(history, $chatId, $user?.id, chat?.user_id, branchPointMessageId)
+			: null;
 
 	const mergeFiles = (current, incoming) => {
 		const seen = new Set();
@@ -2194,6 +2271,7 @@
 			}
 			if (
 				interactionData?.tool_call &&
+				!interactionData.tool_call.requires_explicit_approval &&
 				isTemporaryChatId(event.chat_id) &&
 				browserApprovalMode === 'full'
 			) {
