@@ -14,12 +14,15 @@
 		deleteSubscriptionConnection,
 		getSubscriptionConnections,
 		getSubscriptionUsage,
+		getUsageResets,
+		redeemUsageReset,
 		refreshSubscriptionModels,
 		updateSubscriptionConnection,
 		SubscriptionApiError,
 		type SubscriptionAuthorization,
 		type SubscriptionConnection,
 		type SubscriptionGrant,
+		type UsageReset,
 		type SubscriptionUsage
 	} from '$lib/apis/subscriptions';
 
@@ -39,6 +42,9 @@
 	let error = '';
 	let notice = '';
 	let usageByConnection: Record<string, UsageState> = {};
+	let resetChoice: { connection: SubscriptionConnection; credits: UsageReset[] } | null = null;
+	let selectedCredit = '';
+	let resetResult: { id: string; message: string } | null = null;
 	let provider: 'codex' | 'claude' = 'codex';
 	let name = '';
 	let callback = '';
@@ -95,6 +101,40 @@
 		} finally {
 			busy = '';
 		}
+	};
+
+	const reviewResets = (connection: SubscriptionConnection) =>
+		run(`resets:${connection.id}`, async () => {
+			resetResult = null;
+			const { credits } = await getUsageResets(localStorage.token, connection.id);
+			if (!credits.length) {
+				resetResult = { id: connection.id, message: $i18n.t('No saved resets available.') };
+				return;
+			}
+			selectedCredit = credits[0].id;
+			resetChoice = { connection, credits };
+		});
+
+	const confirmReset = async () => {
+		if (!resetChoice || busy) return;
+		const { connection } = resetChoice;
+		resetChoice = null;
+		await run(`reset:${connection.id}`, async () => {
+			try {
+				const { code } = await redeemUsageReset(localStorage.token, connection.id, selectedCredit);
+				const message = {
+					reset: $i18n.t('Reset applied. Usage may take a moment to update.'),
+					nothing_to_reset: $i18n.t('No usage limit needs a reset. No reset was spent.'),
+					no_credit: $i18n.t('This reset is no longer available.'),
+					already_redeemed: $i18n.t('This reset was already used.')
+				}[code];
+				resetResult = { id: connection.id, message };
+			} catch (e) {
+				error = `${errorText(e, $i18n.t('Could not confirm the reset.'))} ${$i18n.t('Check your Codex usage before trying another reset.')}`;
+			} finally {
+				await loadUsage(connection, true);
+			}
+		});
 	};
 
 	const connect = async () => {
@@ -299,7 +339,7 @@
 			{#each visibleConnections as connection (connection.id)}
 				<li class="rounded-lg border border-gray-200/80 p-3 dark:border-white/[0.08]">
 					<div class="flex flex-wrap items-center justify-between gap-2">
-						<div class="min-w-0 flex-1">
+						<div class="min-w-0 flex-1 basis-48">
 							<div class="flex flex-wrap items-center gap-2">
 								<strong class="truncate text-xs text-gray-800 dark:text-gray-100">{connection.name}</strong>
 								<span class="rounded-full bg-gray-100 px-2 py-0.5 text-[0.625rem] text-gray-600 dark:bg-white/10 dark:text-gray-300">{connection.provider} · {connection.scope}</span>
@@ -341,16 +381,35 @@
 						<div class="mt-3 border-t border-gray-100 pt-2 dark:border-white/[0.08]">
 							<div class="flex flex-wrap items-center justify-between gap-2">
 								<span class="text-[0.6875rem] font-medium text-gray-700 dark:text-gray-200">{$i18n.t('Provider account usage')}</span>
-								<button
-									type="button"
-									class="text-[0.6875rem] text-gray-600 underline disabled:opacity-50 dark:text-gray-300"
-									aria-label={$i18n.t('Refresh usage for {{name}}', { name: connection.name })}
-									disabled={usageByConnection[connection.id]?.loading}
-									on:click={() => loadUsage(connection, true)}
-								>
-									{usageByConnection[connection.id]?.loading ? $i18n.t('Loading…') : $i18n.t('Refresh usage')}
-								</button>
+								<div class="flex flex-wrap items-center gap-3">
+									{#if connection.provider === 'codex' && connection.enabled && connection.status === 'connected'}
+										<button
+											type="button"
+											class="text-[0.6875rem] text-gray-600 underline disabled:opacity-50 dark:text-gray-300"
+											aria-label={$i18n.t('Reset usage for {{name}}', { name: connection.name })}
+											disabled={busy !== '' || usageByConnection[connection.id]?.loading}
+											on:click={() => reviewResets(connection)}
+										>
+											{busy === `resets:${connection.id}` ? $i18n.t('Checking resets…') : busy === `reset:${connection.id}` ? $i18n.t('Resetting…') : $i18n.t('Reset usage')}
+										</button>
+									{/if}
+									<button
+										type="button"
+										class="text-[0.6875rem] text-gray-600 underline disabled:opacity-50 dark:text-gray-300"
+										aria-label={$i18n.t('Refresh usage for {{name}}', { name: connection.name })}
+										disabled={busy !== '' || usageByConnection[connection.id]?.loading}
+										on:click={() => {
+											resetResult = null;
+											loadUsage(connection, true);
+										}}
+									>
+										{usageByConnection[connection.id]?.loading ? $i18n.t('Loading…') : $i18n.t('Refresh usage')}
+									</button>
+								</div>
 							</div>
+							{#if resetResult?.id === connection.id}
+								<p class="mt-1 text-xs text-gray-700 dark:text-gray-200" role="status">{resetResult.message}</p>
+							{/if}
 							{#if usageByConnection[connection.id]?.loading}
 								<p class="mt-1 text-[0.6875rem] text-gray-500 dark:text-gray-400" role="status">{$i18n.t('Loading usage…')}</p>
 							{:else if usageByConnection[connection.id]?.error}
@@ -390,6 +449,39 @@
 		</ul>
 	{/if}
 </section>
+
+{#if resetChoice}
+	<Modal size="sm" ariaLabel={$i18n.t('Reset Codex usage')} onRequestClose={() => (resetChoice = null)}>
+		<div class="space-y-3 break-words px-5 py-4 text-sm text-gray-800 dark:text-gray-100">
+			<h2 class="text-base font-medium">{$i18n.t('Reset usage for {{name}}?', { name: resetChoice.connection.name })}</h2>
+			<p>
+				{resetChoice.connection.scope === 'shared'
+					? $i18n.t('This spends one saved reset for everyone using this shared Codex account. You cannot undo it.')
+					: $i18n.t('This spends one saved reset on your Codex account. You cannot undo it.')}
+			</p>
+			<fieldset class="space-y-2">
+				<legend class="text-xs font-medium">{$i18n.t('Available resets')}: {resetChoice.credits.length}</legend>
+				{#each resetChoice.credits as credit (credit.id)}
+					<label class="flex items-start gap-2 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+						<input type="radio" name="codex-usage-reset" class="mt-0.5" bind:group={selectedCredit} value={credit.id} />
+						<span class="min-w-0">
+							{credit.title || $i18n.t('Codex usage reset')}
+							{#if credit.description}<span class="block text-xs">{credit.description}</span>{/if}
+							<span class="block text-xs text-gray-600 dark:text-gray-300">
+								{credit.expires_at === null ? $i18n.t('No expiration listed') : $i18n.t('Expires') + ': ' + formatDate(credit.expires_at)}
+							</span>
+						</span>
+					</label>
+				{/each}
+			</fieldset>
+			<div class="flex flex-wrap justify-end gap-2">
+				<button type="button" class="h-8 rounded-lg border border-gray-200 px-3 text-xs dark:border-gray-700" on:click={() => (resetChoice = null)}>{$i18n.t('Cancel')}</button>
+				<button type="button" class="h-8 rounded-lg bg-gray-900 px-3 text-xs text-white dark:bg-gray-100 dark:text-gray-900" on:click={confirmReset}>{$i18n.t('Use one reset')}</button>
+			</div>
+		</div>
+	</Modal>
+{/if}
+
 <Modal
 	ariaLabel={$i18n.t('Add subscription connection')}
 	size="sm"

@@ -1,4 +1,4 @@
-"""Read-only provider quota windows; never infer quota from local chat traffic.
+"""Provider quota requests; never infer quota from local chat traffic.
 
 Protocols: https://github.com/decolua/9router/tree/master/open-sse/services/usage
 """
@@ -6,6 +6,7 @@ Protocols: https://github.com/decolua/9router/tree/master/open-sse/services/usag
 import asyncio
 import json
 import math
+import time
 from datetime import datetime
 
 import aiohttp
@@ -16,11 +17,15 @@ MAX_USAGE_BYTES = 1024 * 1024
 USAGE_TIMEOUT = aiohttp.ClientTimeout(total=20)
 
 
-async def fetch_usage(url, headers):
+async def fetch_usage(url, headers, *, payload=None):
     response = session = None
     try:
         session = await get_provider_session()
-        response = await session.get(url, headers=headers, timeout=USAGE_TIMEOUT, ssl=True, allow_redirects=False)
+        options = dict(headers=headers, timeout=USAGE_TIMEOUT, ssl=True, allow_redirects=False)
+        if payload is None:
+            response = await session.get(url, **options)
+        else:
+            response = await session.post(url, json=payload, **options)
         if response.status != 200:
             raise HTTPException(502, f'Provider usage is unavailable (HTTP {response.status}).')
         body = bytearray()
@@ -47,13 +52,17 @@ def _finite_number(value):
         return False
 
 
+def _iso_timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _reset_at(value):
     if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-            value = parsed.timestamp() if parsed.tzinfo is not None else None
-        except (ValueError, OverflowError, OSError):
-            return None
+        value = _iso_timestamp(value)
     elif _finite_number(value) and value >= 1_000_000_000_000:
         value /= 1000
     if not _finite_number(value) or not 0 < value <= 253402300799:
@@ -84,6 +93,44 @@ def codex_windows(data):
         if window is not None:
             windows.append(window)
     return windows
+
+
+def codex_reset_credits(data):
+    credits = data.get('credits')
+    invalid = 'Provider returned invalid usage reset credits.'
+    if not isinstance(credits, list):
+        raise HTTPException(502, invalid)
+
+    now = time.time()
+    available = []
+    for credit in credits:
+        if not isinstance(credit, dict):
+            raise HTTPException(502, invalid)
+        reset_type, status = credit.get('reset_type'), credit.get('status')
+        if not isinstance(reset_type, str) or not isinstance(status, str):
+            raise HTTPException(502, invalid)
+        if reset_type != 'codex_rate_limits' or status != 'available':
+            continue
+
+        expires_at = credit.get('expires_at')
+        if expires_at is not None:
+            expires_at = _iso_timestamp(expires_at) if isinstance(expires_at, str) else None
+            if expires_at is None:
+                raise HTTPException(502, invalid)
+            if expires_at <= now:
+                continue
+
+        credit_id = credit.get('id')
+        if not isinstance(credit_id, str) or not credit_id.strip() or len(credit_id) > 256:
+            raise HTTPException(502, invalid)
+        title, description = credit.get('title'), credit.get('description')
+        available.append({
+            'id': credit_id,
+            'title': title if isinstance(title, str) else None,
+            'description': description if isinstance(description, str) else None,
+            'expires_at': expires_at,
+        })
+    return available
 
 
 def claude_windows(data):

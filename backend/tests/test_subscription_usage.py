@@ -66,12 +66,23 @@ async def _check():
         'https://api.openai.com/auth': {'chatgpt_account_id': 'acct-secret-two'},
     }).encode()).decode().rstrip('=')
     wire = []
+    reset_wire = []
     responses = {'codex': (200, {'rate_limit': {'primary_window': {'used_percent': 0}}}),
                  'claude': (200, {'five_hour': {'utilization': 0}})}
+    expires_at = int(time.time()) + 86400
+    reset_responses = (200, {'available_count': 2, 'credits': [
+        {'id': 'credit-one', 'reset_type': 'codex_rate_limits', 'status': 'available',
+         'expires_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expires_at)),
+         'title': 'Session reset', 'description': 'One reset'},
+        {'id': 'expired-credit', 'reset_type': 'codex_rate_limits', 'status': 'available',
+         'expires_at': '2020-01-01T00:00:00Z'},
+        {'id': 'spent-credit', 'reset_type': 'codex_rate_limits', 'status': 'redeemed'},
+    ]})
+    consume_response = (200, {'code': 'reset', 'windows_reset': 1})
     redirects = 0
     redirect_target_hits = 0
 
-    async def usage_endpoint(request):
+    async def provider_endpoint(request):
         nonlocal redirects
         provider = request.match_info['provider']
         assert not request.headers.get('Cookie')
@@ -81,9 +92,16 @@ async def _check():
             assert request.headers['ChatGPT-Account-ID'] == account
         else:
             assert request.headers['Anthropic-Beta'] == 'oauth-2025-04-20'
-        wire.append((provider, request.headers['Authorization'], request.headers.get('ChatGPT-Account-ID'),
-                     request.headers.get('Cookie')))
-        status, payload = responses[provider]
+        is_reset = '/resets' in request.path
+        body = await request.json() if request.method == 'POST' and is_reset else None
+        if is_reset:
+            reset_wire.append((request.method, request.path, provider, request.headers['Authorization'],
+                               request.headers.get('ChatGPT-Account-ID'), request.headers.get('Cookie'), body))
+            status, payload = reset_responses if request.method == 'GET' else consume_response
+        else:
+            wire.append((provider, request.headers['Authorization'], request.headers.get('ChatGPT-Account-ID'),
+                         request.headers.get('Cookie')))
+            status, payload = responses[provider]
         if payload == 'redirect':
             redirects += 1
             raise web.HTTPFound('/redirect-target')
@@ -102,7 +120,9 @@ async def _check():
         redirect_target_hits += 1
         return web.json_response({'five_hour': {'utilization': 99}})
     provider_app = web.Application()
-    provider_app.router.add_get('/{provider}/usage', usage_endpoint)
+    provider_app.router.add_get('/{provider}/usage', provider_endpoint)
+    provider_app.router.add_get('/{provider}/resets', provider_endpoint)
+    provider_app.router.add_post('/{provider}/resets/consume', provider_endpoint)
     provider_app.router.add_get('/redirect-target', redirect_target)
 
     sequence = 0
@@ -131,12 +151,29 @@ async def _check():
         def local_url(provider):
             return str(server.make_url(f'/{provider}/usage')).replace('127.0.0.1', 'localhost')
         codex.USAGE_URL = local_url('codex')
+        codex.RESET_CREDITS_URL = str(server.make_url('/codex/resets')).replace('127.0.0.1', 'localhost')
         claude.USAGE_URL = local_url('claude')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://webui.test') as client:
             async def get(connection_id, user):
                 response = await client.get(f'/api/v1/subscriptions/{connection_id}/usage', headers={'x-test-user': user})
                 assert all(secret not in response.text for secret in ('access-one', 'access-two', 'claude-access',
                                                                        'acct-secret-one', 'acct-secret-two', 'catalog-secret', connection_id))
+                return response
+
+            async def get_resets(connection_id, user):
+                response = await client.get(f'/api/v1/subscriptions/{connection_id}/usage/resets',
+                                            headers={'x-test-user': user})
+                assert all(secret not in response.text for secret in ('access-one', 'access-two', 'acct-secret-one',
+                                                                       'acct-secret-two', 'catalog-secret',
+                                                                       'connection name'))
+                return response
+
+            async def post_reset(connection_id, user, credit_id):
+                response = await client.post(f'/api/v1/subscriptions/{connection_id}/usage/reset',
+                                             headers={'x-test-user': user}, json={'credit_id': credit_id})
+                assert all(secret not in response.text for secret in ('access-one', 'access-two', 'acct-secret-one',
+                                                                       'acct-secret-two', 'catalog-secret',
+                                                                       'connection name', 'SECRET-provider-detail'))
                 return response
 
             personal = await add_connection('alice')
@@ -171,6 +208,63 @@ async def _check():
             assert claude_result['windows'][2]['resets_at'] == 1735787045
             assert claude_result['windows'][3]['resets_at'] is None
             assert wire[-1][1] == 'Bearer claude-access' and wire[-1][3] is None
+            # Reset credits are manager-only for both personal owners and shared admins.
+            n_reset_requests = len(reset_wire)
+            resets = await get_resets(personal, 'alice')
+            assert resets.status_code == 200
+            assert resets.json() == {'credits': [{
+                'id': 'credit-one', 'title': 'Session reset', 'description': 'One reset',
+                'expires_at': expires_at,
+            }]}
+            for user in ('bob', 'owner-admin', 'other-admin'):
+                assert (await get_resets(personal, user)).status_code == 404
+                assert (await post_reset(personal, user, 'credit-one')).status_code == 404
+            assert len(reset_wire) == n_reset_requests + 1
+
+            n_reset_requests = len(reset_wire)
+            shared_resets = await get_resets(shared, 'owner-admin')
+            assert shared_resets.status_code == 200 and shared_resets.json() == resets.json()
+            assert (await get_resets(shared, 'other-admin')).status_code == 200
+            assert (await get_resets(shared, 'bob')).status_code == 404
+            assert (await post_reset(shared, 'bob', 'credit-one')).status_code == 404
+            assert len(reset_wire) == n_reset_requests + 2
+
+            for invalid in ('', '   ', 'x' * 257):
+                assert (await post_reset(personal, 'alice', invalid)).status_code == 422
+            assert len(reset_wire) == n_reset_requests + 2
+
+            # The request body uses the exact selected credit ID and a server-generated request ID.
+            n_reset_requests = len(reset_wire)
+            success = await post_reset(personal, 'alice', 'credit-one')
+            assert success.status_code == 200 and success.json() == {'code': 'reset'}
+            method, path, provider, authorization, account, cookie, body = reset_wire[-1]
+            assert (method, path, provider, authorization, account, cookie) == (
+                'POST', '/codex/resets/consume', 'codex', 'Bearer access-one', 'acct-secret-one', None)
+            assert set(body) == {'credit_id', 'redeem_request_id'} and body['credit_id'] == 'credit-one'
+            assert isinstance(body['redeem_request_id'], str) and len(body['redeem_request_id']) == 36
+            assert body['redeem_request_id'].count('-') == 4
+            assert len(reset_wire) == n_reset_requests + 1
+
+            # Stale-credit results are codes; provider failures are sanitized and never retried.
+            for code in ('nothing_to_reset', 'no_credit', 'already_redeemed'):
+                n_reset_requests = len(reset_wire)
+                consume_response = (200, {'code': code, 'windows_reset': 0})
+                stale = await post_reset(shared, 'other-admin', 'credit-one')
+                assert stale.status_code == 200 and stale.json() == {'code': code}
+                assert len(reset_wire) == n_reset_requests + 1
+            n_reset_requests = len(reset_wire)
+            consume_response = (503, {'error': 'SECRET-provider-detail'})
+            failed = await post_reset(personal, 'alice', 'credit-one')
+            assert failed.status_code == 502
+            assert 'SECRET-provider-detail' not in failed.text
+            assert len(reset_wire) == n_reset_requests + 1
+
+            n_provider_requests = (len(wire), len(reset_wire))
+            assert (await get_resets(disabled, 'alice')).status_code == 409
+            assert (await post_reset(disabled, 'alice', 'credit-one')).status_code == 409
+            assert (await get_resets(claude_id, 'alice')).status_code == 404
+            assert (await post_reset(claude_id, 'alice', 'credit-one')).status_code == 404
+            assert (len(wire), len(reset_wire)) == n_provider_requests
 
             # Codex primary/secondary aliases and safe percentage/reset normalization.
             responses['codex'] = (200, {'rate_limits_by_limit_id': {'codex': {

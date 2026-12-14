@@ -24,7 +24,12 @@ export type SubscriptionUsage = {
 	fetched_at: number;
 	windows: { id: string; label: string; used_percent: number; resets_at: number | null }[];
 };
-
+export type UsageReset = {
+	id: string;
+	title: string | null;
+	description: string | null;
+	expires_at: number | null;
+};
 
 export type SubscriptionAuthorization = {
 	state: string;
@@ -112,6 +117,13 @@ export const refreshSubscriptionModels = (token: string, id: string) =>
 export const getSubscriptionUsage = (token: string, id: string) =>
 	request<SubscriptionUsage>(token, `/${encodeURIComponent(id)}/usage`);
 
+export const getUsageResets = (token: string, id: string) =>
+	request<{ credits: UsageReset[] }>(token, `/${encodeURIComponent(id)}/usage/resets`);
+
+export const redeemUsageReset = (token: string, id: string, creditId: string) =>
+	request<{ code: 'reset' | 'nothing_to_reset' | 'no_credit' | 'already_redeemed' }>(
+		token, `/${encodeURIComponent(id)}/usage/reset`, 'POST', { credit_id: creditId }
+	);
 
 export const deleteSubscriptionConnection = (token: string, id: string) =>
 	request<{ status: boolean }>(token, `/${encodeURIComponent(id)}`, 'DELETE');

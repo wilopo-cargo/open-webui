@@ -214,11 +214,14 @@ async def _valid_token(db, row, token):
 
 
 async def _connection_token(
-    connection_id, user, *, manage=False, require_enabled=True, raw_id=None, personal_provider=None, shared_provider=None
+    connection_id, user, *, manage=False, require_enabled=True, raw_id=None,
+    personal_provider=None, shared_provider=None, required_provider=None
 ):
     async def refresh_and_commit():
         async with _locked_connection(connection_id, user, manage=manage, require_enabled=require_enabled) as (db, row, token):
             provider = row.provider.split(':', 1)[1]
+            if required_provider is not None and provider != required_provider:
+                raise HTTPException(404, 'Subscription connection not found')
             if personal_provider is not None and (
                 provider != personal_provider or row.user_id != user.id or _metadata(token).get('scope') != 'personal'
             ):
@@ -427,6 +430,16 @@ async def get_usage(user, connection_id):
     except Exception:
         raise HTTPException(502, 'Provider usage is temporarily unavailable.') from None
     return {'status': 'available' if windows else 'unreported', 'windows': windows, 'fetched_at': int(time.time())}
+
+
+async def get_usage_resets(user, connection_id):
+    _, token = await _connection_token(connection_id, user, manage=True, required_provider='codex')
+    return {'credits': await get_provider('codex').list_reset_credits(token)}
+
+
+async def reset_usage(user, connection_id, credit_id):
+    _, token = await _connection_token(connection_id, user, manage=True, required_provider='codex')
+    return {'code': await get_provider('codex').consume_reset_credit(token, credit_id)}
 
 
 async def delete_connection(user, connection_id):
