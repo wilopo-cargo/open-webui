@@ -110,7 +110,12 @@ from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLAT
 from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
 from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
-from open_webui.utils.erp_mcp import validate_saved_mcp_url
+from open_webui.utils.erp_mcp import (
+    ERP_APPROVAL_REQUIRED_META,
+    ERP_CUSTOMER_EDIT,
+    ERPApprovalAuth,
+    validate_saved_mcp_url,
+)
 from open_webui.utils.headers import (
     bearer_auth_header,
     get_custom_headers,
@@ -347,11 +352,15 @@ async def _connect_mcp_server(
         )
         return headers
 
+    is_erp = bool(ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID)
     auth_type = mcp_server_connection.get('auth_type')
     if auth_type in MCP_OAUTH_AUTH_TYPES and not (await get_headers()).get('Authorization'):
         raise MCPAuthRequiredError('Auth required')
 
-    auth = OAuthTokenAuth(get_headers) if auth_type in ('system_oauth', *MCP_OAUTH_AUTH_TYPES) else None
+    if is_erp:
+        auth = ERPApprovalAuth(get_headers, mcp_server_connection['url'])
+    else:
+        auth = OAuthTokenAuth(get_headers) if auth_type in ('system_oauth', *MCP_OAUTH_AUTH_TYPES) else None
     headers = {} if auth else await get_headers()
 
     client = MCPClient(
@@ -370,7 +379,13 @@ async def _connect_mcp_server(
             function_name_filter_list = function_name_filter_list.split(',')
 
         tool_specs = await client.list_tool_specs()
-        is_erp = bool(ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID)
+        if edit_tool := client.tool_definitions.get(ERP_CUSTOMER_EDIT):
+            marked = (edit_tool.get('_meta') or {}).get(ERP_APPROVAL_REQUIRED_META) is True
+            if (is_erp or marked) and not (
+                is_erp and marked and (edit_tool.get('annotations') or {}).get('readOnlyHint') is False
+            ):
+                tool_specs = [spec for spec in tool_specs if spec['name'] != ERP_CUSTOMER_EDIT]
+                client.tool_definitions.pop(ERP_CUSTOMER_EDIT)
         if is_erp:
             # MCP defaults to non-read-only when a tool does not declare the hint.
             always_ask_tools = {

@@ -111,7 +111,7 @@ from open_webui.utils.context_compaction import (
     estimate_context_breakdown,
     split_messages,
 )
-from open_webui.utils.erp_mcp import bind_statement_reconcile_tool
+from open_webui.utils.erp_mcp import ERP_CUSTOMER_EDIT, bind_statement_reconcile_tool, call_approved_customer_edit
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -3796,7 +3796,7 @@ async def build_chat_response_context(request, form_data, user, model, metadata,
     }
 
 
-async def execute_tool_call(form_data, metadata, event_caller, tool_call, history=None):
+async def execute_tool_call(form_data, metadata, event_caller, tool_call, history=None, *, saved_resume=False):
     """Execute a resolved call; resumed approvals use the same validation and loop policy."""
     name = tool_call.get('name', '')
     tool = metadata.get('tools', {}).get(name)
@@ -3834,15 +3834,23 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
     if tool_type != 'mcp':
         allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {})
         params = {key: value for key, value in params.items() if key in allowed_params}
+    approval_target = tool.get('mcp_approval_target')
+    erp_edit = approval_target and ERP_MCP_SERVER_ID and approval_target[:2] == (ERP_MCP_SERVER_ID, ERP_CUSTOMER_EDIT)
+    grant = metadata.get('tool_approval_grant') if erp_edit and saved_resume else None
     requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
-    if (
-        requires_approval
-        and is_saved_chat_id(metadata.get('chat_id'))
-        and (metadata.get('message_id') or metadata.get('assistant_message_id'))
-        and metadata.get('params', {}).get('function_calling') != 'legacy'
-    ):
-        tool_call['status'] = 'pending'
-        raise ToolApprovalRequired
+    if requires_approval or erp_edit:
+        can_pause = (
+            is_saved_chat_id(metadata.get('chat_id'))
+            and (metadata.get('message_id') or metadata.get('assistant_message_id'))
+            and metadata.get('params', {}).get('function_calling') != 'legacy'
+        )
+        if requires_approval and can_pause:
+            tool_call['status'] = 'pending'
+            raise ToolApprovalRequired
+        # The shared approval gate removes the grant only if it matches this call and its fingerprint.
+        if erp_edit and (not can_pause or grant is None or 'tool_approval_grant' in metadata or requires_approval):
+            tool_call['status'] = 'failed'
+            return params, 'Error: Edit customer notes in a saved chat and approve the exact change.', tool, tool_type
     try:
         if requires_approval:
             confirmation = {'id': tool_call.get('call_id'), 'name': name, 'arguments': params}
@@ -3858,14 +3866,17 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         tool_call['started_at'] = time.time()
         started = time.perf_counter()
         try:
-            function = await get_updated_tool_function(
-                function=tool['callable'],
-                extra_params={
-                    '__messages__': form_data.get('messages', []),
-                    '__files__': metadata.get('files') or [],
-                },
-            )
-            result = await function(**params)
+            if erp_edit:
+                result = await call_approved_customer_edit(tool['client'], approval_target[2], params)
+            else:
+                function = await get_updated_tool_function(
+                    function=tool['callable'],
+                    extra_params={
+                        '__messages__': form_data.get('messages', []),
+                        '__files__': metadata.get('files') or [],
+                    },
+                )
+                result = await function(**params)
         finally:
             tool_call['ended_at'] = time.time()
             tool_call['duration'] = time.perf_counter() - started
@@ -3935,7 +3946,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             name = entry.get('name')
             if name == 'ask_user':
                 continue
-            if tools.get(name, {}).get('mcp_approval_target'):
+            if entry.get('requires_explicit_approval') is True or tools.get(name, {}).get('mcp_approval_target'):
                 grant = metadata.get('tool_approval_grant')
                 if grant and grant[0] == (entry.get('call_id') or entry.get('id')):
                     return entry
@@ -3969,7 +3980,9 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         try:
             history = [call for call in output if call.get('type') == 'function_call']
             history = history[: next(i for i, call in enumerate(history) if call.get('call_id') == item['call_id'])]
-            params, result, tool, tool_type = await execute_tool_call(form_data, metadata, event_caller, item, history)
+            params, result, tool, tool_type = await execute_tool_call(
+                form_data, metadata, event_caller, item, history, saved_resume=True
+            )
             files, embeds = [], []
             if result is None and tool is None:
                 result = (

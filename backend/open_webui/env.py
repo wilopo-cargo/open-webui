@@ -730,6 +730,7 @@ try:
 except (ValueError, TypeError):
     MCP_INITIALIZE_TIMEOUT = 10
 ERP_MCP_SERVER_ID = os.getenv('ERP_MCP_SERVER_ID', '').strip()
+ERP_MCP_APPROVAL_SECRET = os.getenv('ERP_MCP_APPROVAL_SECRET', '').encode('utf-8')
 
 
 # AIOHTTP Connection Pool
