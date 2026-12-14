@@ -55,7 +55,7 @@ from open_webui.utils.session_pool import (
 from open_webui.utils.subscriptions import _connection_token
 
 PROVIDER_ID = 'codex'
-CLIENT_VERSION = '0.167.1'
+CLIENT_VERSION = '0.177.4'
 RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses'
 MODELS_URL = f'https://chatgpt.com/backend-api/codex/models?client_version={CLIENT_VERSION}'
 USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
