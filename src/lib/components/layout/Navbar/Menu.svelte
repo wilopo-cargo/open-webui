@@ -21,12 +21,15 @@
 	} from '$lib/stores';
 
 	import { getChatById } from '$lib/apis/chats';
+	import { isSavedChatId } from '$lib/utils/chatId';
 
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
 	import DropdownMenu from '$lib/components/common/DropdownMenu.svelte';
 	import DropdownSub from '$lib/components/common/DropdownSub.svelte';
 	import ChevronRight from '$lib/components/icons/ChevronRight.svelte';
 	import TagPicker from '$lib/components/chat/TagPicker.svelte';
+	import TokenUsageModal from '$lib/components/chat/TokenUsageModal.svelte';
+	import ChartBar from '$lib/components/icons/ChartBar.svelte';
 	import Tag from '$lib/components/icons/Tag.svelte';
 	import Clipboard from '$lib/components/icons/Clipboard.svelte';
 	import AdjustmentsHorizontal from '$lib/components/icons/AdjustmentsHorizontal.svelte';
@@ -63,6 +66,19 @@
 	let showFullMessages = false;
 	let show = false;
 	let dropdown: Dropdown;
+	export let active = true;
+	let usageChatId: string | null = null;
+
+	$: canViewTokenUsage =
+		$visibleControls['chat.usage'] &&
+		active &&
+		!readOnly &&
+		!isTemporary &&
+		isSavedChatId(chat?.id) &&
+		!chat?.meta?.internal &&
+		!!$user?.id &&
+		chat?.user_id === $user.id;
+	$: if (usageChatId && (!canViewTokenUsage || usageChatId !== chat?.id)) usageChatId = null;
 
 	const getChatAsText = async () => {
 		const history = chat.chat.history;
@@ -138,6 +154,10 @@
 			/>
 		</div>
 	</div>
+{/if}
+
+{#if usageChatId && canViewTokenUsage && usageChatId === chat?.id}
+	<TokenUsageModal chatId={usageChatId} onClose={() => (usageChatId = null)} />
 {/if}
 
 <Dropdown
@@ -309,6 +329,22 @@
 				>
 					<Clipboard className="size-3.5" strokeWidth="1.5" />
 					<div class="flex items-center">{$i18n.t('Copy')}</div>
+				</button>
+			{/if}
+
+			{#if canViewTokenUsage}
+				<button
+					type="button"
+					draggable="false"
+					aria-haspopup="dialog"
+					class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
+					on:click={() => {
+						dropdown.close();
+						usageChatId = chat.id;
+					}}
+				>
+					<ChartBar className="size-3.5" />
+					<div class="flex items-center">{$i18n.t('Token usage')}</div>
 				</button>
 			{/if}
 

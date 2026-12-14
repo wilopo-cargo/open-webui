@@ -95,7 +95,7 @@ from open_webui.utils.automation_goals import (
     goal_mode_instructions,
     goal_reply_decision,
 )
-from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.chat import generate_chat_completion, iter_completion_stream_data
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.composio import (
@@ -1316,7 +1316,6 @@ async def chat_completion_tools_handler(
                 {'role': 'user', 'content': prompt},
             ],
             'stream': False,
-            'metadata': {'task': str(TASKS.FUNCTION_CALLING)},
         }
 
     event_caller = extra_params['__event_call__']
@@ -1352,7 +1351,9 @@ async def chat_completion_tools_handler(
     payload = get_tools_function_calling_payload(body['messages'], system_model_id, tools_function_calling_prompt)
 
     try:
-        response = await generate_chat_completion(request, form_data=payload, user=user)
+        response = await generate_chat_completion(
+            request, form_data=payload, user=user, task=str(TASKS.FUNCTION_CALLING), task_chat_id=metadata.get('chat_id')
+        )
         log.debug('response=%r', response)
         content = await get_content_from_response(response)
         log.debug('content=%r', content)
@@ -1988,7 +1989,7 @@ async def chat_completion_files_handler(
                         'model': body['model'],
                         'messages': body['messages'],
                         'type': 'retrieval',
-                        'chat_id': body.get('metadata', {}).get('chat_id'),
+                        'chat_id': extra_params['__metadata__'].get('chat_id'),
                     },
                     user,
                 )
@@ -2519,7 +2520,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             db_messages = await load_messages_from_db(metadata['chat_id'], metadata['user_message_id'])
             if db_messages:
                 routing_form_data = {**form_data, 'messages': db_messages}
-        selected_model_id, strategy = await resolve_router_model(request, model['id'], routing_form_data, user)
+        selected_model_id, strategy = await resolve_router_model(
+            request, model['id'], routing_form_data, user, chat_id=metadata.get('chat_id')
+        )
         selected_model = models.get(selected_model_id)
         if not selected_model:
             raise HTTPException(status_code=404, detail='Model not found')
@@ -4146,9 +4149,6 @@ def build_response_object(response, response_data):
 
 def update_assistant_message_from_stream(assistant_message, raw) -> bool:
     """Accumulate the message and report whether the chunk contains [DONE]."""
-    line = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
-    if not isinstance(line, str):
-        return False
 
     def append_output_text(item, text):
         parts = item.setdefault('content', [])
@@ -4158,20 +4158,11 @@ def update_assistant_message_from_stream(assistant_message, raw) -> bool:
             parts.append({'type': 'output_text', 'text': text})
 
     done = False
-    for raw_part in line.splitlines():
-        part = raw_part.removeprefix('data:').strip()
-        if part == '[DONE]':
+    for data in iter_completion_stream_data(raw):
+        if data is None:
             done = True
             continue
-        if not part:
-            continue
-
-        try:
-            data = JSONCodec.loads(part)
-        except Exception:
-            continue
-
-        if not isinstance(data, dict):
+        if isinstance(data, str):
             continue
 
         if data.get('type', '').startswith('response.'):

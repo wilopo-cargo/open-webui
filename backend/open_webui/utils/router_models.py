@@ -52,7 +52,7 @@ def match_route_with_pattern(route: dict, messages: list[dict]) -> bool:
 
 
 async def score_routes_with_decisions(
-    request, decisions: dict, routes: dict[str, dict], messages: list[dict], user
+    request, decisions: dict, routes: dict[str, dict], messages: list[dict], user, *, chat_id: str | None = None
 ) -> dict[str, float]:
     structured_outputs = decisions.get('engine') == 'structured_outputs'
     model_id = (decisions.get('model_id') or '').strip()
@@ -72,13 +72,17 @@ async def score_routes_with_decisions(
     }
     # No extra limit: each call already ends at its own connection's timeout.
     if structured_outputs:
-        response = await post_structured_outputs(request, payload, model_id, user)
+        response = await post_structured_outputs(request, payload, model_id, user, chat_id=chat_id)
     else:
-        response = await post_decisions(payload, base_url, decisions.get('api_key') or '')
+        response = await post_decisions(
+            payload, base_url, decisions.get('api_key') or '', chat_id=chat_id, user_id=user.id
+        )
     return parse_decision_scores(response, set(routes))
 
 
-async def resolve_router_model(request, model_id: str, form_data: dict, user) -> tuple[str, str | None]:
+async def resolve_router_model(
+    request, model_id: str, form_data: dict, user, *, chat_id: str | None = None
+) -> tuple[str, str | None]:
     router_model = await get_router_model(model_id)
     if not router_model:
         raise HTTPException(status_code=404, detail='Model not found')
@@ -97,7 +101,9 @@ async def resolve_router_model(request, model_id: str, form_data: dict, user) ->
     condition_routes = {f'route_{idx}': route for idx, route in enumerate(routes) if route.get('condition')}
     if condition_routes:
         try:
-            scores = await score_routes_with_decisions(request, decisions, condition_routes, messages, user)
+            scores = await score_routes_with_decisions(
+                request, decisions, condition_routes, messages, user, chat_id=chat_id
+            )
             name = max(condition_routes, key=lambda name: scores[name])  # ties: the route listed higher
             if scores[name] >= decisions.get('threshold', 0.5):
                 return condition_routes[name]['model_id'], None

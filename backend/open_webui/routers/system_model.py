@@ -197,15 +197,17 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
         'max_tokens': models[system_model_id].get('info', {}).get('params', {}).get('max_tokens', 1000)
     }
 
+    task = str(TASKS.TITLE_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.TITLE_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -218,7 +220,7 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -258,15 +260,17 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
         template, form_data['messages'], user, use_default=follow_up_template == ''
     )
 
+    task = str(TASKS.FOLLOW_UP_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.FOLLOW_UP_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -279,7 +283,7 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -317,15 +321,17 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
 
     content = await tags_generation_template(template, form_data['messages'], user)
 
+    task = str(TASKS.TAGS_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.TAGS_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -338,7 +344,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         log.error(f'Error generating chat completion: {e}')
         return JSONResponse(
@@ -370,15 +376,17 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
 
     content = await image_prompt_generation_template(template, form_data['messages'], user)
 
+    task = str(TASKS.IMAGE_PROMPT_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.IMAGE_PROMPT_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -391,7 +399,7 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -441,15 +449,17 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
 
     content = await query_generation_template(template, form_data['messages'], user)
 
+    task = str(TASKS.QUERY_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.QUERY_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -462,7 +472,7 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -513,15 +523,17 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
 
     content = await autocomplete_generation_template(template, prompt, messages, type, user)
 
+    task = str(TASKS.AUTOCOMPLETE_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.AUTOCOMPLETE_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -534,7 +546,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
     payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         log.error(f'Error generating chat completion: {e}')
         return JSONResponse(
@@ -562,15 +574,17 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
 
     content = await emoji_generation_template(template, form_data['prompt'], user)
 
+    task = str(TASKS.EMOJI_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': system_model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'task': str(TASKS.EMOJI_GENERATION),
+            'task': task,
             'task_body': form_data,
-            'chat_id': form_data.get('chat_id', None),
+            'chat_id': chat_id,
         },
     }
 
@@ -583,7 +597,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
     payload = apply_system_model_params(payload, models, system_model_id, {'max_tokens': 4})
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -611,14 +625,16 @@ async def generate_moa_response(request: Request, form_data: dict, user=Depends(
         form_data['responses'],
     )
 
+    task = str(TASKS.MOA_RESPONSE_GENERATION)
+    chat_id = form_data.get('chat_id')
     payload = {
         'model': model_id,
         'messages': [{'role': 'user', 'content': content}],
         'stream': form_data.get('stream', False),
         'metadata': {
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
-            'chat_id': form_data.get('chat_id', None),
-            'task': str(TASKS.MOA_RESPONSE_GENERATION),
+            'chat_id': chat_id,
+            'task': task,
             'task_body': form_data,
         },
     }
@@ -630,7 +646,7 @@ async def generate_moa_response(request: Request, form_data: dict, user=Depends(
         raise e
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, task=task, task_chat_id=chat_id)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,

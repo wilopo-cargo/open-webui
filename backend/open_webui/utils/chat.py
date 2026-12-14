@@ -4,9 +4,11 @@ import sys
 import time
 from typing import Any, Optional
 
+from anyio import CancelScope
 from fastapi import HTTPException, Request
 from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, GLOBAL_LOG_LEVEL, REDIS_KEY_PREFIX
 from open_webui.functions import generate_function_chat_completion
+from open_webui.models.chat_task_usage import record_chat_task_usage
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel
 from open_webui.routers.ollama import (
@@ -24,7 +26,7 @@ from open_webui.socket.main import (
     get_event_emitter,
 )
 from open_webui.utils.audit import log_model_usage
-from open_webui.utils.chat_id import get_temporary_chat_session_id
+from open_webui.utils.chat_id import get_temporary_chat_session_id, is_saved_chat_id
 from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
@@ -36,13 +38,14 @@ from open_webui.utils.response import (
     convert_ollama_response_to_chat_completions,
     convert_ollama_stream_to_chat_completions,
     get_response_usage,
+    update_usage_snapshot,
 )
 from open_webui.utils.router_models import resolve_router_model
 from open_webui.utils.subscriptions import (
     assert_model_access as assert_subscription_model_access,
     generate_chat_completion as generate_subscription_chat_completion,
 )
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
@@ -114,6 +117,9 @@ async def dispatch_chat_completion(
     user: Any,
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
+    *,
+    task: str | None = None,
+    task_chat_id: str | None = None,
 ):
     log.debug('generate_chat_completion: %s', form_data)
     if BYPASS_MODEL_ACCESS_CONTROL:
@@ -125,7 +131,14 @@ async def dispatch_chat_completion(
     request.state.bypass_filter = bypass_filter
     request.state.bypass_system_prompt = bypass_system_prompt
 
-    if hasattr(request.state, 'metadata'):
+    if task is not None:
+        form_data['metadata'] = {
+            **(form_data.get('metadata') or {}),
+            **(getattr(request.state, 'metadata', None) or {}),
+            'task': task,
+            'chat_id': task_chat_id,
+        }
+    elif hasattr(request.state, 'metadata'):
         if 'metadata' not in form_data:
             form_data['metadata'] = request.state.metadata
         else:
@@ -165,7 +178,9 @@ async def dispatch_chat_completion(
                 messages.append({'role': 'user', 'content': task_body['prompt']})
             messages += [{'role': 'assistant', 'content': content} for content in task_body.get('responses') or []]
             routing_form_data = {**form_data, 'messages': messages}
-        selected_model_id, strategy = await resolve_router_model(request, model['id'], routing_form_data, user)
+        selected_model_id, strategy = await resolve_router_model(
+            request, model['id'], routing_form_data, user, chat_id=metadata.get('chat_id')
+        )
         form_data['model'] = selected_model_id
 
         # Bypassed recursion still needs to authorize a target selected here.
@@ -188,6 +203,8 @@ async def dispatch_chat_completion(
                 user,
                 bypass_filter=True,
                 bypass_system_prompt=bypass_system_prompt,
+                task=task,
+                task_chat_id=task_chat_id,
             )
             # Upstream errors come back as a response object.
             if not isinstance(response, StreamingResponse):
@@ -204,6 +221,8 @@ async def dispatch_chat_completion(
                 user,
                 bypass_filter=True,
                 bypass_system_prompt=bypass_system_prompt,
+                task=task,
+                task_chat_id=task_chat_id,
             )
             if not isinstance(response, dict):
                 return response
@@ -242,11 +261,77 @@ async def dispatch_chat_completion(
         else:
             return convert_ollama_response_to_chat_completions(response)
     else:
+        if task is not None and form_data.get('stream'):
+            capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+            if capabilities.get('usage'):
+                form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
         return await generate_openai_chat_completion(
             request=request,
             form_data=form_data,
             user=user,
         )
+
+
+def iter_completion_stream_data(raw):
+    """Read a line-framed completion chunk: a dict per JSON frame, None for [DONE], and the text of a data line that is not JSON."""
+    line = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+    if not isinstance(line, str):
+        return
+    for raw_part in line.splitlines():
+        part = raw_part.removeprefix('data:').strip()
+        if part == '[DONE]':
+            yield None
+        elif part:
+            try:
+                data = JSONCodec.loads(part)
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                yield data
+            elif raw_part.startswith('data:'):
+                yield part
+
+
+async def _track_streamed_task_usage(stream, chat_id, user_id, model_id, task):
+    """Pass a task's stream through unchanged and record its usage once, before the final frame reaches the client."""
+    usage = None
+    unreadable = recorded = exhausted = False
+
+    async def record(complete):
+        partial = usage and (unreadable or not complete)
+        with CancelScope(shield=True):
+            await record_chat_task_usage(
+                chat_id, user_id, model_id, task, {**usage, 'incomplete': True} if partial else usage
+            )
+
+    try:
+        async for chunk in stream:
+            if not recorded:
+                final = failed = False
+                for data in iter_completion_stream_data(chunk):
+                    if data is None:
+                        final = True
+                    elif isinstance(data, str):
+                        unreadable = True
+                    else:
+                        failed |= bool(data.get('error')) or data.get('type') in ('error', 'response.failed')
+                        if data.get('type') in ('response.completed', 'response.incomplete', 'response.failed'):
+                            final = True
+                            data = data.get('response') or {}
+                        if incoming := get_response_usage(data):
+                            usage = update_usage_snapshot(usage, incoming)
+                if final or failed:
+                    # Clients can close the connection as soon as they read the final frame.
+                    recorded = True
+                    await record(not failed)
+            yield chunk
+        exhausted = True
+    finally:
+        if not recorded:
+            await record(False)
+        if not exhausted and (close := getattr(stream, 'aclose', None)):
+            with CancelScope(shield=True):
+                await close()
 
 
 async def generate_chat_completion(
@@ -255,23 +340,49 @@ async def generate_chat_completion(
     user: Any,
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
+    *,
+    task: str | None = None,
+    task_chat_id: str | None = None,
 ):
-    # Read before dispatch; pipes take the metadata and may swap in their base model.
+    # Only a Python caller can identify a task. Ordinary replies log usage in their response handler.
+    if task is None:
+        return await dispatch_chat_completion(request, form_data, user, bypass_filter, bypass_system_prompt)
+
+    capture = isinstance(task_chat_id, str) and is_saved_chat_id(task_chat_id)
     model_id = form_data.get('model')
-    task = (form_data.get('metadata') or {}).get('task')
-
-    response = await dispatch_chat_completion(request, form_data, user, bypass_filter, bypass_system_prompt)
-
-    # Task calls never reach the chat response handler, which logs chat replies.
-    if task and isinstance(response, dict):
-        log_model_usage(
-            request,
-            user,
-            response.get('selected_model_id') or model_id,
-            get_response_usage(response),
-            task=task,
+    streamed = False
+    usage = None
+    try:
+        response = await dispatch_chat_completion(
+            request, form_data, user, bypass_filter, bypass_system_prompt, task=task, task_chat_id=task_chat_id
         )
-    return response
+        if capture and isinstance(response, StreamingResponse) and response.status_code < 400:
+            # A non-streaming caller might never consume an unexpected stream.
+            if form_data.get('stream'):
+                response.body_iterator = _track_streamed_task_usage(
+                    response.body_iterator, task_chat_id, user.id, form_data.get('model') or model_id, task
+                )
+                streamed = True
+        elif isinstance(response, dict) or capture:
+            data = response
+            if capture and isinstance(data, list) and len(data) == 1:
+                data = data[0]
+            if capture and isinstance(data, JSONResponse) and data.status_code < 400:
+                try:
+                    data = JSONCodec.loads(data.body)
+                except (ValueError, RecursionError):
+                    data = None
+            if isinstance(data, dict):
+                usage = get_response_usage(data)
+                if isinstance(response, dict):
+                    log_model_usage(request, user, response.get('selected_model_id') or model_id, usage, task=task)
+                if usage and data.get('error'):
+                    usage['incomplete'] = True
+        return response
+    finally:
+        if capture and not streamed:
+            with CancelScope(shield=True):
+                await record_chat_task_usage(task_chat_id, user.id, form_data.get('model') or model_id, task, usage)
 
 
 chat_completion = generate_chat_completion

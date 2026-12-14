@@ -834,6 +834,40 @@ export const getChatById = async (token: string, id: string, signal?: AbortSigna
 	return res;
 };
 
+export type ChatTokenCounts = {
+	input_tokens: number | null;
+	output_tokens: number | null;
+	total_tokens: number | null;
+	cached_tokens: number | null;
+};
+
+export type ChatTokenUsage = ChatTokenCounts & {
+	partial: boolean;
+	legacy: boolean;
+	rows: (ChatTokenCounts & {
+		source: 'main' | 'subagent' | 'task';
+		model_id: string | null;
+		partial: boolean;
+	})[];
+};
+
+export const getChatTokenUsage = async (
+	token: string,
+	id: string,
+	signal?: AbortSignal
+): Promise<ChatTokenUsage> => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${encodeURIComponent(id)}/token-usage`, {
+		cache: 'no-store',
+		signal,
+		headers: {
+			Accept: 'application/json',
+			authorization: `Bearer ${token}`
+		}
+	});
+	if (!res.ok) throw getErrorDetail(await res.json());
+	return res.json();
+};
+
 export const getChatByShareId = async (token: string, share_id: string) => {
 	let error = null;
 

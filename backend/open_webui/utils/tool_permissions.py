@@ -193,7 +193,13 @@ async def review_with_decisions(form_data, metadata, call, tool, params):
         ],
     }
     async with asyncio.timeout(5):
-        response = await post_decisions(payload, settings['api_base_url'], settings['api_key'])
+        response = await post_decisions(
+            payload,
+            settings['api_base_url'],
+            settings['api_key'],
+            chat_id=metadata.get('chat_id'),
+            user_id=metadata.get('user_id'),
+        )
     probability = parse_decision_scores(response, {'requires_confirmation'})['requires_confirmation']
     call['permission_review'] = {'engine': 'decisions', 'probability': probability, 'threshold': threshold}
     return probability >= threshold

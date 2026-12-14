@@ -2440,7 +2440,8 @@
 															history?.currentId
 																? createMessagesList(history, history.currentId)
 																: null,
-															'general'
+															'general',
+															!$temporary && isSavedChatId(chatId) ? chatId : undefined
 														).catch((error) => {
 															console.log(error);
 
