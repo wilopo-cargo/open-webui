@@ -2,8 +2,11 @@
 	import { getContext, onMount } from 'svelte';
 	import { getChatTokenUsage, type ChatTokenCounts, type ChatTokenUsage } from '$lib/apis/chats';
 	import Modal from '$lib/components/common/Modal.svelte';
+	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
+	import InfoCircle from '$lib/components/icons/InfoCircle.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
+	import { compactTokenCount } from './compactTokenCount';
 
 	export let chatId: string;
 	export let onClose: () => void;
@@ -49,16 +52,36 @@
 </script>
 
 {#snippet counts(data: ChatTokenCounts, summary: boolean)}
-	<dl class="grid grid-cols-2 gap-x-2 gap-y-3 min-[360px]:grid-cols-4">
+	<dl class="grid grid-cols-2 gap-x-2 gap-y-3 @min-[23rem]:grid-cols-4">
 		{#each metrics as [key, label] (key)}
+			{@const value = data[key]}
+			{@const exact = value == null ? '—' : numberFormat.format(value)}
+			{@const compact = compactTokenCount(value)}
 			<div class="flex min-w-0 flex-col justify-between gap-0.5">
 				<dt class="text-xs text-base-600 dark:text-base-300">{label}</dt>
 				<dd
-					class="tabular-nums [overflow-wrap:anywhere] {summary
+					class="whitespace-nowrap tabular-nums {summary
 						? 'text-lg font-semibold'
 						: 'text-sm font-medium'}"
 				>
-					{data[key] == null ? '—' : numberFormat.format(data[key])}
+					{#if compact}
+						<Tooltip
+							as="span"
+							className="inline-block"
+							content={exact}
+							tippyOptions={{ trigger: 'mouseenter focusin click' }}
+						>
+							<button
+								type="button"
+								class="cursor-help rounded-sm focus-visible:outline focus-visible:outline-2"
+								aria-label={exact}
+							>
+								{compact}
+							</button>
+						</Tooltip>
+					{:else}
+						{exact}
+					{/if}
 				</dd>
 			</div>
 		{/each}
@@ -96,38 +119,32 @@
 			{/if}
 
 			{#if usage}
-				<div class="rounded-xl border border-base-100 bg-base-50 p-3 dark:border-base-800 dark:bg-base-850">
+				<div class="@container rounded-xl border border-base-100 bg-base-50 p-3 dark:border-base-800 dark:bg-base-850">
 					{@render counts(usage, true)}
+					{#if usage.partial || usage.legacy}
+						<p class="mt-2 flex items-start gap-1.5 text-xs text-base-600 dark:text-base-300">
+							<InfoCircle className="size-4 shrink-0" />
+							{usage.legacy
+								? $i18n.t('Totals may exclude older background tasks.')
+								: $i18n.t('Some token counts are missing from these totals.')}
+						</p>
+					{/if}
 				</div>
 				<p class="text-xs text-base-600 dark:text-base-300">
 					{$i18n.t('Cached input is part of input. A dash means the count is unavailable.')}
 				</p>
 
-				{#if usage.partial || usage.legacy}
-					<div class="space-y-1 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-						<p class="font-semibold">{$i18n.t('Partial usage')}</p>
-						<p>{$i18n.t('Some token counts are missing. Totals use only recorded counts.')}</p>
-						{#if usage.legacy}
-							<p>
-								{$i18n.t('Background task counts may be missing for older chats or if tracking stopped.')}
-							</p>
-						{/if}
-					</div>
-				{/if}
-
 				{#if usage.rows.length}
 					<h3 class="text-sm font-semibold">{$i18n.t('Usage by model')}</h3>
 					<ul class="divide-y divide-base-100 rounded-xl border border-base-100 dark:divide-base-800 dark:border-base-800">
 						{#each usage.rows as row}
-							<li class="space-y-2 p-3">
-								<p dir="auto" class="text-sm font-medium [overflow-wrap:anywhere]">
-									{row.model_id ?? '—'}
-								</p>
-								<p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-base-600 dark:text-base-300">
-									<span class="rounded-md bg-base-100 px-1.5 py-0.5 dark:bg-base-800">
-										{sources[row.source]}
+							<li class="@container space-y-2 p-3">
+								<p class="flex flex-wrap items-baseline gap-x-2 text-xs text-base-600 dark:text-base-300">
+									<span dir="auto" class="text-sm font-medium text-base-800 [overflow-wrap:anywhere] dark:text-base-100">
+										{row.model_id ?? '—'}
 									</span>
-									{#if row.partial}<span>{$i18n.t('Partial usage')}</span>{/if}
+									<span>{sources[row.source]}</span>
+									{#if row.partial}<span>· {$i18n.t('Partial')}</span>{/if}
 								</p>
 								{@render counts(row, false)}
 							</li>
