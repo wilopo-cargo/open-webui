@@ -9,6 +9,7 @@ from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FUNCTIONS, GLOBAL
 from open_webui.events import EVENTS, publish_event
 from open_webui.functions import get_function_models
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.chats import WILO_MODEL_ID, get_wilo_preset
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
 from open_webui.models.groups import Groups
@@ -591,6 +592,24 @@ async def check_model_access(user, model, model_info=None, db=None):
     # Enforce access on chained base models
     if not await has_base_model_access(user.id, model_info, user_role=user.role, user_group_ids=user_group_ids, db=db):
         raise Exception('Model not found')
+
+
+async def get_available_wilo_model(request, user, db=None):
+    preset = await Models.get_model_by_id(WILO_MODEL_ID, db=db)
+    if not preset or not preset.is_active or not preset.base_model_id:
+        return None
+
+    await get_all_models(request, user=user)
+    model = get_wilo_preset(await get_model_overlay(request, user))
+    if model is not None and not BYPASS_MODEL_ACCESS_CONTROL and (
+        user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL
+    ):
+        try:
+            await check_model_access(user, model, model_info=preset, db=db)
+        except Exception:
+            log.debug('Wilo model unavailable to user', exc_info=True)
+            return None
+    return model
 
 
 async def get_filtered_models(models, user, db=None):

@@ -25,7 +25,7 @@ from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resou
 from open_webui.runs import has_active_runs
 from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
 from open_webui.utils.session_records import has_pending_tool_approval
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -54,6 +54,7 @@ from sqlalchemy.sql.expression import bindparam
 
 log = logging.getLogger(__name__)
 ACTIVE_CHAT_GAP_SECONDS = 30 * 60
+WILO_MODEL_ID = 'wilo'
 # Filter token for chats without a folder status. The status itself is stored and returned as null;
 # only query strings, which can't carry null, need a name for it.
 NO_FOLDER_STATUS = 'none'
@@ -61,6 +62,28 @@ NO_FOLDER_STATUS = 'none'
 # the filter token for that, like NO_FOLDER_STATUS.
 FOLDER_PRIORITIES = ('urgent', 'high', 'medium', 'low')
 NO_FOLDER_PRIORITY = 'none'
+
+
+def _wilo_chat_id(user_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f'open-webui:wilo:{user_id}'))
+
+
+def is_owner_wilo_chat(chat, user_id: str) -> bool:
+    return bool(
+        chat
+        and chat.user_id == user_id
+        and (chat.meta or {}).get('wilo') is True
+        and chat.id == _wilo_chat_id(user_id)
+    )
+
+
+def get_wilo_preset(models: dict) -> dict | None:
+    model = models.get(WILO_MODEL_ID)
+    if model and model.get('preset') is True:
+        base_model_id = (model.get('info') or {}).get('base_model_id')
+        if base_model_id and base_model_id != WILO_MODEL_ID and base_model_id in models:
+            return model
+    return None
 
 
 def _as_seconds(value):
@@ -369,6 +392,10 @@ class ChatAccessResponse(ChatResponse):
     write_access: bool
     run_ids: list[str] | None = None
     stream_sequences: dict[str, int] | None = None
+
+
+class ChatDetailResponse(ChatAccessResponse):
+    wilo_model: dict | None = Field(default=None, exclude_if=lambda model: model is None)
 
 
 class ChatTitleIdResponse(BaseModel):
@@ -720,6 +747,31 @@ class ChatTable:
         if chat_permissions.get('temporary') and chat_permissions.get('temporary_enforced'):
             raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
+    async def get_or_create_wilo_chat(self, user_id: str, db: AsyncSession | None = None) -> ChatModel | None:
+        """Return the owner's stable, private Wilo chat, creating it once across concurrent opens."""
+        from sqlalchemy.exc import IntegrityError
+
+        chat_id = _wilo_chat_id(user_id)
+        existing = await self.get_chat_by_id_and_user_id(chat_id, user_id, db=db)
+        if is_owner_wilo_chat(existing, user_id):
+            return existing
+        if existing:
+            return None
+
+        try:
+            return await self.insert_new_chat(
+                chat_id,
+                user_id,
+                ChatForm(chat={'title': 'Wilo', 'models': [], 'history': {'messages': {}, 'currentId': None}}),
+                db=db,
+                internal_meta={'wilo': True},
+            )
+        except IntegrityError:
+            # The deterministic primary key serializes first creation; a concurrent winner
+            # may have committed between our initial read and insert.
+            existing = await self.get_chat_by_id_and_user_id(chat_id, user_id, db=db)
+            return existing if is_owner_wilo_chat(existing, user_id) else None
+
     async def insert_new_chat(
         self,
         id: str,
@@ -853,8 +905,8 @@ class ChatTable:
                 'user_id': user_id,
                 'title': self._clean_null_bytes(form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'),
                 'chat': self._clean_null_bytes(form_data.chat),
-                # Tags are stored as links, see import_chats.
-                'meta': {key: value for key, value in (form_data.meta or {}).items() if key != 'tags'},
+                # Tags use separate links; only the server may mark a chat as Wilo.
+                'meta': {key: value for key, value in (form_data.meta or {}).items() if key not in ('tags', 'wilo')},
                 'variables': form_data.variables or {},
                 'pinned': form_data.pinned,
                 'archived': form_data.archived,
@@ -1511,7 +1563,7 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             chat = await session.get(Chat, chat_id)
-            if not chat:
+            if not chat or (chat.meta or {}).get('wilo') is True:
                 return None
 
             # If already shared, just update the existing snapshot
@@ -1538,6 +1590,8 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             record = await session.get(Chat, chat_id)
+            if record and (record.meta or {}).get('wilo') is True:
+                return None
             if not record or not record.share_id:
                 return await self.insert_shared_chat_by_chat_id(chat_id, db=session)
             await SharedChats.update(record.share_id, db=session)
@@ -1569,6 +1623,8 @@ class ChatTable:
         try:
             async with get_async_db_context(db) as session:
                 chat = await session.get(Chat, id)
+                if chat is None or ((chat.meta or {}).get('wilo') is True and share_id is not None):
+                    return None
                 chat.share_id = share_id
                 await session.commit()
                 return ChatModel.model_validate(chat)
@@ -1753,7 +1809,10 @@ class ChatTable:
             stmt = select(
                 Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
             ).filter_by(user_id=user_id)
-            stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
+            stmt = stmt.where(
+                Chat.meta['internal'].as_boolean().is_not(True),
+                Chat.meta['wilo'].as_boolean().is_not(True),
+            )
 
             if not include_folders:
                 stmt = stmt.filter_by(folder_id=None)
@@ -2015,6 +2074,8 @@ class ChatTable:
             return False
         if chat.user_id == user.id or user.role == 'admin' and permission == 'read' and ENABLE_ADMIN_CHAT_ACCESS:
             return True
+        if (chat.meta or {}).get('wilo') is True:
+            return False
         from open_webui.models.shared_chats import SharedChats
 
         shared = await SharedChats.get_by_chat_id(id, db=db)
@@ -2255,7 +2316,10 @@ class ChatTable:
             stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
                 user_id=user_id, pinned=True, archived=False
             )
-            stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
+            stmt = stmt.where(
+                Chat.meta['internal'].as_boolean().is_not(True),
+                Chat.meta['wilo'].as_boolean().is_not(True),
+            )
             result = await session.execute(stmt.order_by(Chat.updated_at.desc()))
             all_chats = result.all()
             return [
@@ -2895,6 +2959,8 @@ class ChatTable:
         try:
             async with get_async_db_context(db) as session:
                 chat = await session.get(Chat, id)
+                if chat is None or ((chat.meta or {}).get('wilo') is True and folder_id is not None):
+                    return None
                 chat.folder_id = folder_id
                 if chat.user_id == user_id:
                     chat.pinned = False

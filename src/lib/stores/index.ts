@@ -531,6 +531,7 @@ type Config = {
 		enable_folders?: boolean;
 		enable_user_webhooks?: boolean;
 		enable_automations?: boolean;
+		wilo_available?: boolean;
 		enable_automation_webhooks?: boolean;
 		enable_calendar?: boolean;
 		enable_calendar_subscriptions?: boolean;

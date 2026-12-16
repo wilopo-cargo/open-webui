@@ -66,6 +66,22 @@ export const updateChatConfig = async (token: string, config: object) => {
 	return res;
 };
 
+export const createWiloChat = async (token: string): Promise<{ id: string }> => {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			authorization: `Bearer ${token}`
+		}
+	});
+
+	const result = await response.json();
+	if (!response.ok) throw getErrorDetail(result);
+	if (typeof result?.id !== 'string' || !result.id) throw new Error('Invalid Wilo chat response');
+
+	return result;
+};
+
 export const createNewChat = async (
 	token: string,
 	chat: object,

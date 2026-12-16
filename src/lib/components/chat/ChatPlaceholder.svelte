@@ -22,7 +22,7 @@
 	import { getChatContext } from '$lib/components/chat/context';
 	import { firstNameOf, getGreeting } from '$lib/utils/greeting';
 
-	const { models: _models, temporary } = getChatContext();
+	const { models: _models, temporary, isWilo } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 
@@ -46,9 +46,10 @@
 	$: models = modelIds.map((id) => ($_models ?? []).find((m) => m.id === id));
 	$: selectedModel = atSelectedModel ?? models[selectedModelIdx];
 	$: selectedModelName = resolveLocalizedModelName(selectedModel, $i18n.language);
-	$: selectedModelDescription =
-		$config?.license_metadata?.chat_placeholder_description ||
-		resolveLocalizedModelDescription(selectedModel, $i18n.language);
+	$: selectedModelDescription = $isWilo
+		? ''
+		: $config?.license_metadata?.chat_placeholder_description ||
+			resolveLocalizedModelDescription(selectedModel, $i18n.language);
 	// Time-of-day greeting, unless the model (or license) gives the placeholder a description.
 	$: firstName = firstNameOf($user?.name);
 	$: showGreeting = !!firstName && !selectedModelDescription;
@@ -80,9 +81,9 @@
 
 {#key mounted}
 	<div class="m-auto w-full max-w-[58rem] px-8 lg:px-20">
-		<div class="flex justify-start" class:hidden={showGreeting}>
+		<div class="flex justify-start" class:hidden={showGreeting || $isWilo}>
 			<div class="flex -space-x-4 mb-0.5" in:fade={{ duration: 200 }}>
-				{#each models as model, modelIdx}
+				{#each ($isWilo ? [] : models) as model, modelIdx}
 					<button
 						aria-hidden={models.length <= 1}
 						tabindex={models.length > 1 ? 0 : -1}
@@ -140,7 +141,7 @@
 				<h2 class="line-clamp-1" class:capitalize={!showGreeting} in:fade={{ duration: 200 }}>
 					{#if showGreeting}
 						{greeting}
-					{:else if selectedModelName}
+					{:else if !$isWilo && selectedModelName}
 						{selectedModelName}
 					{:else}
 						{$i18n.t('Hello, {{name}}', { name: $user?.name })}

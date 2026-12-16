@@ -106,8 +106,10 @@
 	import TaskListIcon from '$lib/components/icons/TaskList.svelte';
 	import WorkspaceIcon from '$lib/components/layout/Sidebar/icons/Workspace.svelte';
 	import ClockIcon from '$lib/components/layout/Sidebar/icons/Clock.svelte';
+	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
 	import CalendarIcon from '$lib/components/layout/Sidebar/icons/Calendar.svelte';
 	import CodeIcon from '$lib/components/layout/Sidebar/icons/Code.svelte';
+	import { getChatContext } from './context';
 	import { fileIconName } from './FileNav/fileIcon';
 	import UntitledFile from './Tabs/UntitledFile.svelte';
 	import QuickOpen from './Tabs/QuickOpen.svelte';
@@ -140,6 +142,7 @@
 	import { getChatView } from '$lib/apis/chats/view';
 
 	const i18n = getContext<any>('i18n');
+	const { isWilo } = getChatContext();
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	export let chatHistory: any = { messages: {}, currentId: null };
@@ -214,7 +217,7 @@
 		if (name && name !== mainTabFolder.name) await onRenameFolder?.(mainTabFolder.id, name);
 	};
 	$: if (!mainTabFolder) isRenamingFolder = false;
-	$: mainTabTitle = mainTabFolder?.name ?? mainTabTeam?.name ?? title;
+	$: mainTabTitle = mainTabFolder?.name ?? mainTabTeam?.name ?? ($isWilo ? 'Wilo' : title);
 	// A folder's section or a team's tab past Overview follows the name, like a breadcrumb.
 	$: mainTabSection = mainTabFolder?.section ?? mainTabTeam?.section ?? null;
 	$: mainTabLabel = mainTabSection ? `${mainTabTitle} › ${mainTabSection}` : mainTabTitle;
@@ -2761,6 +2764,8 @@
 							{#if (tab.id === mainChatTabId && chatStreaming) || (tab.kind === 'chat' && chatStreamingStates[tab.id])}
 								<Spinner className="size-3.5" />
 								<span class="sr-only">{$i18n.t('Generating...')}</span>
+							{:else if tab.id === mainChatTabId && $isWilo}
+								<WiloIcon />
 							{:else if tab.id === mainChatTabId && !chatId && !mainTabFolder && !mainTabTeam}
 								<HomeIcon className="size-3.5 shrink-0" />
 							{:else if tab.id === mainChatTabId && mainTabTeam}
