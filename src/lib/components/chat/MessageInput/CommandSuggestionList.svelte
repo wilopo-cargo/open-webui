@@ -47,6 +47,7 @@
 	export let canCreateSkill: boolean | (() => boolean) = false;
 	export let contextUsage: Readable<any> = readable(null);
 	export let fileUploadEnabled: boolean | (() => boolean) = true;
+	export let allowModelControls = true;
 
 	$: compactAvailable = typeof canCompact === 'function' ? canCompact() : canCompact;
 	$: statusAvailable = typeof canStatus === 'function' ? canStatus() : canStatus;
@@ -113,6 +114,7 @@
 		<div class="max-h-60 overflow-y-auto overflow-x-hidden scrollbar-thin">
 			{#if char === '/'}
 				<SlashCommands
+					{allowModelControls}
 					{selectedMachineId}
 					{machineSkills}
 					modelId={selectedModelId}
@@ -218,6 +220,7 @@
 				/>
 			{:else if char === '@'}
 				<AtCommands
+					{allowModelControls}
 					{selectedMachineId}
 					modelId={selectedModelId}
 					bind:this={suggestionElement}

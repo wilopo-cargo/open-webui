@@ -30,6 +30,7 @@ from open_webui.models.chat_views import ChatViewStateForm, ChatViewStates, read
 from open_webui.models.chats import (
     AggregateChatStats,
     ChatBody,
+    ChatDetailResponse,
     ChatForm,
     ChatHistoryStats,
     ChatImportForm,
@@ -41,6 +42,7 @@ from open_webui.models.chats import (
     ChatTitleIdResponse,
     ChatUsageStatsListResponse,
     MessageStats,
+    is_owner_wilo_chat,
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
@@ -62,7 +64,7 @@ from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
-from open_webui.utils.models import get_all_models
+from open_webui.utils.models import get_all_models, get_available_wilo_model
 from open_webui.utils.subscriptions import assert_model_access as assert_subscription_model_access, get_model_overlay
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
 from open_webui.utils.tool_search import DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT, validate_decisions_config
@@ -919,6 +921,14 @@ async def get_user_chat_list_by_user_id(
     return await add_active_state_to_chat_list(request, chats, db=db)
 
 
+@router.post('/wilo')
+async def get_or_create_wilo_chat(user=Depends(get_verified_user)):
+    chat = await Chats.get_or_create_wilo_chat(user.id)
+    if not chat:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+    return {'id': chat.id}
+
+
 # Create New Chat
 
 
@@ -1592,7 +1602,7 @@ async def update_chat_view(
 # Get Chat By Id
 
 
-@router.get('/{id}', response_model=ChatAccessResponse | None)
+@router.get('/{id}', response_model=ChatDetailResponse | None)
 async def get_chat_by_id(
     id: str,
     request: Request,
@@ -1623,6 +1633,8 @@ async def get_chat_by_id(
             if data['write_access']
             else []
         )
+        if is_owner_wilo_chat(chat, user.id):
+            data['wilo_model'] = await get_available_wilo_model(request, user, db=db)
         return data
 
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
@@ -2373,6 +2385,8 @@ async def share_chat_by_id(
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    if (chat.meta or {}).get('wilo') is True:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     # If a share already exists, re-snapshot it
     if chat.share_id:
@@ -2460,6 +2474,8 @@ async def update_shared_chat_access_by_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
+    if (chat.meta or {}).get('wilo') is True:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     form_data.access_grants = await validate_access_grants(
         await Config.get('user.permissions'),
@@ -2553,6 +2569,9 @@ async def update_chat_folder_id_by_id(
         if not await has_folder_move_access(user.id, chat.folder_id, form_data.folder_id, db=db):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
     if chat:
+        # Wilo chats remain outside folders so folder sharing cannot widen access.
+        if (chat.meta or {}).get('wilo') is True and form_data.folder_id is not None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
         # None is allowed: it moves the chat out of any folder.
         if form_data.folder_id is not None and not await has_folder_write_access(user.id, form_data.folder_id, db=db):
             raise HTTPException(

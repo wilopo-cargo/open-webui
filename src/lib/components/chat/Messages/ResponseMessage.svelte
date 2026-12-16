@@ -73,7 +73,7 @@
 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
 	import { getChatContext } from '$lib/components/chat/context';
 
-	const { audioQueue, models, temporary } = getChatContext();
+	const { audioQueue, models, temporary, isWilo } = getChatContext();
 
 	interface MessageType {
 		user_id?: string;
@@ -772,15 +772,19 @@
 		dir={$settings?.chatDirection === 'auto' ? undefined : $settings?.chatDirection}
 		style="scroll-margin-top: 3rem;"
 	>
-		<div class={`shrink-0 ltr:mr-2 rtl:ml-2 hidden @lg:flex mt-0.5 `}>
-			<ProfileImage
-				src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id ?? message.model}&lang=${$i18n.language}&v=${model?.info?.updated_at}`}
-				className={'size-7 assistant-message-profile-image rounded-lg!'}
-			/>
-		</div>
+		{#if !$isWilo}
+			<div class={`shrink-0 ltr:mr-2 rtl:ml-2 hidden @lg:flex mt-0.5 `}>
+				<ProfileImage
+					src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id ?? message.model}&lang=${$i18n.language}&v=${model?.info?.updated_at}`}
+					className={'size-7 assistant-message-profile-image rounded-lg!'}
+				/>
+			</div>
+		{/if}
 
 		<div class="flex-auto w-0 ps-1 relative">
-			{#if !compactPreview}
+			{#if $isWilo && !compactPreview}
+				<h3 class="sr-only">Wilo</h3>
+			{:else if !compactPreview}
 				<Name>
 					<Tooltip content={localizedModelName} placement="top-start">
 						<span

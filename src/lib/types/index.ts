@@ -1,3 +1,5 @@
+import type { Readable } from 'svelte/store';
+
 export type Banner = {
 	i18n?: Record<string, { content: string }>;
 	id: string;
@@ -36,6 +38,7 @@ export type AppLayoutContext = {
 export type ChatContext = {
 	chatId: typeof import('$lib/stores').chatId;
 	models: typeof import('$lib/stores').models;
+	isWilo: Readable<boolean>;
 	temporary: typeof import('$lib/stores').temporaryChat;
 	audioQueue: typeof import('$lib/stores').audioQueue;
 	submitPrompt?: (prompt: string) => void;

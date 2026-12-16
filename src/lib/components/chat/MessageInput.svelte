@@ -136,7 +136,7 @@
 	import { getChatContext } from '$lib/components/chat/context';
 	import { machineIdOf } from '$lib/utils/machines';
 
-	const { models, temporary, getCurrentDirectory } = getChatContext();
+	const { models, temporary, isWilo, getCurrentDirectory } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 	export let selectedMachineId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
@@ -1569,10 +1569,9 @@
 					e.stopPropagation();
 					return;
 				} else if (data.type === 'model' && data.id) {
-					// Find the model from the store and set as @-selected model
-					const model = ($models ?? []).find((m) => m.id === data.id);
-					if (model) {
-						atSelectedModel = model;
+					if (!$isWilo) {
+						const model = ($models ?? []).find((m) => m.id === data.id);
+						if (model) atSelectedModel = model;
 					}
 					dragged = false;
 					e.stopPropagation();
@@ -1650,6 +1649,9 @@
 			{
 				char: '@',
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					get allowModelControls() {
+						return !$isWilo;
+					},
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
 					selectedMachineId,
@@ -1658,7 +1660,7 @@
 					onSelect: (e) => {
 						const { type, data } = e;
 
-						if (type === 'model') {
+						if (!$isWilo && type === 'model') {
 							atSelectedModel = data;
 						}
 
@@ -1750,6 +1752,9 @@
 						.run();
 				},
 				render: getSuggestionRenderer(CommandSuggestionList, {
+					get allowModelControls() {
+						return !$isWilo;
+					},
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
 					selectedMachineId,
@@ -1788,7 +1793,7 @@
 					onSelect: (e) => {
 						const { type, data } = e;
 
-						if (type === 'model') {
+						if (!$isWilo && type === 'model') {
 							atSelectedModel = data;
 						}
 
@@ -1830,7 +1835,7 @@
 					onSelect: (e) => {
 						const { type, data } = e;
 
-						if (type === 'model') {
+						if (!$isWilo && type === 'model') {
 							atSelectedModel = data;
 						}
 
@@ -2788,7 +2793,7 @@
 									use:fitControlLabels
 									class="flex flex-1 items-center min-w-0 overflow-x-auto scrollbar-none"
 								>
-									{#if selectedModelIds.length === 1 && ($models ?? []).find((m) => m.id === selectedModelIds[0])?.has_user_valves && ($_user?.role === 'admin' || ($_user?.permissions?.chat?.valves ?? true))}
+									{#if !$isWilo && selectedModelIds.length === 1 && ($models ?? []).find((m) => m.id === selectedModelIds[0])?.has_user_valves && ($_user?.role === 'admin' || ($_user?.permissions?.chat?.valves ?? true))}
 										<div class="ms-1 flex gap-1.5 shrink-0">
 											<Tooltip content={$i18n.t('Valves')} placement="top">
 												<button
@@ -3040,7 +3045,7 @@
 								</div>
 
 								<div class="self-end flex space-x-1 me-1 min-w-0 gap-[0.03125rem]">
-									{#if $models !== null}
+									{#if !$isWilo && $models !== null}
 										<div class="flex min-w-0 max-w-[10rem] items-center sm:max-w-[13rem]">
 											<ModelSelector
 												bind:this={modelSelector}
@@ -3094,12 +3099,14 @@
 											</Dropdown>
 										{/if}
 									{/if}
-									<ModelControls
-										selectedModels={selectedModelIds}
-										bind:chatFiles
-										bind:params
-										{onParamChange}
-									/>
+									{#if !$isWilo}
+										<ModelControls
+											selectedModels={selectedModelIds}
+											bind:chatFiles
+											bind:params
+											{onParamChange}
+										/>
+									{/if}
 
 									{#if isActive && (history.messages[history.currentId]?.user_id ?? $_user?.id) === $_user?.id && prompt === '' && files.length === 0}
 										<div class=" flex items-center">

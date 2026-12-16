@@ -29,6 +29,7 @@
 	export let onSelect = (e) => {};
 	export let canCompact = false;
 	export let canCompare = false;
+	export let allowModelControls = true;
 	export let compactDisabled = false;
 	export let canStatus = false;
 	export let canComments = false;
@@ -77,10 +78,14 @@
 		...(canRecord && 'record'.startsWith(query.toLowerCase())
 			? [{ type: 'command', data: { id: 'record' } }]
 			: []),
-		...($visibleControls['chat.model_command'] && 'model'.startsWith(query.toLowerCase())
+		...(allowModelControls &&
+		$visibleControls['chat.model_command'] &&
+		'model'.startsWith(query.toLowerCase())
 			? [{ type: 'command', data: { id: 'model' } }]
 			: []),
-		...($visibleControls['chat.settings_command'] && 'settings'.startsWith(query.toLowerCase())
+		...(allowModelControls &&
+		$visibleControls['chat.settings_command'] &&
+		'settings'.startsWith(query.toLowerCase())
 			? [{ type: 'command', data: { id: 'settings' } }]
 			: []),
 		...(canCompare && $visibleControls['chat.compare'] && 'compare'.startsWith(query.toLowerCase())
