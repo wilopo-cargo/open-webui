@@ -17,6 +17,7 @@ from typing import Literal, Optional
 
 import aiohttp
 import jwt
+from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth, StarletteOAuth2App
 from authlib.oauth2.rfc6749.errors import OAuth2Error
 from authlib.oidc.core import UserInfo
@@ -344,7 +345,7 @@ def _build_oauth_callback_error_message(e: Exception) -> str:
     Produce a user-facing callback error string with actionable context.
     Keeps the message short and strips newlines for safe redirect usage.
     """
-    if isinstance(e, OAuth2Error):
+    if isinstance(e, (OAuth2Error, OAuthError)):
         parts = [p for p in [e.error, e.description] if p]
         detail = ' - '.join(parts)
     elif isinstance(e, HTTPException):
@@ -997,7 +998,9 @@ class OAuthSessionRefresher:
                 refreshed_token = await self._perform_token_refresh(session)
 
                 if refreshed_token:
-                    # Update the session with new token data
+                    # If the refresh response omits scope, the grant is unchanged (RFC 6749 §5.1).
+                    if 'scope' in session.token:
+                        refreshed_token.setdefault('scope', session.token['scope'])
                     session = await OAuthSessions.update_session_by_id(session.id, refreshed_token)
                     log.info('Successfully refreshed token for session %s', session.id)
                     return session.token
@@ -1507,7 +1510,7 @@ class OAuthClientManager(OAuthSessionRefresher):
                 log.warning(error_message)
         except Exception as e:
             error_message = _build_oauth_callback_error_message(e)
-            oauth_status = 'denied' if isinstance(e, OAuth2Error) and e.error == 'access_denied' else 'failed'
+            oauth_status = 'denied' if isinstance(e, (OAuth2Error, OAuthError)) and e.error == 'access_denied' else 'failed'
             log.warning(
                 'OAuth callback error for user_id=%s client_id=%s: %s',
                 user_id,

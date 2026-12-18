@@ -52,6 +52,12 @@ from open_webui.utils.tools import (
     set_machines,
     set_tool_servers,
 )
+from open_webui.utils.wilo_summary import (
+    BRIEF_GUIDANCE_KEY,
+    BRIEF_GUIDANCE_LIMIT,
+    DEFAULT_BRIEF_GUIDANCE,
+    get_brief_guidance,
+)
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -191,6 +197,36 @@ async def set_interface_visibility(request: Request, form_data: InterfaceVisibil
         data={'keys': ['ui.visibility']},
     )
     return form_data
+
+
+class WiloBriefGuidanceForm(BaseModel):
+    guidance: str = Field(max_length=BRIEF_GUIDANCE_LIMIT)
+
+    @field_validator('guidance')
+    @classmethod
+    def strip_guidance(cls, value: str) -> str:
+        return value.strip()
+
+
+@router.get('/wilo/brief-guidance', response_model=WiloBriefGuidanceForm)
+async def get_wilo_brief_guidance(user=Depends(get_admin_user)):
+    return WiloBriefGuidanceForm(guidance=await get_brief_guidance())
+
+
+@router.post('/wilo/brief-guidance', response_model=WiloBriefGuidanceForm)
+async def set_wilo_brief_guidance(
+    request: Request, form_data: WiloBriefGuidanceForm, user=Depends(get_admin_user)
+):
+    await Config.upsert({BRIEF_GUIDANCE_KEY: form_data.guidance})
+    await publish_event(
+        request,
+        EVENTS.CONFIG_UPDATED,
+        actor=user,
+        subject_id='wilo',
+        subject_type='config',
+        data={'keys': [BRIEF_GUIDANCE_KEY]},
+    )
+    return WiloBriefGuidanceForm(guidance=form_data.guidance or DEFAULT_BRIEF_GUIDANCE)
 
 
 # Connections Config

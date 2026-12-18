@@ -121,7 +121,8 @@ async def dispatch_chat_completion(
     task: str | None = None,
     task_chat_id: str | None = None,
 ):
-    log.debug('generate_chat_completion: %s', form_data)
+    if task != 'wilo_morning_brief':
+        log.debug('generate_chat_completion: %s', form_data)
     if BYPASS_MODEL_ACCESS_CONTROL:
         bypass_filter = True
 

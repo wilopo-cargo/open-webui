@@ -73,7 +73,15 @@
 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
 	import { getChatContext } from '$lib/components/chat/context';
 
-	const { audioQueue, models, temporary, isWilo } = getChatContext();
+	const {
+		audioQueue,
+		models,
+		temporary,
+		isWilo,
+		chatId: activeChatId,
+		wiloIntro,
+		connectWilo
+	} = getChatContext();
 
 	interface MessageType {
 		user_id?: string;
@@ -1046,6 +1054,30 @@
 										updateChat();
 									}}
 								/>
+								{#if $user && $isWilo && chatId === $activeChatId && !compactPreview && !readOnly && connectWilo && $wiloIntro?.id === message.id && $wiloIntro.actions.length > 0}
+									<div class="mt-2 text-sm text-base-700 dark:text-base-200">
+										<p class="mb-2">
+											Hubungkan akun kerja kamu agar saya bisa menyertakan informasi berikut dalam
+											ringkasan pagi.
+										</p>
+										<div class="flex flex-wrap gap-2">
+											{#each $wiloIntro.actions as { toolkit, action } (toolkit)}
+												<button
+													type="button"
+													class="rounded-full border border-base-200 px-3 py-1.5 transition hover:bg-base-100 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-wait disabled:opacity-60 dark:border-base-700 dark:hover:bg-base-800"
+													disabled={$wiloIntro.pending}
+													on:click={() => connectWilo(toolkit)}
+												>
+													{action === 'reconnect' ? 'Hubungkan ulang' : 'Hubungkan'}
+													{toolkit === 'gmail' ? 'Gmail' : 'Google Calendar'}
+												</button>
+											{/each}
+										</div>
+										<div aria-live="polite" aria-atomic="true">
+											{#if $wiloIntro.error}<p class="mt-2">{$wiloIntro.error}</p>{/if}
+										</div>
+									</div>
+								{/if}
 							{/if}
 
 							{#if !compacting && !message.done && !message.error && (hasResponseContent || !hasVisibleStatus)}

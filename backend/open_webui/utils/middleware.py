@@ -50,7 +50,7 @@ from open_webui.env import (
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
-from open_webui.models.chats import Chats
+from open_webui.models.chats import WILO_MODEL_ID, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.models import Models
@@ -3181,13 +3181,18 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         result = await connect_composio_server(request, server_id, user)
                     else:
                         native_connection = await _get_accessible_mcp_connection(server_id, user)
-                        result = (
-                            await _connect_mcp_server(
-                                request, server_id, user, extra_params, native_connection, include_chat_only=True
-                            )
-                            if native_connection is not None
-                            else None
-                        )
+                        result = None
+                        if native_connection is not None:
+                            if metadata['model_id'] == WILO_MODEL_ID and metadata.get('session_id'):
+                                from open_webui.utils.wilo import connect_wilo_gmail_chat
+
+                                result = await connect_wilo_gmail_chat(
+                                    request, user, model, metadata['chat_id'], native_connection, event_caller
+                                )
+                            if result is None:
+                                result = await _connect_mcp_server(
+                                    request, server_id, user, extra_params, native_connection, include_chat_only=True
+                                )
                 except Exception as error:
                     return error, native_connection
                 if result is not None:

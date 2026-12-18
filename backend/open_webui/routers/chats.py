@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Literal
 from uuid import uuid4
 
@@ -22,13 +23,14 @@ from open_webui.config import (
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
-from open_webui.internal.db import get_async_session
+from open_webui.internal.db import get_async_db, get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chat_token_usage import ChatTokenUsageResponse, get_chat_token_usage
 from open_webui.models.chat_views import ChatViewStateForm, ChatViewStates, read_bounded_view
 from open_webui.models.chats import (
     AggregateChatStats,
+    Chat,
     ChatBody,
     ChatDetailResponse,
     ChatForm,
@@ -42,6 +44,7 @@ from open_webui.models.chats import (
     ChatTitleIdResponse,
     ChatUsageStatsListResponse,
     MessageStats,
+    _wilo_chat_id,
     is_owner_wilo_chat,
 )
 from open_webui.models.config import Config
@@ -68,7 +71,12 @@ from open_webui.utils.models import get_all_models, get_available_wilo_model
 from open_webui.utils.subscriptions import assert_model_access as assert_subscription_model_access, get_model_overlay
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
 from open_webui.utils.tool_search import DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT, validate_decisions_config
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from open_webui.utils.wilo import (
+    GOOGLE_TOOLS, NS, brief_state, interactive_connections, next_wilo_brief_ns, reload_wilo_chat, wilo_actions,
+    wilo_intro, wilo_link,
+)
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -929,6 +937,115 @@ async def get_or_create_wilo_chat(user=Depends(get_verified_user)):
     return {'id': chat.id}
 
 
+class WiloBriefForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: StrictBool
+
+
+def _wilo_error(code, detail):
+    return HTTPException(code, detail=detail, headers={'Cache-Control': 'no-store'})
+
+
+async def _wilo_access(request, response, user):
+    response.headers['Cache-Control'] = 'no-store'
+    chat_id = _wilo_chat_id(user.id)
+    async with get_async_db() as db:
+        chat = (
+            await db.execute(select(Chat.id, Chat.user_id, Chat.meta, Chat.wilo_next_brief_at).where(Chat.id == chat_id))
+        ).one_or_none()
+    if not is_owner_wilo_chat(chat, user.id) or not (model := await get_available_wilo_model(request, user)):
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return chat, model
+
+
+@router.post('/wilo/start')
+async def start_wilo(request: Request, response: Response, user=Depends(get_verified_user)):
+    owner_chat, model = await _wilo_access(request, response, user)
+    chat_id = owner_chat.id
+    busy = owner_chat.wilo_next_brief_at is None and await has_active_runs(request.app.state.redis, chat_id)
+    intro_id = None
+    async with Chats._chat_transaction(chat_id) as (session, chat):
+        if not is_owner_wilo_chat(chat, user.id):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+        if chat.wilo_next_brief_at is None:
+            leaf = await Chats.wilo_leaf(session, chat)
+            if busy or (leaf and leaf['role'] == 'user') or chat_id in await ChatMessages.get_in_progress_chats(
+                [chat_id], db=session
+            ):
+                raise _wilo_error(409, detail='Wilo is busy')
+            now = time.time_ns()
+            chat.wilo_next_brief_at = next_wilo_brief_ns(now)
+            intro_id = await Chats.append_wilo_message(session, chat, leaf, wilo_intro(user.name), now // NS)
+            chat.meta = {
+                **chat.meta,
+                'wilo_intro_id': intro_id,
+                'wilo_opted_in_at': now // NS,
+                'wilo_first_brief_pending': True,
+            }
+        state = brief_state(chat.wilo_next_brief_at)
+        queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
+    if intro_id:
+        await reload_wilo_chat(user.id, chat_id, intro_id)
+    return {'wilo_brief': state, 'actions': await wilo_actions(request, user, model, queue_first=queue_first)}
+
+
+@router.get('/wilo/connections')
+async def get_wilo_connections(request: Request, response: Response, user=Depends(get_verified_user)):
+    chat, model = await _wilo_access(request, response, user)
+    if chat.wilo_next_brief_at is None:
+        raise _wilo_error(409, detail='Wilo has not started')
+    state = brief_state(chat.wilo_next_brief_at)
+    queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
+    return {'wilo_brief': state, 'actions': await wilo_actions(request, user, model, queue_first=queue_first)}
+
+
+@router.post('/wilo/connect/{toolkit}')
+async def connect_wilo(toolkit: str, request: Request, response: Response, user=Depends(get_verified_user)):
+    chat, model = await _wilo_access(request, response, user)
+    if chat.wilo_next_brief_at is None:
+        raise _wilo_error(409, detail='Wilo has not started')
+    if toolkit not in GOOGLE_TOOLS:
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    source = (await interactive_connections(request, user, model)).get(toolkit)
+    if not source or source.get('failed'):
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    if not source.get('action'):
+        raise _wilo_error(409, detail='Connection changed')
+    try:
+        return {'redirect_url': await wilo_link(request, user, source, chat.id)}
+    except Exception:
+        raise _wilo_error(502, detail='Connection unavailable') from None
+
+
+@router.post('/wilo/brief')
+async def set_wilo_brief(
+    request: Request, response: Response, form_data: WiloBriefForm, user=Depends(get_verified_user)
+):
+    owner_chat, model = await _wilo_access(request, response, user)
+    chat_id = owner_chat.id
+    async with Chats._chat_transaction(chat_id) as (_, chat):
+        if not is_owner_wilo_chat(chat, user.id):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+        if chat.wilo_next_brief_at is None:
+            raise _wilo_error(409, detail='Wilo has not started')
+        changed = form_data.enabled != (chat.wilo_next_brief_at > 0)
+        if changed:
+            chat.wilo_next_brief_at = next_wilo_brief_ns(time.time_ns()) if form_data.enabled else 0
+            chat.meta = {
+                k: v
+                for k, v in chat.meta.items()
+                if k not in ('wilo_claim_id', 'wilo_claim_date', 'wilo_first_regular_at', 'wilo_first_toolkits')
+            }
+        state = brief_state(chat.wilo_next_brief_at)
+        message_id = chat.current_message_id
+        queue_first = changed and form_data.enabled and bool(chat.meta.get('wilo_first_brief_pending'))
+    if changed:
+        await reload_wilo_chat(user.id, chat_id, message_id)
+    if queue_first:
+        await wilo_actions(request, user, model, queue_first=True)
+    return {'wilo_brief': state}
+
+
 # Create New Chat
 
 
@@ -1635,6 +1752,11 @@ async def get_chat_by_id(
         )
         if is_owner_wilo_chat(chat, user.id):
             data['wilo_model'] = await get_available_wilo_model(request, user, db=db)
+            state = (await db.execute(select(Chat.wilo_next_brief_at, Chat.meta).where(Chat.id == id))).one_or_none()
+            data['wilo_brief'] = brief_state(state.wilo_next_brief_at if state else None)
+            data['wilo_first_brief_loading'] = bool(
+                state and data['wilo_brief'] == 'enabled' and 'wilo_first_regular_at' in state.meta
+            )
         return data
 
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
