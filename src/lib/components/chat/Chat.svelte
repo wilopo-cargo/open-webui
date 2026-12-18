@@ -3,6 +3,7 @@
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
 	import { setChatContext } from './context';
+	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
 	import {
 		estimateRequestTokens,
 		captureUsageCheckpoint,
@@ -132,6 +133,13 @@
 		forkChatById,
 		getAllTags,
 		getChatById,
+		startWilo,
+		connectWilo,
+		getWiloConnections,
+		setWiloBrief,
+		type WiloAction,
+		type WiloBrief,
+		type WiloToolkit,
 		importChats,
 		resolveChatMessageToolCall,
 		updateChatById,
@@ -240,24 +248,120 @@
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
 	// The authenticated chat response carries Wilo independently of the selectable catalog.
-	const wiloChat = writable<{ id: string; model: Model | null } | null>(null);
+	const wiloPilot = import.meta.env.VITE_MORNING_BRIEF_PROTOTYPE === 'true';
+	const wiloChat = writable<{
+		id: string;
+		model: Model | null;
+		brief?: WiloBrief;
+		firstBriefLoading?: boolean;
+		introId?: string;
+	} | null>(null);
 	const activeWiloChat = derived([chatId, wiloChat], ([id, wilo]) =>
 		wilo?.id === id ? wilo : null
 	);
 	const chatModels = derived([models, activeWiloChat], ([available, wilo]) =>
 		wilo ? (wilo.model ? [wilo.model] : []) : available
 	);
-	const setWiloChat = (
-		chat: { id: string; meta?: { wilo?: boolean }; wilo_model?: Model | null } | null
-	) =>
-		wiloChat.set(
-			chat?.meta?.wilo === true ? { id: chat.id, model: chat.wilo_model ?? null } : null
-		);
+	const wiloControls = writable({ actions: [] as WiloAction[], pending: false, error: '' });
+	let statusRequest: ReturnType<typeof getWiloConnections> | null = null;
+	const refreshWilo = async () => {
+		const current = $activeWiloChat;
+		if (!current?.introId || !current.model || statusRequest) return;
+		const pending = (statusRequest = getWiloConnections(localStorage.token));
+		try {
+			const result = await pending;
+			if (statusRequest === pending && $activeWiloChat?.id === current.id) {
+				$wiloControls.actions = result.actions;
+				$wiloChat = { ...$activeWiloChat, brief: result.wilo_brief };
+			}
+		} catch {
+			if (statusRequest === pending) $wiloControls.actions = [];
+		} finally {
+			if (statusRequest === pending) statusRequest = null;
+		}
+	};
+	const setWiloChat = (detail: {
+		id: string; meta?: { wilo?: boolean; wilo_intro_id?: string };
+		wilo_model?: Model | null; wilo_brief?: WiloBrief; wilo_first_brief_loading?: boolean;
+	} | null) => {
+		const previous = $wiloChat;
+		const brief = wiloPilot ? detail?.wilo_brief : undefined;
+		const started = brief === 'enabled' || brief === 'paused';
+		$wiloChat = detail?.meta?.wilo === true ? {
+			id: detail.id, model: detail.wilo_model ?? null, brief,
+			firstBriefLoading: brief === 'enabled' && detail.wilo_first_brief_loading === true,
+			introId: started ? detail.meta.wilo_intro_id : undefined
+		} : null;
+		if (previous?.id !== $wiloChat?.id || previous?.introId !== $wiloChat?.introId || !!previous?.model !== !!$wiloChat?.model) {
+			statusRequest = null;
+			if (!$wiloControls.pending || previous?.id !== $wiloChat?.id) {
+				$wiloControls = { actions: [], pending: false, error: '' };
+				void refreshWilo();
+			}
+		}
+	};
+	onMount(() => {
+		const restored = (event: PageTransitionEvent) => {
+			if (event.persisted && $activeWiloChat) {
+				$wiloControls.pending = false;
+				void refreshWilo();
+			}
+		};
+		window.addEventListener('pageshow', restored);
+		return () => window.removeEventListener('pageshow', restored);
+	});
+	const wiloAction = async (action: 'start' | 'toggle' | WiloToolkit) => {
+		const current = $activeWiloChat;
+		if (!current?.model || !current.brief || $wiloControls.pending) return;
+		const signal = chatLoadController.signal;
+		const active = () => !signal.aborted && $activeWiloChat?.id === current.id;
+		statusRequest = null;
+		$wiloControls = { ...$wiloControls, pending: true, error: '' };
+		try {
+			if (action === 'start') {
+				const result = await startWilo(localStorage.token);
+				if (!active()) return;
+				const fresh = await getChatById(localStorage.token, current.id, signal);
+				if (!active()) return;
+				await loadChat(signal, fresh);
+				if (active()) $wiloControls.actions = result.actions;
+			} else if (action === 'toggle') {
+				const result = await setWiloBrief(localStorage.token, current.brief === 'paused');
+				if (active() && $activeWiloChat) {
+					$wiloChat = { ...$activeWiloChat, brief: result.wilo_brief };
+				}
+			} else {
+				const { redirect_url } = await connectWilo(localStorage.token, action);
+				if (!active()) return;
+				await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+				if (active()) window.location.assign(redirect_url);
+			}
+		} catch (error) {
+			if (!active()) return;
+			if (action === 'start') $wiloControls.error = 'Wilo belum bisa dimulai. Coba lagi.';
+			else if (action === 'toggle') toast.error('Pengaturan ringkasan belum tersimpan. Coba lagi.');
+			else if (error instanceof Error && error.cause === 409) await refreshWilo();
+			else $wiloControls.error = 'Akun belum bisa dihubungkan. Coba lagi.';
+		} finally {
+			if (active()) $wiloControls.pending = false;
+		}
+	};
 	$: fixedModelName = $activeWiloChat ? ($activeWiloChat.model?.name ?? 'Wilo') : '';
 	setChatContext({
 		chatId,
 		models: { ...models, subscribe: chatModels.subscribe },
 		isWilo: derived(activeWiloChat, Boolean),
+		wiloIntro: derived([activeWiloChat, wiloControls], ([wilo, controls]) =>
+			wilo?.model && wilo.introId && wilo.brief
+				? {
+						...controls,
+						id: wilo.introId,
+						brief: wilo.brief
+					}
+				: null
+		),
+		connectWilo: (toolkit) => void wiloAction(toolkit),
+		toggleWiloBrief: () => void wiloAction('toggle'),
 		temporary: temporaryChat,
 		audioQueue,
 		submitPrompt: (prompt) => submitHandler(prompt),
@@ -2303,7 +2407,13 @@
 				if ($chatId !== event.chat_id) return;
 			}
 			if (type === 'chat:reload') {
-				await loadChat();
+				if ($activeWiloChat) {
+					if (!$wiloControls.pending || $activeWiloChat.brief !== 'new') {
+						// A queued or completed brief may have changed state during an existing refresh.
+						if (chatRefresh?.id === event.chat_id) await chatRefresh.promise;
+						if ($chatId === event.chat_id) await refreshChat();
+					}
+				} else await loadChat();
 				return;
 			}
 			// A reply this page has not loaded yet ended.
@@ -7152,7 +7262,15 @@
 							: 'overflow-auto'}"
 					>
 						<div class="sr-only" aria-live="polite" aria-atomic="true">{liveStatus}</div>
-						{#if $activeWiloChat || (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
+						{#if $activeWiloChat?.brief === 'new' && $activeWiloChat.model}
+							<section class="m-auto max-w-md px-6 py-10 text-center text-base-900 dark:text-base-100">
+								<div class="mx-auto mb-4 w-fit [&>svg]:size-10"><WiloIcon /></div>
+								<h1 class="text-2xl font-medium tracking-tight">Kenalan dengan Wilo</h1>
+								<p class="mt-3 text-sm leading-6 text-base-600 dark:text-base-300">Wilo akan merangkum cuplikan email dan jadwal dari akun kerja yang kamu hubungkan. Ringkasan pertama muncul setelah satu akun terhubung. Setelah itu, ringkasan dikirim setiap Senin sampai Sabtu pukul 07.30 WIB. Kamu bisa menjedanya kapan saja.</p>
+								<button type="button" class="mt-6 rounded-full bg-base-900 px-6 py-3 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-4 disabled:opacity-50 dark:bg-white dark:text-base-900" disabled={$wiloControls.pending} on:click={() => wiloAction('start')}>Let's go</button>
+								{#if $wiloControls.error}<p role="alert" class="mt-3 text-sm">{$wiloControls.error}</p>{/if}
+							</section>
+						{:else if $activeWiloChat || (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
 							<div
 								class=" pb-2.5 flex flex-col justify-between w-full flex-auto overflow-auto h-0 max-w-full z-10 scrollbar-hidden"
 								class:hidden={embeddedCollapsed}
@@ -7231,6 +7349,12 @@
 									</div>
 								{/if}
 							{:else}
+								{#if $activeWiloChat?.brief === 'enabled' && $activeWiloChat.firstBriefLoading}
+									<div role="status" class="flex items-center justify-center gap-2 px-4 pb-2 text-sm text-base-600 dark:text-base-300">
+										<Spinner className="size-3.5 motion-reduce:hidden" />
+										Wilo sedang menyiapkan ringkasan pertamamu…
+									</div>
+								{/if}
 								<div
 									id={embedded ? messageInputDropzoneId : undefined}
 									class=" pb-[max(0.5rem,calc(env(safe-area-inset-bottom)/2))] {dragged

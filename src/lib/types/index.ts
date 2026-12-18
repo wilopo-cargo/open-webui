@@ -1,4 +1,5 @@
 import type { Readable } from 'svelte/store';
+import type { WiloAction, WiloBrief, WiloToolkit } from '$lib/apis/chats';
 
 export type Banner = {
 	i18n?: Record<string, { content: string }>;
@@ -39,6 +40,15 @@ export type ChatContext = {
 	chatId: typeof import('$lib/stores').chatId;
 	models: typeof import('$lib/stores').models;
 	isWilo: Readable<boolean>;
+	wiloIntro: Readable<{
+		id: string;
+		actions: WiloAction[];
+		pending: boolean;
+		error: string;
+		brief: WiloBrief;
+	} | null>;
+	connectWilo?: (toolkit: WiloToolkit) => void;
+	toggleWiloBrief?: () => void;
 	temporary: typeof import('$lib/stores').temporaryChat;
 	audioQueue: typeof import('$lib/stores').audioQueue;
 	submitPrompt?: (prompt: string) => void;

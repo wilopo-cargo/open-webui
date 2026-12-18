@@ -40,7 +40,7 @@ from open_webui.models.automations import (
     AutomationRuns,
     Automations,
 )
-from open_webui.models.chats import ChatForm, Chats
+from open_webui.models.chats import WILO_MODEL_ID, ChatForm, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.utils.access_control.folders import has_folder_write_access
@@ -158,6 +158,14 @@ async def scheduler_worker_loop(app) -> None:
                 continue
             # Jitter to spread automation/calendar load across instances; timers keep a tight poll.
             next_scheduler_poll = now + SCHEDULER_POLL_INTERVAL + random.uniform(0, 2)
+
+            try:
+                from open_webui.utils.wilo import claim_due_wilo_briefs, execute_wilo_brief
+
+                for chat_id, claim_id in await claim_due_wilo_briefs(time.time_ns()):
+                    asyncio.create_task(execute_wilo_brief(app, chat_id, claim_id))
+            except Exception:
+                log.warning('Scheduler: Wilo poll failed')
 
             # Automations
             if await Config.get('automations.enable'):
@@ -492,6 +500,8 @@ async def _execute_automation(
 
         action = automation.data['action']
         model_id = action['model_id']
+        if model_id == WILO_MODEL_ID or (action.get('target') or {}).get('wilo'):
+            raise ValueError('Wilo cannot run as an automation')
         saved_goal = action.get('goal') if action['type'] == 'prompt' else None
         goal = saved_goal is True or isinstance(saved_goal, dict)
         try:

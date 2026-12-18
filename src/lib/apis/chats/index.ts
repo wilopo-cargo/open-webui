@@ -66,6 +66,29 @@ export const updateChatConfig = async (token: string, config: object) => {
 	return res;
 };
 
+export type WiloToolkit = 'gmail' | 'googlecalendar';
+export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect' };
+export type WiloBrief = 'new' | 'enabled' | 'paused';
+type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };
+
+async function wiloRequest<T>(token: string, path: string, body?: { enabled: boolean }): Promise<T> {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
+		method: path === 'connections' ? 'GET' : 'POST',
+		headers: { authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+		body: JSON.stringify(body),
+		cache: 'no-store'
+	});
+	if (!response.ok) throw new Error('Wilo unavailable', { cause: response.status });
+	return response.json();
+}
+
+export const startWilo = (token: string) => wiloRequest<WiloStatus>(token, 'start');
+export const getWiloConnections = (token: string) => wiloRequest<WiloStatus>(token, 'connections');
+export const connectWilo = (token: string, toolkit: WiloToolkit) =>
+	wiloRequest<{ redirect_url: string }>(token, `connect/${toolkit}`);
+export const setWiloBrief = (token: string, enabled: boolean) =>
+	wiloRequest<{ wilo_brief: WiloBrief }>(token, 'brief', { enabled });
+
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {
 		method: 'POST',

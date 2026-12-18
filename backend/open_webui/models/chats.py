@@ -244,6 +244,7 @@ class Chat(Base):  # database table mapping for chat entity
 
     last_read_at = Column(BigInteger, nullable=True)
     timer_at = Column(BigInteger, nullable=True)  # ns due time, set while a timer chat is pending or running
+    wilo_next_brief_at = Column(BigInteger, nullable=True)  # NULL: not started, 0: paused, positive: due ns
 
     __table_args__ = (
         # Performance indexes for common queries
@@ -254,6 +255,12 @@ class Chat(Base):  # database table mapping for chat entity
         Index('updated_at_user_id_idx', 'updated_at', 'user_id'),
         Index('folder_id_user_id_idx', 'folder_id', 'user_id'),
         Index('user_id_updated_at_id_idx', 'user_id', updated_at.desc(), 'id'),
+        Index(
+            'ix_chat_wilo_next_brief_at',
+            'wilo_next_brief_at',
+            sqlite_where=text('wilo_next_brief_at > 0'),
+            postgresql_where=text('wilo_next_brief_at > 0'),
+        ),
         Index(
             'timer_at_idx',
             'timer_at',
@@ -298,6 +305,13 @@ class ChatModel(BaseModel):
 
     last_read_at: int | None = None
     timer_at: int | None = None
+
+    @field_validator('meta')
+    @classmethod
+    def hide_wilo_worker_meta(cls, meta):
+        if meta.get('wilo') is not True:
+            return meta
+        return {key: value for key, value in meta.items() if not key.startswith(('wilo_first_', 'wilo_claim_'))}
 
     @field_validator('variables', mode='before')
     @classmethod
@@ -395,6 +409,8 @@ class ChatAccessResponse(ChatResponse):
 
 
 class ChatDetailResponse(ChatAccessResponse):
+    wilo_brief: Literal['new', 'enabled', 'paused'] | None = Field(default=None, exclude_if=lambda state: state is None)
+    wilo_first_brief_loading: bool = Field(default=False, exclude_if=lambda loading: not loading)
     wilo_model: dict | None = Field(default=None, exclude_if=lambda model: model is None)
 
 
@@ -505,6 +521,34 @@ class ChatTable:
             chat = await session.get(Chat, id, with_for_update=True)
             yield session, chat
             await session.commit()
+
+    async def wilo_leaf(self, session, chat):
+        messages = await ChatMessages.get_messages_map_by_chat_id(chat.id, db=session) or {}
+        current = chat.current_message_id
+        return messages[self._last_descendant_id(messages, current)] if current in messages else None
+
+    async def append_wilo_message(self, session, chat, parent, content: str, now: int) -> str:
+        """Append to the active branch inside the caller's locked chat transaction."""
+        message_id = str(uuid.uuid4())
+        message = {
+            'id': message_id,
+            'parentId': parent['id'] if parent else None,
+            'childrenIds': [],
+            'role': 'assistant',
+            'done': True,
+            'model': WILO_MODEL_ID,
+            'content': content,
+            'timestamp': now,
+        }
+        chat.current_message_id = message_id
+        chat.updated_at = now
+        await ChatMessages.upsert_message(message_id, chat.id, chat.user_id, message, db=session)
+        if parent:
+            parent.setdefault('childrenIds', []).append(message_id)
+            await ChatMessages.upsert_message(
+                parent['id'], chat.id, parent.get('user_id') or chat.user_id, parent, db=session
+            )
+        return message_id
 
     @asynccontextmanager
     async def edit_message_output(self, chat_id: str, message_id: str):
@@ -906,7 +950,11 @@ class ChatTable:
                 'title': self._clean_null_bytes(form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'),
                 'chat': self._clean_null_bytes(form_data.chat),
                 # Tags use separate links; only the server may mark a chat as Wilo.
-                'meta': {key: value for key, value in (form_data.meta or {}).items() if key not in ('tags', 'wilo')},
+                'meta': {
+                    key: value
+                    for key, value in (form_data.meta or {}).items()
+                    if key not in ('tags', 'wilo') and not key.startswith('wilo_')
+                },
                 'variables': form_data.variables or {},
                 'pinned': form_data.pinned,
                 'archived': form_data.archived,

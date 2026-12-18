@@ -18,6 +18,28 @@ export const setInterfaceVisibility = async (
 	return (await res.json()).visibility;
 };
 
+const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/configs/wilo/brief-guidance`, {
+		method: guidance === undefined ? 'GET' : 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			Authorization: `Bearer ${token}`
+		},
+		body: guidance === undefined ? undefined : JSON.stringify({ guidance })
+	});
+	if (!res.ok) throw new Error('Wilo Morning Brief guidance request failed.');
+	const result = await res.json();
+	if (typeof result?.guidance !== 'string') {
+		throw new Error('Invalid Wilo Morning Brief guidance response.');
+	}
+	return result.guidance;
+};
+
+export const getWiloBriefGuidance = (token: string) => requestWiloBriefGuidance(token);
+
+export const setWiloBriefGuidance = (token: string, guidance: string) =>
+	requestWiloBriefGuidance(token, guidance);
+
 export const importConfig = async (token: string, config: object) => {
 	let error = null;
 
