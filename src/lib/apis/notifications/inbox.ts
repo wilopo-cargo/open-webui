@@ -1,4 +1,5 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
+import type { RequestedRole } from '$lib/apis/sites';
 
 export type InboxItem = {
 	id: string;
@@ -37,6 +38,8 @@ export type InboxPage = {
 export type DatasetAccessDecision = 'approve' | 'reject';
 type DatasetAccessStatus = 'pending' | 'approved' | 'rejected' | 'revoked' | 'stale';
 type RecordScope = 'own' | 'all';
+export type AppAccessDecision = 'approve' | 'reject';
+type AppAccessRequestStatus = 'pending' | 'approved' | 'rejected' | 'stale';
 
 // t('Dataset access requested')
 // t('Dataset access approved')
@@ -71,12 +74,41 @@ export type DatasetInboxItem = InboxItem & {
 export const isDatasetInboxItem = (item: InboxItem): item is DatasetInboxItem =>
 	Object.hasOwn(datasetInboxLabels, item.event_type);
 
+// t('App access requested')
+// t('App access approved')
+// t('App access rejected')
+// t('App access changed')
+// t('App access revoked')
+const appAccessInboxLabels = {
+	'app_access.requested': 'App access requested',
+	'app_access.approved': 'App access approved',
+	'app_access.rejected': 'App access rejected',
+	'app_access.changed': 'App access changed',
+	'app_access.revoked': 'App access revoked'
+};
+
+export type AppAccessInboxItem = InboxItem & {
+	data: { title: string; revision: string; requested_role: RequestedRole };
+} & (
+		| {
+				event_type: 'app_access.requested';
+				data: { slug: string; requester: string; status: AppAccessRequestStatus };
+		  }
+		| { event_type: 'app_access.approved'; data: { slug: string; status: 'approved' } }
+		| { event_type: 'app_access.rejected'; data: { status: 'rejected' } }
+		| { event_type: 'app_access.changed'; data: { slug: string; status: 'changed' } }
+		| { event_type: 'app_access.revoked'; data: { slug?: never; status: 'revoked' } }
+	);
+
+export const isAppAccessInboxItem = (item: InboxItem): item is AppAccessInboxItem =>
+	Object.hasOwn(appAccessInboxLabels, item.event_type);
+
 // t('Pending')
 // t('Approved')
 // t('Rejected')
 // t('Revoked')
 // t('No longer pending')
-export const datasetStatusLabels: Record<DatasetAccessStatus, string> = {
+export const accessStatusLabels: Record<DatasetAccessStatus, string> = {
 	pending: 'Pending',
 	approved: 'Approved',
 	rejected: 'Rejected',
@@ -119,6 +151,27 @@ export async function decideInboxDataset(
 	}
 }
 
+export async function decideInboxAppAccess(
+	id: string,
+	decision: AppAccessDecision
+): Promise<'approved' | 'rejected' | 'stale' | 'viewer_limit' | 'editor_limit'> {
+	try {
+		const { status } = await inboxRequest<{ status: string }>(
+			`/${encodeURIComponent(id)}/app-access/${decision}`,
+			'POST'
+		);
+		if (status === 'approved' || status === 'rejected') return status;
+		throw new Error('Unexpected app access decision status');
+	} catch (error) {
+		if (error instanceof InboxRequestError) {
+			if (error.status === 409 && error.message === 'request_stale') return 'stale';
+			if (error.status === 422 && (error.message === 'viewer_limit' || error.message === 'editor_limit'))
+				return error.message;
+		}
+		throw error;
+	}
+}
+
 // Preserve dynamically translated labels for i18n extraction.
 // t('{{name}} commented')
 // t('{{name}} replied')
@@ -139,5 +192,6 @@ export const inboxLabels: Record<string, string> = {
 	'automation.run_failed': 'Automation failed',
 	'task.assigned': '{{name}} assigned you a task',
 	'system.announcement': 'Announcement',
-	...datasetInboxLabels
+	...datasetInboxLabels,
+	...appAccessInboxLabels
 };

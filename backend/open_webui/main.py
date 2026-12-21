@@ -188,6 +188,7 @@ from open_webui.routers import (
     retrieval,
     scim,
     search,
+    sites,
     skills,
     subscriptions,
     system_model,
@@ -317,6 +318,7 @@ from open_webui.utils.session_pool import (
     request_model,
     stream_wrapper,
 )
+from open_webui.utils.sites import sites_catalog_enabled
 from open_webui.utils.tool_approval import (
     ResolveToolCallForm,
     build_tool_approval_resume_payload,
@@ -838,6 +840,7 @@ app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 
 app.include_router(models.router, prefix='/api/v1/models', tags=['models'])
 app.include_router(notifications.router, prefix='/api/v1/notifications', tags=['notifications'])
+app.include_router(sites.router, prefix='/api/v1/sites', tags=['sites'])
 app.include_router(knowledge.router, prefix='/api/v1/knowledge', tags=['knowledge'])
 app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
@@ -2457,6 +2460,7 @@ async def cancel_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=D
 async def get_app_config(request: Request):
     user = None
     token = None
+    human_session = False
 
     auth_header = request.headers.get('Authorization')
     if auth_header:
@@ -2479,6 +2483,7 @@ async def get_app_config(request: Request):
         if data is not None and 'id' in data:
             try:
                 user = await get_token_user(data, request.app.state.redis)
+                human_session = data.get('typ', 'session') == 'session' and not getattr(request.state, 'tunnel', None)
             except HTTPException as e:
                 # A deleted or deactivated account gets the public config
                 if e.status_code != status.HTTP_401_UNAUTHORIZED:
@@ -2644,6 +2649,8 @@ async def get_app_config(request: Request):
                     'enable_notes': config.get('notes.enable'),
                     'enable_comments': config.get('comments.enable'),
                     'enable_notifications': config.get('notifications.enable'),
+                    'enable_sites_catalog': human_session
+                    and sites_catalog_enabled(user, config.get('notifications.enable')),
                     'enable_context_compaction': config.get('chat.context_compaction.enable'),
                     'enable_tool_permissions': config.get('chat.tool_permissions.enable'),
                     'enable_tool_permissions_auto': bool(

@@ -7,10 +7,13 @@
 	import { refreshInboxCount, setInboxCount } from '$lib/stores/inbox';
 	import {
 		inboxRequest,
+		isAppAccessInboxItem,
 		isDatasetInboxItem,
+		type AppAccessInboxItem,
 		type DatasetInboxItem,
 		type InboxItem
 	} from '$lib/apis/notifications/inbox';
+	import AppAccessDialog from './AppAccessDialog.svelte';
 	import DatasetAccessDialog from './DatasetAccessDialog.svelte';
 	import type InboxPanel from './InboxPanel.svelte';
 	import Comments from '$lib/components/comments/Comments.svelte';
@@ -18,6 +21,7 @@
 	export let panel: InboxPanel | undefined = undefined;
 	let comments: CommentsRequest | null = null;
 	let datasetItem: DatasetInboxItem | null = null;
+	let appAccessItem: AppAccessInboxItem | null = null;
 	let alive = true;
 	let timer: ReturnType<typeof setTimeout>;
 	let connection: import('socket.io-client').Socket | null = null;
@@ -47,6 +51,10 @@
 		if (!alive) return;
 		if (isDatasetInboxItem(current)) {
 			if ($page.state.inbox) datasetItem = current;
+			return;
+		}
+		if (isAppAccessInboxItem(current)) {
+			if ($page.state.inbox) appAccessItem = current;
 			return;
 		}
 		if (!current.resource_type) return;
@@ -110,6 +118,15 @@
 		<DatasetAccessDialog
 			item={datasetItem}
 			onClose={() => (datasetItem = null)}
+			onDecision={refresh}
+		/>
+	{/key}
+{/if}
+{#if appAccessItem}
+	{#key appAccessItem.id}
+		<AppAccessDialog
+			item={appAccessItem}
+			onClose={() => (appAccessItem = null)}
 			onDecision={refresh}
 		/>
 	{/key}

@@ -3,9 +3,10 @@
 	import dayjs from 'dayjs';
 	import { setInboxCount } from '$lib/stores/inbox';
 	import {
-		datasetStatusLabels,
+		accessStatusLabels,
 		inboxRequest,
 		inboxLabels,
+		isAppAccessInboxItem,
 		isDatasetInboxItem,
 		type InboxItem,
 		type InboxPage
@@ -161,6 +162,8 @@
 			</div>{/if}
 		{#each items as item, index (item.id)}
 			{@const dataset = isDatasetInboxItem(item) ? item.data : null}
+			{@const appAccess = isAppAccessInboxItem(item) ? item : null}
+			{@const title = dataset?.name ?? appAccess?.data.title ?? item.title}
 			{#if index === 0 || dateLabel(item.created_at) !== dateLabel(items[index - 1].created_at)}<div
 					class="px-2.5 pt-3 pb-1.5 text-[0.6875rem] font-normal leading-4 text-base-500 dark:text-base-400"
 				>
@@ -170,7 +173,7 @@
 				type="button"
 				class="my-0.5 flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-start font-normal hover:bg-base-100 dark:hover:bg-base-900 transition-colors duration-75 aria-disabled:opacity-60"
 				aria-disabled={!!selecting}
-				aria-haspopup={dataset ? 'dialog' : undefined}
+				aria-haspopup={dataset || appAccess ? 'dialog' : undefined}
 				on:click={() => select(item)}
 			>
 				<span class="sr-only">{$i18n.t(item.read_at ? 'Read' : 'Unread')}</span>
@@ -213,12 +216,12 @@
 							{shortTime(item.created_at)}
 						</time>
 					</div>
-					{#if dataset || item.title}
+					{#if title}
 						<div
 							class="mt-0.5 truncate text-xs leading-[1.125rem] text-base-600 dark:text-base-400"
-							title={dataset?.name ?? item.title}
+							{title}
 						>
-							{dataset?.name ?? item.title}
+							{#if appAccess}<bdi>{title}</bdi>{:else}{title}{/if}
 						</div>
 					{/if}
 					{#if dataset}
@@ -228,7 +231,29 @@
 								<span class="shrink-0">
 									{dataset.status === 'pending'
 										? $i18n.t('Review')
-										: $i18n.t(datasetStatusLabels[dataset.status])}
+										: $i18n.t(accessStatusLabels[dataset.status])}
+								</span>
+							{/if}
+						</div>
+					{:else if appAccess}
+						{@const role = appAccess.data.requested_role === 'editor'
+							? $i18n.t('Editor')
+							: $i18n.t('Viewer')}
+						<div class="mt-0.5 flex flex-wrap gap-x-2 text-xs text-base-600 dark:text-base-400">
+							<span>
+								{#if appAccess.event_type === 'app_access.changed'}
+									{$i18n.t('New role: {{role}}', { role })}
+								{:else if appAccess.event_type === 'app_access.revoked'}
+									{$i18n.t('Previous role: {{role}}', { role })}
+								{:else}
+									{role}
+								{/if}
+							</span>
+							{#if appAccess.event_type === 'app_access.requested'}
+								<span>
+									{appAccess.data.status === 'pending'
+										? $i18n.t('Review')
+										: $i18n.t(accessStatusLabels[appAccess.data.status])}
 								</span>
 							{/if}
 						</div>

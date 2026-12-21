@@ -127,6 +127,7 @@
 	import CodeIcon from './Sidebar/icons/Code.svelte';
 	import EditPencilIcon from './Sidebar/icons/EditPencil.svelte';
 	import TaskListIcon from '$lib/components/icons/TaskList.svelte';
+	import GridIcon from '$lib/components/icons/Grid.svelte';
 	import NotesIcon from './Sidebar/icons/Notes.svelte';
 	import SearchIcon from './Sidebar/icons/Search.svelte';
 	import WiloIcon from './Sidebar/icons/Wilo.svelte';
@@ -455,12 +456,18 @@
 	let wiloChatId: string | null = null;
 	let openingWilo = false;
 
-	// New Chat and Search are always shown; Wilo sits directly below New Chat.
+	// Keep Wilo with New Chat and the catalog with Search, independent of saved pins.
 	$: savedPinnedItems = $settings?.pinnedMenuItems ?? DEFAULT_PINNED_ITEMS;
 	$: pinnedItems = [
-		...['newChat', 'search'].filter((id) => !savedPinnedItems.includes(id)),
-		...savedPinnedItems.filter((id) => id !== 'wilo')
-	].flatMap((id) => (id === 'newChat' && showWilo ? [id, 'wilo'] : [id]));
+		...new Set([
+			...['newChat', 'search'].filter((id) => !savedPinnedItems.includes(id)),
+			...savedPinnedItems.filter((id) => id !== 'wilo' && id !== 'sites')
+		])
+	].flatMap((id) => {
+		if (id === 'newChat' && showWilo) return [id, 'wilo'];
+		if (id === 'search' && $config?.features?.enable_sites_catalog) return [id, 'sites'];
+		return [id];
+	});
 
 	$: isMenuItemVisible = (id) => {
 		switch (id) {
@@ -488,6 +495,8 @@
 					$config?.features?.enable_calendar &&
 					($user?.role === 'admin' || $user?.permissions?.features?.calendar)
 				);
+			case 'sites':
+				return $config?.features?.enable_sites_catalog ?? false;
 			case 'tasks':
 				return canUseTasks;
 			case 'playground':
@@ -504,6 +513,7 @@
 			workspace: { label: $i18n.t('Workspace'), href: '/workspace', iconType: 'workspace' },
 			automations: { label: $i18n.t('Automations'), href: '/automations', iconType: 'automations' },
 			calendar: { label: $i18n.t('Calendar'), href: '/calendar', iconType: 'calendar' },
+			sites: { label: $i18n.t('App Catalog'), href: '/sites', iconType: 'sites' },
 			tasks: { label: $i18n.t('Tasks'), href: '/tasks', iconType: 'tasks' },
 			playground: { label: $i18n.t('Playground'), href: '/playground', iconType: 'playground' }
 		};
@@ -515,10 +525,11 @@
 		if (el && !$mobile) {
 			new Sortable(el, {
 				animation: 150,
+				draggable: '[data-id]:not([data-id="sites"])',
 				onUpdate: async (event) => {
 					const itemId = event.item.dataset.id;
-					const newIndex = event.newIndex;
-					const current = [...pinnedItems];
+					const newIndex = event.newDraggableIndex;
+					const current = pinnedItems.filter((id) => id !== 'sites');
 					const oldIndex = current.indexOf(itemId);
 					current.splice(oldIndex, 1);
 					current.splice(newIndex, 0, itemId);
@@ -1684,7 +1695,7 @@
 											goto(meta.href);
 											itemClickHandler();
 										}}
-										draggable="true"
+										draggable={itemId !== 'sites'}
 										aria-label={$i18n.t(meta.label)}
 									>
 										<div
@@ -1698,6 +1709,8 @@
 												<ClockIcon className="size-3.75" strokeWidth="1.5" />
 											{:else if itemId === 'calendar'}
 												<CalendarIcon className="size-3.75" strokeWidth="1.5" />
+											{:else if itemId === 'sites'}
+												<GridIcon className="size-3.75" />
 											{:else if itemId === 'tasks'}
 												<TaskListIcon className="size-3.75" />
 											{:else if itemId === 'playground'}
@@ -1959,7 +1972,7 @@
 											class="grow flex items-center space-x-2 rounded-xl h-7.5 px-2 transition hover:bg-base-100 dark:hover:bg-base-900"
 											href={meta.href}
 											on:click={itemClickHandler}
-											draggable="true"
+											draggable={itemId !== 'sites'}
 											aria-label={$i18n.t(meta.label)}
 										>
 											<div class="self-center flex size-4 shrink-0 items-center justify-center">
@@ -1971,6 +1984,8 @@
 													<ClockIcon className="size-3.75" strokeWidth="1.5" />
 												{:else if itemId === 'calendar'}
 													<CalendarIcon className="size-3.75" strokeWidth="1.5" />
+												{:else if itemId === 'sites'}
+													<GridIcon className="size-3.75" />
 												{:else if itemId === 'tasks'}
 													<TaskListIcon className="size-3.75" />
 												{:else if itemId === 'playground'}
