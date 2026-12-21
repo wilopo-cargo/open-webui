@@ -525,6 +525,7 @@ type Config = {
 		enable_notes?: boolean;
 		enable_comments?: boolean;
 		enable_notifications?: boolean;
+		enable_sites_catalog?: boolean;
 		enable_channels?: boolean;
 		enable_teams?: boolean;
 		enable_tasks?: boolean;

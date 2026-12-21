@@ -3,7 +3,7 @@
 	import Modal from '$lib/components/common/Modal.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import {
-		datasetStatusLabels,
+		accessStatusLabels,
 		decideInboxDataset,
 		type DatasetAccessDecision,
 		type DatasetInboxItem
@@ -80,7 +80,7 @@
 			<dt class="font-medium">{$i18n.t('Dataset ID')}</dt>
 			<dd class="wrap-anywhere font-mono"><bdi>{item.data.dataset_id}</bdi></dd>
 			<dt class="font-medium">{$i18n.t('Status')}</dt>
-			<dd aria-live="polite">{$i18n.t(datasetStatusLabels[status])}</dd>
+			<dd aria-live="polite">{$i18n.t(accessStatusLabels[status])}</dd>
 		</dl>
 
 		{#if canDecide}

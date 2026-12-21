@@ -13,10 +13,10 @@ from open_webui.models.notifications import Notification, emit_changes
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_human_user, get_verified_user
 from open_webui.utils.inbox import (
-    dataset_item_data,
-    dataset_visible_clause,
     hydrate,
-    resolve_dataset_request,
+    resolve_sites_access_request,
+    sites_access_item_data,
+    sites_access_visible_clause,
     visible_clause,
 )
 from open_webui.utils.notifications import (
@@ -28,6 +28,7 @@ from open_webui.utils.notifications import (
     test_target,
     update_target,
 )
+from open_webui.utils.sites import get_sites_employee
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -163,7 +164,7 @@ async def decide_inbox_dataset(
     await _check_notifications_enabled()
     data = await db.scalar(
         select(Notification.data).where(
-            dataset_visible_clause(user),
+            sites_access_visible_clause(user, 'dataset_access'),
             Notification.id == id,
             Notification.event_type == 'dataset.requested',
         )
@@ -176,15 +177,71 @@ async def decide_inbox_dataset(
     # Do not hold a database connection during the publisher call.
     await db.commit()
     try:
-        resolution = await decide_dataset(request, user, dataset_item_data(data), decision)
+        resolution = await decide_dataset(request, user, sites_access_item_data('dataset.requested', data), decision)
     except HTTPException as exc:
         if exc.status_code == 409:
-            changed = await resolve_dataset_request(id, data, 'stale', db=db)
+            changed = await resolve_sites_access_request(
+                id, data, 'stale', object_type='dataset_access', event_type='dataset.requested', db=db
+            )
             await db.commit()
             await emit_changes(changed)
         raise
 
-    changed = await resolve_dataset_request(id, data, resolution, db=db)
+    changed = await resolve_sites_access_request(
+        id, data, resolution, object_type='dataset_access', event_type='dataset.requested', db=db
+    )
+    await db.commit()
+    await emit_changes(changed)
+    return {'status': resolution}
+
+
+@router.post('/inbox/{id}/app-access/{decision}')
+async def decide_inbox_app_access(
+    id: str,
+    decision: Literal['approve', 'reject'],
+    user=Depends(get_sites_employee),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.utils.sites import catalog_call
+
+    await _check_notifications_enabled()
+    row = (
+        await db.execute(
+            select(Notification.data, Notification.object_id).where(
+                sites_access_visible_clause(user, 'app_access'),
+                Notification.id == id,
+                Notification.event_type == 'app_access.requested',
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, 'Notification not found')
+    data, request_revision = row
+    if data['status'] != 'pending':
+        raise HTTPException(409, 'request_stale')
+
+    # Do not hold a database connection during the publisher call.
+    await db.commit()
+    try:
+        result = await catalog_call(
+            user,
+            'POST',
+            '/v1/catalog/decisions',
+            body=dict(slug=data['slug'], request_revision=request_revision, decision=decision, confirmation=True),
+        )
+    except HTTPException as exc:
+        if exc.status_code == 409 and exc.detail == 'request_stale':
+            changed = await resolve_sites_access_request(
+                id, data, 'stale', object_type='app_access', event_type='app_access.requested', db=db
+            )
+            await db.commit()
+            await emit_changes(changed)
+        raise
+
+    resolution = result['status']
+    changed = await resolve_sites_access_request(
+        id, data, resolution, object_type='app_access', event_type='app_access.requested', db=db
+    )
     await db.commit()
     await emit_changes(changed)
     return {'status': resolution}

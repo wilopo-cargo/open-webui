@@ -1,12 +1,13 @@
 """Persistent, per-recipient inbox activity. Writers never commit the caller's transaction."""
 
 import logging
+import re
 import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from open_webui.internal.db import Base
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, Index, Text, UniqueConstraint, delete, func, update
 
 log = logging.getLogger(__name__)
@@ -108,8 +109,71 @@ DATASET_EVENT_STATUSES = {
 }
 
 
+def _validate_app_access_slug(value: str) -> str:
+    if value == 'publisher' or value.endswith('-preview'):
+        raise ValueError('Invalid Sites production slug')
+    return value
+
+
+def _validate_app_access_title(value: str) -> str:
+    # Match JavaScript trim for the characters allowed in a Sites title.
+    if not re.search(r'[^ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]', value) or (
+        not value.isascii() and len(value.encode('utf-8')) > 160
+    ):
+        raise ValueError('Invalid Sites app title')
+    return value
+
+
+AppAccessSlug = Annotated[
+    str, Field(strict=True, pattern=r'^[a-z][a-z0-9-]{1,38}[a-z0-9]$'), AfterValidator(_validate_app_access_slug)
+]
+AppAccessTitle = Annotated[
+    str,
+    Field(strict=True, min_length=1, max_length=160, pattern=r'^[^\x00-\x1f\x7f]+$'),
+    AfterValidator(_validate_app_access_title),
+]
+
+
+class AppAccessScope(NotificationData):
+    model_config = ConfigDict(strict=True)
+
+    title: AppAccessTitle
+    slug: AppAccessSlug
+    revision: DatasetRevision
+    requested_role: Literal['viewer', 'editor'] = 'viewer'
+
+
+class AppAccessData(AppAccessScope):
+    status: Literal['pending', 'approved', 'rejected', 'stale']
+    recipient_email: DatasetEmail
+
+
+class AppAccessRequestData(AppAccessData):
+    requester: DatasetEmail
+
+
+class AppAccessChangeData(AppAccessScope):
+    # Read-only owner action notice. requested_role is the new role, or the removed role on revoke.
+    status: Literal['changed', 'revoked']
+    recipient_email: DatasetEmail
+
+
+APP_ACCESS_EVENT_STATUSES = {
+    'app_access.requested': 'pending',
+    'app_access.approved': 'approved',
+    'app_access.rejected': 'rejected',
+    'app_access.changed': 'changed',
+    'app_access.revoked': 'revoked',
+}
+
+
 DATA_TYPES = {
     **dict.fromkeys(DATASET_EVENT_STATUSES, DatasetData),
+    'app_access.requested': AppAccessRequestData,
+    'app_access.approved': AppAccessData,
+    'app_access.rejected': AppAccessData,
+    'app_access.changed': AppAccessChangeData,
+    'app_access.revoked': AppAccessChangeData,
     'comment.created': NotificationData,
     'comment.replied': NotificationData,
     'comment.mentioned': NotificationData,
