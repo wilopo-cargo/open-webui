@@ -2,10 +2,11 @@
 
 import logging
 import time
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from open_webui.internal.db import Base
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import JSON, BigInteger, CheckConstraint, Column, Index, Text, UniqueConstraint, delete, func, update
 
 log = logging.getLogger(__name__)
@@ -67,7 +68,48 @@ class SystemData(NotificationData):
     message: str = Field(min_length=1, max_length=2000)
 
 
+DatasetRevision = Annotated[str, Field(pattern=r'^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$')]
+DatasetEmail = Annotated[str, Field(max_length=254, pattern=r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+$")]
+DatasetStatus = Literal['pending', 'approved', 'rejected', 'revoked', 'stale']
+
+
+class DatasetScope(NotificationData):
+    dataset_id: DatasetRevision
+    name: str = Field(min_length=1, max_length=48)
+    slug: str = Field(pattern=r'^[a-z][a-z0-9-]{1,38}[a-z0-9]$')
+    revision: DatasetRevision
+    app_owner: DatasetEmail
+    permissions: dict[Literal['insert', 'select', 'update', 'delete'], StrictBool | Literal['own', 'all']] = Field(
+        min_length=1
+    )
+    viewers: list[DatasetEmail] = Field(min_length=1, max_length=50)
+
+    @field_validator('permissions')
+    @classmethod
+    def validate_permissions(cls, permissions):
+        if any(
+            value is not True if key == 'insert' else value not in ('own', 'all') for key, value in permissions.items()
+        ):
+            raise ValueError('Invalid dataset permissions')
+        return permissions
+
+
+class DatasetData(DatasetScope):
+    status: DatasetStatus
+    # Keep this identity binding in storage, not in the inbox response.
+    recipient_email: DatasetEmail
+
+
+DATASET_EVENT_STATUSES = {
+    'dataset.requested': 'pending',
+    'dataset.approved': 'approved',
+    'dataset.rejected': 'rejected',
+    'dataset.revoked': 'revoked',
+}
+
+
 DATA_TYPES = {
+    **dict.fromkeys(DATASET_EVENT_STATUSES, DatasetData),
     'comment.created': NotificationData,
     'comment.replied': NotificationData,
     'comment.mentioned': NotificationData,
@@ -105,7 +147,7 @@ async def insert_notifications(
 ):
     """recipients maps user IDs to event types; the producer chooses the strongest reason."""
     from open_webui.models.config import Config
-    from open_webui.utils.inbox import validate_source, eligible_recipients
+    from open_webui.utils.inbox import eligible_recipients, validate_source
 
     if not recipients or not await Config.get('notifications.enable'):
         return set()
