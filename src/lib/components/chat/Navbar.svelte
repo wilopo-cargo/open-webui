@@ -37,7 +37,7 @@
 	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
 	import { getChatContext } from './context';
 
-	const { isWilo } = getChatContext();
+	const { isWilo, wiloIntro, toggleWiloBrief } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 
@@ -103,8 +103,25 @@
 	{@render chatStatus?.()}
 {/snippet}
 
+{#snippet renderWiloBriefToggle()}
+	{#if $user && $isWilo && toggleWiloBrief && ($wiloIntro?.brief === 'enabled' || $wiloIntro?.brief === 'paused')}
+		<button
+			type="button"
+			class="shrink-0 cursor-pointer rounded-lg px-2 py-1 text-xs text-base-600 transition hover:bg-base-100 focus-visible:outline-2 focus-visible:-outline-offset-2 disabled:cursor-wait disabled:opacity-60 dark:text-base-300 dark:hover:bg-base-800"
+			disabled={$wiloIntro.pending}
+			on:click|stopPropagation={() => toggleWiloBrief()}
+		>
+			{$wiloIntro.brief === 'enabled' ? 'Jeda ringkasan' : 'Lanjutkan ringkasan'}
+		</button>
+	{/if}
+{/snippet}
+
 {#snippet renderChatActions()}
-	{#if !tabbed}{@render renderTemporaryChatToggle()}{/if}
+	{#if tabbed}
+		{@render renderWiloBriefToggle()}
+	{:else}
+		{@render renderTemporaryChatToggle()}
+	{/if}
 	{#if $user?.role === 'user' ? ($user?.permissions?.chat?.temporary ?? true) && !($user?.permissions?.chat?.temporary_enforced ?? false) : true}
 		{#if chat?.id && $temporaryChat}
 			<Tooltip content={$i18n.t(`Save Chat`)}>
@@ -212,6 +229,7 @@
 									{$isWilo ? 'Wilo' : title || chat?.chat?.title || $i18n.t('New Chat')}
 								</h1>
 							{/if}
+							{#if !tabbed}{@render renderWiloBriefToggle()}{/if}
 							{#if chat?.task_id}<TaskChip id={chat.task_id} />{/if}
 
 							{#if !$temporaryChat && ($user?.role === 'admin' || ($user?.permissions?.chat?.delete ?? true))}

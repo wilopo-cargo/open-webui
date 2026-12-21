@@ -35,7 +35,7 @@
 	import { getTools } from '$lib/apis/tools';
 	import { getSkills } from '$lib/apis/skills';
 	import { getFunctions } from '$lib/apis/functions';
-	import { getModelsDefaults } from '$lib/apis/configs';
+	import { getModelsDefaults, getWiloBriefGuidance, setWiloBriefGuidance } from '$lib/apis/configs';
 	import { getLanguages } from '$lib/i18n';
 	import {
 		getBaseModelTags,
@@ -171,6 +171,48 @@
 	let showAccessControlModal = false;
 
 	let loaded = false;
+
+	let savedWiloBriefGuidance = '';
+	let wiloBriefGuidance = '';
+	let wiloBriefGuidanceStatus:
+		| 'idle'
+		| 'loading'
+		| 'load-error'
+		| 'ready'
+		| 'saving'
+		| 'save-error'
+		| 'saved' = 'idle';
+
+	$: showWiloBriefGuidance =
+		loaded && edit && preset && !readOnly && !historical && model?.id === 'wilo' &&
+		$user?.role === 'admin';
+	$: wiloBriefGuidanceTooLong = /^.{2001}/su.test(wiloBriefGuidance.trim());
+	$: if (showWiloBriefGuidance && wiloBriefGuidanceStatus === 'idle') {
+		void loadWiloBriefGuidance();
+	}
+
+	const loadWiloBriefGuidance = async () => {
+		wiloBriefGuidanceStatus = 'loading';
+		try {
+			savedWiloBriefGuidance = wiloBriefGuidance = await getWiloBriefGuidance(localStorage.token);
+			wiloBriefGuidanceStatus = 'ready';
+		} catch {
+			wiloBriefGuidanceStatus = 'load-error';
+		}
+	};
+
+	const saveWiloBriefGuidance = async () => {
+		wiloBriefGuidanceStatus = 'saving';
+		try {
+			savedWiloBriefGuidance = wiloBriefGuidance = await setWiloBriefGuidance(
+				localStorage.token,
+				wiloBriefGuidance
+			);
+			wiloBriefGuidanceStatus = 'saved';
+		} catch {
+			wiloBriefGuidanceStatus = 'save-error';
+		}
+	};
 
 	// ///////////
 	// model
@@ -1736,6 +1778,83 @@
 									</fieldset>
 								</div>
 							</section>
+
+							{#if showWiloBriefGuidance}
+								<div class="my-4 space-y-2 border-t border-base-100 px-1 pt-3 dark:border-base-850">
+									<label
+										for={`${formId}-brief-guidance`}
+										class="block text-xs font-medium text-base-900 dark:text-base-100"
+									>
+										{$i18n.t('Morning Brief guidance')}
+									</label>
+									<p
+										id={`${formId}-brief-guidance-description`}
+										class="text-xs text-base-600 dark:text-base-400"
+									>
+										{$i18n.t(
+											'Edit the guidance for first and scheduled Morning Briefs. Wilo will not act on its suggestions. To restore the default, clear the field and click Save guidance.'
+										)}
+									</p>
+									{#if wiloBriefGuidanceStatus === 'idle' || wiloBriefGuidanceStatus === 'loading'}
+										<p class="text-xs text-base-600 dark:text-base-400" role="status">
+											{$i18n.t('Loading guidance...')}
+										</p>
+									{:else if wiloBriefGuidanceStatus === 'load-error'}
+										<p class="text-xs text-red-600 dark:text-red-400" role="alert">
+											{$i18n.t('Could not load guidance.')}
+										</p>
+										<button
+											type="button"
+											class="rounded-md px-2 py-1 text-xs text-base-600 hover:text-base-900 dark:text-base-400 dark:hover:text-base-100"
+											on:click={loadWiloBriefGuidance}
+										>
+											{$i18n.t('Retry')}
+										</button>
+									{:else}
+										<textarea
+											id={`${formId}-brief-guidance`}
+											aria-describedby={`${formId}-brief-guidance-description`}
+											class="block min-h-24 w-full resize-y overflow-y-auto rounded-lg bg-base-50 px-3 py-2 text-[0.8125rem] leading-5 text-base-900 focus-visible:ring-2 focus-visible:ring-base-500 dark:bg-base-850 dark:text-base-100"
+											rows={4}
+											autocomplete="off"
+											disabled={wiloBriefGuidanceStatus === 'saving'}
+											bind:value={wiloBriefGuidance}
+											on:input={() => (wiloBriefGuidanceStatus = 'ready')}
+										></textarea>
+										{#if wiloBriefGuidanceTooLong}
+											<p class="text-xs text-red-600 dark:text-red-400" role="alert">
+												{$i18n.t('Use 2,000 characters or fewer.')}
+											</p>
+										{:else if wiloBriefGuidanceStatus === 'save-error'}
+											<p class="text-xs text-red-600 dark:text-red-400" role="alert">
+												{$i18n.t('Could not save guidance. Try again.')}
+											</p>
+										{/if}
+										<div class="flex flex-wrap items-center gap-2">
+											<button
+												type="button"
+												class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
+												disabled={wiloBriefGuidanceStatus === 'saving' ||
+													wiloBriefGuidanceTooLong ||
+													wiloBriefGuidance === savedWiloBriefGuidance}
+												on:click={saveWiloBriefGuidance}
+											>
+												{$i18n.t('Save guidance')}
+												{#if wiloBriefGuidanceStatus === 'saving'}
+													<Spinner className="size-3" />
+												{/if}
+											</button>
+											<p class="text-xs text-base-600 dark:text-base-400" role="status">
+												{wiloBriefGuidanceStatus === 'saved'
+													? $i18n.t('Guidance saved.')
+													: wiloBriefGuidanceStatus === 'saving'
+														? $i18n.t('Saving guidance...')
+														: ''}
+											</p>
+										</div>
+									{/if}
+								</div>
+							{/if}
 
 							<fieldset disabled={readOnly} class="min-w-0">
 								<section class="mt-0.5">

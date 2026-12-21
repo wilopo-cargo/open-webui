@@ -1,0 +1,515 @@
+"""Private Wilo onboarding and morning delivery."""
+
+import asyncio
+import logging
+import re
+from collections import Counter
+from datetime import datetime, timedelta
+from time import time_ns
+from urllib.parse import urlsplit
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
+import httpx2
+from fastapi import HTTPException
+from sqlalchemy import select, text
+from open_webui.internal.db import get_async_db
+from open_webui.models.chat_messages import ChatMessages
+from open_webui.models.chats import WILO_MODEL_ID, Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
+from open_webui.runs import has_active_runs
+
+from open_webui.env import ENABLE_TOOL_SERVERS
+from open_webui.models.config import Config
+from open_webui.utils.access_control import has_connection_access
+from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.mcp.client import MCPClient
+
+log = logging.getLogger(__name__)
+WIB = ZoneInfo('Asia/Jakarta')
+NS = 1_000_000_000
+
+
+def wilo_intro(name: str | None) -> str:
+    # The chat renders Markdown; keep punctuation in profile names as literal text.
+    name = re.sub(r'[^\w -]|_', lambda match: f'&#{ord(match[0])};', ' '.join((name or '').split())[:80].rstrip())
+    greeting = f'Halo {name}' if name else 'Halo'
+    return (
+        f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum jadwal dan email '
+        'yang perlu kamu perhatikan dari aplikasi yang terhubung. Kamu juga bisa langsung bertanya di sini.'
+    )
+
+
+def next_wilo_brief_ns(now_ns: int) -> int:
+    now = datetime.fromtimestamp(now_ns // NS, WIB)
+    slot = now.replace(hour=7, minute=30, second=0)
+    if slot <= now:
+        slot += timedelta(days=1)
+    if slot.weekday() == 6:
+        slot += timedelta(days=1)
+    return int(slot.timestamp()) * NS
+
+
+def brief_state(due):
+    return 'new' if due is None else 'enabled' if due > 0 else 'paused'
+
+
+async def reload_wilo_chat(user_id, chat_id, message_id):
+    from open_webui.socket.main import sio
+
+    try:
+        await sio.emit(
+            'events',
+            {'chat_id': chat_id, 'message_id': message_id, 'data': {'type': 'chat:reload'}},
+            room=f'user:{user_id}',
+        )
+    except Exception:
+        log.warning('Wilo chat notification failed')
+
+
+GOOGLE_TOOLS = {
+    'gmail': ('https://gmailmcp.googleapis.com/mcp/v1self', 'search_threads', 'gmail.readonly'),
+    'googlecalendar': ('https://calendarmcp.googleapis.com/mcp/v1self', 'list_events', 'calendar.events.readonly'),
+}
+_GMAIL_APPROVAL_URL = 'https://gmailmcp.googleapis.com/mcp/v1'
+_GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
+_SCOPE_PREFIX = 'https://www.googleapis.com/auth/'
+_USERINFO = 'https://openidconnect.googleapis.com/v1/userinfo'
+
+
+def _read_only_scopes(scope, toolkit):
+    if not isinstance(scope, str):
+        return False
+    names = {part.removeprefix(_SCOPE_PREFIX) for part in scope.replace(',', ' ').split()}
+    if 'email' in names:
+        names.remove('email')
+        names.add('userinfo.email')
+    return names == {'openid', 'userinfo.email', GOOGLE_TOOLS[toolkit][2]}
+
+
+async def _eligible_servers(user, model):
+    tool_ids = ((model.get('info') or {}).get('meta') or {}).get('toolIds')
+    if not ENABLE_TOOL_SERVERS or not isinstance(tool_ids, list):
+        return {}
+    connections = [c for c in (await Config.get('tool_server.connections', []) or []) if c.get('type') == 'mcp']
+    id_counts = Counter((c.get('info') or {}).get('id') for c in connections)
+    matches = {name: [] for name in GOOGLE_TOOLS}
+    for connection in connections:
+        info = connection.get('info') or {}
+        config = connection.get('config') or {}
+        server_id = info.get('id')
+        if (
+            not isinstance(server_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', server_id)
+            or id_counts[server_id] != 1 or f'server:mcp:{server_id}' not in tool_ids
+            or config.get('enable') is not True or connection.get('auth_type') != 'oauth_2.1_static'
+        ):
+            continue
+        for toolkit, (url, tool, _) in GOOGLE_TOOLS.items():
+            if connection.get('url') != url:
+                continue
+            filters = config.get('function_name_filter_list', '')
+            if isinstance(filters, str):
+                filters = [value.strip() for value in filters.split(',') if value.strip()]
+            scope = info.get('oauth_scope') or config.get('oauth_scope')
+            if filters == [tool] and _read_only_scopes(scope, toolkit) and await has_connection_access(user, connection):
+                matches[toolkit].append(connection)
+    return {toolkit: eligible[0] for toolkit, eligible in matches.items() if len(eligible) == 1}
+
+
+async def _google_client(request, toolkit, connection):
+    client_id = f'mcp:{connection["info"]["id"]}'
+    manager = request.app.state.oauth_client_manager
+    info = await manager.get_client_info(client_id)
+    base = await Config.get('webui.url')
+    if not base:
+        return None
+    base_url = urlsplit(base)
+    loopback = base_url.scheme == 'http' and base_url.hostname in ('127.0.0.1', 'localhost', '::1')
+    if (
+        not base_url.hostname
+        or base_url.username is not None
+        or re.search(r'[\s\\?#]', base)
+        or not (base_url.scheme == 'https' or loopback)
+    ):
+        return None
+    callback = f'{base.rstrip("/")}/oauth/clients/{client_id}/callback'
+    metadata = info.server_metadata if info else None
+    if (
+        metadata and str(metadata.authorization_endpoint) == _GOOGLE_AUTH
+        and str(metadata.token_endpoint) == 'https://oauth2.googleapis.com/token'
+        and _read_only_scopes(info.scope, toolkit)
+        and info.redirect_uris and str(info.redirect_uris[0]) == callback
+    ):
+        return client_id
+    return None
+
+
+async def _resolve_google_grant(request, user, toolkit, connection):
+    try:
+        client_id = await _google_client(request, toolkit, connection)
+        if not client_id:
+            return None
+        manager = request.app.state.oauth_client_manager
+        token = await manager.get_oauth_token(user.id, client_id)
+        if token is None:
+            from open_webui.models.oauth_sessions import OAuthSessions
+
+            if await OAuthSessions.get_session_by_provider_and_user_id(client_id, user.id):
+                return {'failed': True}
+            return {'client_id': client_id, 'action': 'connect'}
+        action = {'client_id': client_id, 'action': 'reconnect'}
+        access = token.get('access_token')
+        if not access or not token.get('refresh_token') or not _read_only_scopes(token.get('scope'), toolkit):
+            return action
+        async with httpx.AsyncClient(follow_redirects=False, timeout=8, trust_env=False) as client:
+            response = await client.get(_USERINFO, headers={'Authorization': f'Bearer {access}'})
+            if response.status_code == 401:
+                return action
+            response.raise_for_status()
+            identity = response.json()
+        email = identity.get('email')
+        if (
+            identity.get('email_verified') is not True
+            or not isinstance(email, str)
+            or not re.fullmatch(r'[^@\s]+@[^@\s]+', email)
+        ):
+            return {'failed': True}
+        return {'access_token': access, 'client_id': client_id} if email.casefold() == user.email.casefold() else action
+    except Exception:
+        log.warning('Wilo Google connection status unavailable: %s', toolkit)
+        return {'failed': True}
+
+
+async def wilo_connections(request, user, model) -> dict:
+    servers = await _eligible_servers(user, model)
+    results = await asyncio.gather(
+        *(_resolve_google_grant(request, user, toolkit, connection) for toolkit, connection in servers.items())
+    )
+    return {toolkit: result for toolkit, result in zip(servers, results) if result is not None}
+
+
+def _google_mcp_http_client(headers=None, auth=None):
+    async def reject_redirect(response):
+        # The MCP SDK can follow same-origin redirects itself.
+        if 300 <= response.status_code < 400:
+            raise ValueError('Wilo Google MCP redirects are not allowed')
+
+    return httpx2.AsyncClient(
+        headers=headers,
+        auth=auth,
+        verify=True,
+        follow_redirects=False,
+        trust_env=False,
+        timeout=10,
+        event_hooks={'response': [reject_redirect]},
+    )
+
+
+async def connect_wilo_gmail_chat(request, user, model, chat_id, connection, event_caller):
+    """Use Google's approval endpoint only for the owner's interactive Gmail search."""
+    fallback_url, tool, _ = GOOGLE_TOOLS['gmail']
+    if (
+        not event_caller
+        or model.get('id') != WILO_MODEL_ID
+        or connection.get('url') != fallback_url
+        or chat_id != _wilo_chat_id(user.id)
+    ):
+        return None
+    if not is_owner_wilo_chat(await Chats.get_chat_by_id_and_user_id(chat_id, user.id), user.id):
+        return None
+    gmail = (await _eligible_servers(user, model)).get('gmail')
+    if gmail is None or gmail['info']['id'] != (connection.get('info') or {}).get('id'):
+        return None
+
+    source = (await _resolve_google_grant(request, user, 'gmail', gmail)) or {}
+    if source.get('action'):
+        raise HTTPException(401, 'Connect Gmail with your work account.')
+    if 'access_token' not in source:
+        raise HTTPException(502, 'Could not verify the Gmail connection.')
+
+    client = MCPClient(event_caller=event_caller, server_name='Gmail')
+    try:
+        # The SDK handles Google's stateless input requests via the existing elicitation callback;
+        # only the user response goes back to Google, never through the model.
+        async with asyncio.timeout(15):
+            await client.connect(
+                _GMAIL_APPROVAL_URL,
+                headers={'Authorization': f'Bearer {source["access_token"]}'},
+                httpx_client_factory=_google_mcp_http_client,
+            )
+            specs = [spec for spec in await client.list_tool_specs() if spec['name'] == tool]
+        if len(specs) != 1:
+            raise HTTPException(502, 'Gmail search is unavailable.')
+        client.tool_definitions = {tool: client.tool_definitions[tool]}
+        return client, specs
+    except BaseException:
+        await client.disconnect()
+        raise
+
+
+async def _read(source, toolkit, arguments, *, event_caller=None):
+    url, tool, _ = GOOGLE_TOOLS[toolkit]
+    interactive = toolkit == 'gmail' and event_caller is not None
+    client = MCPClient(event_caller=event_caller, server_name='Gmail') if interactive else MCPClient()
+    try:
+        async with asyncio.timeout(150 if interactive else 15):
+            await client.connect(
+                _GMAIL_APPROVAL_URL if interactive else url,
+                headers={'Authorization': f'Bearer {source["access_token"]}'},
+                httpx_client_factory=_google_mcp_http_client,
+            )
+            result = await client.call_tool_raw(tool, arguments)
+        if result.get('isError') or result.get('is_error'):
+            raise ValueError
+        data = result.get('structuredContent')
+        if data is None:
+            content = result.get('content')
+            if not isinstance(content, list) or len(content) != 1 or content[0].get('type') != 'text':
+                raise ValueError
+            data = JSONCodec.loads(content[0]['text'])
+        if not isinstance(data, dict) or data.get('error'):
+            raise ValueError
+        return data
+    except Exception:
+        # Do not expose the OAuth token, RPC arguments or returned preview data.
+        raise ValueError('Wilo Google read failed') from None
+    finally:
+        await client.disconnect()
+
+
+async def interactive_connections(request, user, model):
+    try:
+        return await asyncio.wait_for(wilo_connections(request, user, model), timeout=5)
+    except Exception:
+        log.warning('Wilo status check failed')
+        return {}
+
+
+async def wilo_actions(request, user, model, *, queue_first: bool):
+    sources = await interactive_connections(request, user, model)
+    if queue_first and (toolkits := [name for name, source in sources.items() if 'access_token' in source]):
+        await _queue_first_brief(user.id, toolkits)
+    return [{'toolkit': name, 'action': action} for name in GOOGLE_TOOLS if (action := sources.get(name, {}).get('action'))]
+
+
+async def _queue_first_brief(owner: str, toolkits: list[str]) -> None:
+    chat_id = _wilo_chat_id(owner)
+    async with Chats._chat_transaction(chat_id) as (_, chat):
+        if not is_owner_wilo_chat(chat, owner):
+            return
+        now_ns = time_ns()
+        if (
+            not chat.meta.get('wilo_first_brief_pending')
+            or 'wilo_first_regular_at' in chat.meta
+            or 'wilo_claim_id' in chat.meta
+            or (chat.wilo_next_brief_at or 0) <= now_ns
+        ):
+            return
+        # Use the normal worker and lease; restore this exact slot after the one-off run.
+        chat.meta = {
+            **chat.meta,
+            'wilo_first_regular_at': chat.wilo_next_brief_at,
+            'wilo_first_toolkits': toolkits,
+        }
+        chat.wilo_next_brief_at = now_ns
+        intro_id = chat.meta.get('wilo_intro_id')
+    if intro_id:
+        await reload_wilo_chat(owner, chat_id, intro_id)
+
+
+async def wilo_link(request, user, source, chat_id):
+    manager = request.app.state.oauth_client_manager
+    response = await manager.handle_authorize(request, source['client_id'], user.id, return_to=f'/c/{chat_id}')
+    url = response.headers.get('location', '')
+    if not url.startswith(_GOOGLE_AUTH + '?') or re.search(r'[\s\\#]', url):
+        raise ValueError
+    return url
+
+
+def _morning(now):
+    return now.weekday() != 6 and (7, 30) <= (now.hour, now.minute) < (12, 0)
+
+
+def _advance(chat, now_ns, *, first_done=False):
+    meta = {**(chat.meta or {})}
+    regular_slot = meta.pop('wilo_first_regular_at', None)
+    meta.pop('wilo_first_toolkits', None)
+    meta.pop('wilo_claim_id', None)
+    meta.pop('wilo_claim_date', None)
+    if first_done:
+        meta.pop('wilo_first_brief_pending', None)
+    chat.meta = meta
+    chat.wilo_next_brief_at = regular_slot if regular_slot is not None else next_wilo_brief_ns(now_ns)
+
+
+async def claim_due_wilo_briefs(now_ns: int, limit: int = 10) -> list[tuple[str, str]]:
+    now = datetime.fromtimestamp(now_ns // NS, WIB)
+    due = Chat.wilo_next_brief_at
+    stmt = select(Chat).where(due > 0, due <= now_ns).order_by(due).limit(limit)
+    claimed = []
+    async with get_async_db() as db:
+        if db.bind.dialect.name == 'sqlite':
+            if not await db.scalar(stmt.with_only_columns(Chat.id).limit(1)):
+                return []
+            await db.rollback()
+            await db.execute(text('BEGIN IMMEDIATE'))
+        else:
+            stmt = stmt.with_for_update(skip_locked=True)
+        for chat in (await db.scalars(stmt)).all():
+            if not is_owner_wilo_chat(chat, chat.user_id) or (
+                'wilo_first_regular_at' not in chat.meta and not _morning(now)
+            ):
+                _advance(chat, now_ns)
+                continue
+            claim = str(uuid4())
+            chat.meta = {**chat.meta, 'wilo_claim_id': claim, 'wilo_claim_date': now.date().isoformat()}
+            chat.wilo_next_brief_at = now_ns + 300 * NS
+            claimed.append((chat.id, claim))
+        await db.commit()
+    return claimed
+
+
+def _live(chat, owner, claim, now_ns):
+    now = datetime.fromtimestamp(now_ns // NS, WIB)
+    return (
+        is_owner_wilo_chat(chat, owner)
+        and chat.meta.get('wilo_claim_id') == claim
+        and chat.meta.get('wilo_claim_date') == now.date().isoformat()
+        and (chat.wilo_next_brief_at or 0) > now_ns
+        and ('wilo_first_regular_at' in chat.meta or _morning(now))
+    )
+
+
+async def _idle_leaf(db, chat):
+    if chat.id in await ChatMessages.get_in_progress_chats([chat.id], db=db):
+        return False
+    leaf = await Chats.wilo_leaf(db, chat)
+    if leaf and (leaf['role'] == 'user' or leaf.get('done') is False):
+        return False
+    return leaf
+
+
+async def _owner_model(request, owner):
+    from open_webui.models.auths import Auths
+    from open_webui.models.users import Users
+    from open_webui.utils.auth import VERIFIED_USER_ROLES
+    from open_webui.utils.models import get_available_wilo_model
+
+    user = await Users.get_user_by_id(owner)
+    if not user or user.role not in VERIFIED_USER_ROLES:
+        return None, None
+    auth = await Auths.get_auth_by_id(owner)
+    if not auth or not auth.active:
+        return None, None
+    return user, await get_available_wilo_model(request, user)
+
+
+async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
+    from open_webui.utils.automations import _build_request
+    from open_webui.utils.wilo_summary import summarize
+
+    request = _build_request(app)
+    if await has_active_runs(app.state.redis, chat_id):
+        return
+    async with get_async_db() as db:
+        chat = await db.get(Chat, chat_id)
+        if not chat or not _live(chat, chat.user_id, claim_id, time_ns()):
+            return
+        owner = chat.user_id
+        first_toolkits = chat.meta.get('wilo_first_toolkits')
+        intro_id = chat.meta.get('wilo_intro_id')
+        original = await _idle_leaf(db, chat)
+        if original is False:
+            return
+        parent_id = original and original['id']
+    defer = False
+
+    async def still_allowed():
+        nonlocal defer
+        current, preset = await _owner_model(request, owner)
+        if not preset or current.email != user.email or preset.get('info') != model.get('info'):
+            return False
+        grants = await _eligible_servers(current, preset)
+        if grants != initial_grants:
+            return False
+        # Disconnect or reauthorization supersedes even a token that Google still accepts.
+        manager = request.app.state.oauth_client_manager
+        for toolkit, source in sources.items():
+            if 'access_token' not in source:
+                continue
+            token = await manager.get_oauth_token(owner, source['client_id'])
+            if (
+                not token
+                or token.get('access_token') != source['access_token']
+                or not _read_only_scopes(token.get('scope'), toolkit)
+            ):
+                return False
+        if await has_active_runs(app.state.redis, chat_id):
+            defer = True
+            return False
+        async with get_async_db() as db:
+            row = await db.get(Chat, chat_id)
+            if not _live(row, owner, claim_id, time_ns()):
+                return False
+            leaf = await _idle_leaf(db, row)
+            defer = leaf is False or (leaf and leaf['id']) != parent_id
+            return not defer
+
+    content = None
+    declined = False
+    try:
+        async with asyncio.timeout(240 if first_toolkits else 120):
+            user, model = await _owner_model(request, owner)
+            if model:
+                initial_grants = await _eligible_servers(user, model)
+                sources = await wilo_connections(request, user, model)
+                if first_toolkits is not None:
+                    sources = {name: source for name, source in sources.items() if name in first_toolkits}
+                if any('access_token' in source for source in sources.values()) and await still_allowed():
+                    event_caller = None
+                    if intro_id and 'gmail' in (first_toolkits or ()) and 'access_token' in sources.get('gmail', {}):
+                        from open_webui.socket.main import get_event_call, get_user_chat_session_id
+
+                        if session_id := await get_user_chat_session_id(owner, chat_id):
+                            call = await get_event_call({
+                                'user_id': owner, 'chat_id': chat_id, 'message_id': intro_id, 'session_id': session_id,
+                            })
+
+                            async def approve(event):
+                                nonlocal declined
+                                if not await still_allowed():
+                                    return {'action': 'cancel'}
+                                answer = await call(event)
+                                if not isinstance(answer, dict) or not await still_allowed():
+                                    return {'action': 'cancel'}
+                                choice = answer.get('content')
+                                declined = declined or answer.get('action') == 'decline' or (
+                                    answer.get('action') == 'accept'
+                                    and isinstance(choice, dict)
+                                    and choice.get('approval_choice') == 'DENY_ONCE'
+                                )
+                                return answer
+
+                            event_caller = approve
+                    now = datetime.fromtimestamp(time_ns() // NS, WIB)
+                    content = await summarize(request, user, chat_id, sources, now, still_allowed, gmail_event_caller=event_caller)
+                    if content and not await still_allowed():
+                        content = None
+    except Exception:
+        log.warning('Wilo brief generation failed')
+        content = None
+    if defer:
+        return
+    message_id = None
+    async with Chats._chat_transaction(chat_id) as (db, chat):
+        now_ns = time_ns()
+        if not _live(chat, owner, claim_id, now_ns):
+            return
+        if content:
+            leaf = await _idle_leaf(db, chat)
+            if leaf is False or (leaf and leaf['id']) != parent_id:
+                return
+            message_id = await Chats.append_wilo_message(db, chat, leaf, content, now_ns // NS)
+        _advance(chat, now_ns, first_done=message_id is not None or declined)
+    if message_id or (first_toolkits and intro_id):
+        await reload_wilo_chat(owner, chat_id, message_id or intro_id)
