@@ -148,7 +148,7 @@ from open_webui.events import (
 from open_webui.internal.db import engine, get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.channels import Channels
-from open_webui.models.chats import ChatForm, Chats
+from open_webui.models.chats import WILO_MODEL_ID, ChatForm, Chats, get_wilo_preset, is_owner_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
 from open_webui.models.messages import Messages
@@ -283,6 +283,7 @@ from open_webui.utils.models import (
     check_model_access,
     get_all_base_models,
     get_all_models,
+    get_available_wilo_model,
     get_filtered_models,
 )
 from open_webui.routers.openai import get_tether_model, get_tether_models
@@ -895,6 +896,7 @@ async def get_models(
         await get_tether_models.cache.clear()
     known = {model['id'] for model in models}
     models.extend(model for model in (await get_tether_models(user)).values() if model['id'] not in known)
+    models = [model for model in models if model['id'] != WILO_MODEL_ID]
 
     for model in models:
         info = model.get('info') if isinstance(model.get('info'), dict) else {}
@@ -1110,10 +1112,20 @@ async def chat_completion(
             except ValidationError as e:
                 raise HTTPException(400, 'Invalid features.goal') from e
 
-    if not request.app.state.MODELS:
+    chat_id = form_data.get('chat_id') or ''
+    if not isinstance(chat_id, str):
+        raise HTTPException(400, 'Invalid chat ID.')
+    existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    wilo = is_owner_wilo_chat(existing_chat, user.id)
+    model_id = form_data.get('model')
+    if wilo:
+        form_data['model'] = model_id = WILO_MODEL_ID
+    elif model_id == WILO_MODEL_ID:
+        raise HTTPException(404, 'Model not found')
+
+    if not request.app.state.MODELS or (wilo and WILO_MODEL_ID not in request.app.state.MODELS):
         await get_all_models(request, user=user)
 
-    model_id = form_data.get('model', None)
     set_audit_model(model_id)
     tasks = form_data.pop('background_tasks', None)
     normalize_machine_id(form_data)
@@ -1173,7 +1185,9 @@ async def chat_completion(
         fallback_model = None
         missing_base_model = False
         tether_model = None
-        model = agent_model or models.get(model_id)
+        model = get_wilo_preset(models) if wilo else agent_model or models.get(model_id)
+        if wilo and model is None:
+            raise HTTPException(404, 'Model not found')
         if model is None:
             # The user's own connection, reached through their Tether.
             tether_model = await get_tether_model(request, user, model_id)
@@ -1182,16 +1196,20 @@ async def chat_completion(
             model = tether_model
         if tether_model is None:
             model_info = await Models.get_model_by_id(model_id)
+            if wilo and (
+                not model_info or not model_info.is_active or model_info.base_model_id != model['info']['base_model_id']
+            ):
+                raise HTTPException(404, 'Model not found')
             missing_base_model = bool(
                 model_info and model_info.base_model_id and model_info.base_model_id not in models
             )
 
-            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK:
+            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK and not wilo:
                 fallback_model_id = next(
                     (
                         model_id.strip()
                         for model_id in ((await Config.get('ui.default_models')) or '').split(',')
-                        if model_id.strip()
+                        if model_id.strip() not in ('', WILO_MODEL_ID)
                     ),
                     None,
                 )
@@ -1227,13 +1245,22 @@ async def chat_completion(
         )
         model_info_params.pop('model_controls', None)
         request_params = {key: value for key, value in (form_data.get('params') or {}).items() if value is not None}
+        if wilo:
+            for overrides in (form_data, request_params, request_params.get('custom_params'), form_data.get('options')):
+                if isinstance(overrides, dict):
+                    for key in ('model_controls', 'reasoning_effort', 'reasoningEffort', 'reasoning', 'thinking'):
+                        overrides.pop(key, None)
+                    if isinstance(output_config := overrides.get('output_config'), dict) and 'effort' in output_config:
+                        output_config.pop('effort')
+                        if not output_config:
+                            overrides.pop('output_config')
         model_controls = request_params.pop('model_controls', {})
         if not isinstance(model_controls, dict):
             raise HTTPException(400, 'Model control options must be keyed by model.')
         model_controls = {} if form_data.get('automation_id') else model_controls
         if missing_base_model and model_controls.get(model_id):
             raise HTTPException(400, 'Model control options cannot be applied to the fallback model.')
-        if model_info_params or request_params:
+        if wilo or model_info_params or request_params:
             form_data['params'] = merge_model_params(model_info_params, request_params)
 
         # Check base model existence for custom models
@@ -1289,16 +1316,24 @@ async def chat_completion(
             # Single-model fallback
             message_ids = [{'model_id': model_id, 'message_id': form_data.pop('id', None)}]
 
+        if wilo:
+            if len(message_ids) != 1:
+                raise HTTPException(400, 'Wilo requires one model')
+            message_ids[0]['model_id'] = WILO_MODEL_ID
+        elif any(assistant_message.get('model_id') == WILO_MODEL_ID for assistant_message in message_ids):
+            raise HTTPException(404, 'Model not found')
+
         if goal is not None and len(message_ids) != 1:
             raise HTTPException(400, 'Goal mode requires one model')
 
         user_message = form_data.pop('user_message', None) or form_data.pop('parent_message', None)
+        if wilo and user_message:
+            user_message['models'] = [WILO_MODEL_ID]
         if any(str(assistant_message.get('model_id', '')).startswith('agent:') for assistant_message in message_ids):
             if agent_model is None or len(message_ids) != 1 or message_ids[0]['model_id'] != model_id:
                 raise HTTPException(400, 'Use one agent at a time in a conversation')
-        chat_id = form_data.pop('chat_id', None) or ''
+        form_data.pop('chat_id', None)
         chat_variables = form_data.pop('chat_variables', None)
-        existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
         # Also when the user answers or writes in the sub-agent's own chat.
         request.state.subagent = bool(existing_chat and (existing_chat.meta or {}).get('type') == 'subagent')
         if existing_chat and existing_chat.user_id != user.id:
@@ -2093,6 +2128,8 @@ async def count_message_tokens(
     form_data: dict,
     user=Depends(get_verified_user),
 ):
+    if form_data.get('model') == WILO_MODEL_ID:
+        raise HTTPException(404, 'Model not found')
     return {'input_tokens': await openai.count_anthropic_tokens(request, form_data, user)}
 
 
@@ -2181,6 +2218,8 @@ async def generate_messages(
     Anthropic's x-api-key header (via middleware translation).
     """
     requested_model = form_data.get('model', '')
+    if requested_model == WILO_MODEL_ID:
+        raise HTTPException(404, 'Model not found')
     set_audit_model(requested_model)
     input_tokens = None
     try:
@@ -2440,10 +2479,12 @@ async def get_app_config(request: Request):
                     raise
 
     group_defaults = None
+    wilo_available = False
     if user is not None and user.role in ('admin', 'user'):
         group_defaults, _ = resolve_group_default_models(
             await Groups.get_groups_by_member_id(user.id, include_inherited=True)
         )
+        wilo_available = await get_available_wilo_model(request, user) is not None
 
     onboarding = False
     if user is None:
@@ -2592,6 +2633,7 @@ async def get_app_config(request: Request):
                     'enable_calendar_publishing': config.get('calendar.publishing.enable'),
                     'enable_calendar_caldav': config.get('calendar.caldav.enable'),
                     'enable_automations': config.get('automations.enable'),
+                    'wilo_available': wilo_available,
                     'enable_automation_webhooks': config.get('automations.webhooks.enable'),
                     'enable_notes': config.get('notes.enable'),
                     'enable_comments': config.get('comments.enable'),

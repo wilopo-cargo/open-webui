@@ -34,6 +34,10 @@
 	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import ChatParticipants from '$lib/components/common/ChatParticipants.svelte';
 	import TaskChip from '$lib/components/tasks/TaskChip.svelte';
+	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
+	import { getChatContext } from './context';
+
+	const { isWilo } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 
@@ -198,13 +202,14 @@
 				>
 					{#if chat?.id}
 						<div class="flex max-w-full min-w-0 items-center gap-2 me-2">
+							{#if $isWilo}<WiloIcon />{/if}
 							{#if tabTitleEditor && !tabbed}
 								{@render tabTitleEditor()}
 							{:else}
 								<h1
 									class="min-w-0 truncate md:py-1 text-start text-[0.9375rem] font-normal text-base-700 dark:text-base-300"
 								>
-									{title || chat?.chat?.title || $i18n.t('New Chat')}
+									{$isWilo ? 'Wilo' : title || chat?.chat?.title || $i18n.t('New Chat')}
 								</h1>
 							{/if}
 							{#if chat?.task_id}<TaskChip id={chat.task_id} />{/if}

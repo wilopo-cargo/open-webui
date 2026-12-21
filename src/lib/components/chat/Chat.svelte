@@ -19,7 +19,7 @@
 	import { goto, beforeNavigate, afterNavigate } from '$app/navigation';
 	import { page } from '$app/stores';
 
-	import { get, writable, type Unsubscriber, type Writable } from 'svelte/store';
+	import { derived, get, writable, type Unsubscriber, type Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
 	import { WEBUI_BASE_URL } from '$lib/constants';
 	import { getModels } from '$lib/apis';
@@ -239,9 +239,25 @@
 	const selectedMachineId = tabbed ? writable(get(_selectedMachineId)) : _selectedMachineId;
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
+	// The authenticated chat response carries Wilo independently of the selectable catalog.
+	const wiloChat = writable<{ id: string; model: Model | null } | null>(null);
+	const activeWiloChat = derived([chatId, wiloChat], ([id, wilo]) =>
+		wilo?.id === id ? wilo : null
+	);
+	const chatModels = derived([models, activeWiloChat], ([available, wilo]) =>
+		wilo ? (wilo.model ? [wilo.model] : []) : available
+	);
+	const setWiloChat = (
+		chat: { id: string; meta?: { wilo?: boolean }; wilo_model?: Model | null } | null
+	) =>
+		wiloChat.set(
+			chat?.meta?.wilo === true ? { id: chat.id, model: chat.wilo_model ?? null } : null
+		);
+	$: fixedModelName = $activeWiloChat ? ($activeWiloChat.model?.name ?? 'Wilo') : '';
 	setChatContext({
 		chatId,
-		models,
+		models: { ...models, subscribe: chatModels.subscribe },
+		isWilo: derived(activeWiloChat, Boolean),
 		temporary: temporaryChat,
 		audioQueue,
 		submitPrompt: (prompt) => submitHandler(prompt),
@@ -386,7 +402,7 @@
 		: ($selectedFolder as { meta?: { background_image_url?: string } } | null)?.meta
 				?.background_image_url ||
 			atSelectedModel?.info?.meta?.background_image_url ||
-			($models ?? []).find((model) => model.id === selectedModels[selectedModelIdx])?.info?.meta
+			($chatModels ?? []).find((model) => model.id === selectedModels[selectedModelIdx])?.info?.meta
 				?.background_image_url ||
 			($settings?.backgroundImageUrl ?? $config?.license_metadata?.background_image_url);
 
@@ -425,6 +441,7 @@
 
 		if (
 			chatIdProp === '' &&
+			!$activeWiloChat &&
 			($models ?? []).length > 0 &&
 			!selectedModels?.some((modelId) => modelId) &&
 			!modelSearchParam
@@ -486,7 +503,7 @@
 	$: contextThreshold = contextCompactionEnabled
 		? (getContextThreshold(
 				atSelectedModel?.id ?? selectedModels.find((id) => id),
-				$models ?? [],
+				$chatModels ?? [],
 				params
 			) ??
 			serverContextUsage?.threshold ??
@@ -494,7 +511,7 @@
 		: null;
 	$: contextWindow = getContextWindow(
 		atSelectedModel?.id ?? selectedModels.find((id) => id),
-		$models ?? []
+		$chatModels ?? []
 	);
 	$: contextUsage =
 		getContextUsage(history, $settings?.system ?? '', contextThreshold, contextWindow) ??
@@ -700,7 +717,8 @@
 		const allModelsSupportWebSearch =
 			currentModels.filter(
 				(model) =>
-					($models ?? []).find((m) => m.id === model)?.info?.meta?.capabilities?.web_search ?? true
+					($chatModels ?? []).find((m) => m.id === model)?.info?.meta?.capabilities?.web_search ??
+					true
 			).length === currentModels.length;
 
 		webSearchActive = Boolean(
@@ -1269,7 +1287,15 @@
 	};
 	onDestroy(() => chatLoadController.abort());
 	const cacheOpenChat = () => {
-		if (loading || generating || runIds?.length || $temporaryChat || chat?.id !== $chatId) return;
+		if (
+			loading ||
+			generating ||
+			runIds?.length ||
+			$temporaryChat ||
+			$activeWiloChat ||
+			chat?.id !== $chatId
+		)
+			return;
 		cacheChat({
 			...chat,
 			variables: chatVariables,
@@ -1357,6 +1383,7 @@
 		loading = true;
 		loadedChatIdProp = '';
 		chat = null;
+		setWiloChat(null);
 		runIds = null;
 		chatTodos = [];
 		serverContextUsage = null;
@@ -1383,6 +1410,8 @@
 		await chatTitle.set('');
 		if (embeddedDraft) {
 			({ selectedModels, params, history, chatFiles, prompt, files } = embeddedDraft);
+			// A side chat opened from Wilo uses the regular model defaults.
+			if (selectedModels.includes('wilo')) selectedModels = normalizeSelectedModels(selectedModels);
 			branchPointMessageId = history.currentId;
 			await temporaryChat.set(isTemporaryEnforced() || embeddedDraft.temporary);
 		}
@@ -1429,6 +1458,7 @@
 		const selectedModelsString = JSON.stringify(selectedModels);
 		if (
 			tabbed ||
+			$activeWiloChat ||
 			selectedModels.length === 0 ||
 			(selectedModels.length === 1 && selectedModels[0] === '') ||
 			sessionStorage.selectedModels === selectedModelsString
@@ -1637,7 +1667,7 @@
 				return;
 
 			const currentModels: any[] = modelIds.map((id) =>
-				($models ?? []).find((model) => model.id === id)
+				($chatModels ?? []).find((model) => model.id === id)
 			);
 			if (!currentModels.length || currentModels.some((model) => !model)) return;
 			const supports = (feature: string) =>
@@ -2083,6 +2113,7 @@
 					return;
 				}
 				chat = fresh;
+				setWiloChat(fresh);
 				serverContextUsage = fresh.context_usage ?? null;
 				mergeChatMessages(fresh.chat.history, baseline);
 				await drainStreamQueues(id, false);
@@ -2090,6 +2121,7 @@
 				if ($chatId === id && joinedChatId === id && !signal.aborted) {
 					clearPresence();
 					chat = null;
+					setWiloChat(null);
 					history = { messages: {}, currentId: null };
 					if (!embedded) await goto('/');
 				}
@@ -3245,7 +3277,7 @@
 			context: () => {
 				const model =
 					selectedModelIds.length === 1
-						? ($models ?? []).find((model) => model.id === selectedModelIds[0])
+						? ($chatModels ?? []).find((model) => model.id === selectedModelIds[0])
 						: null;
 				const realtime = $config?.audio?.realtime;
 				return {
@@ -3407,7 +3439,7 @@
 		pendingUrlActions = null;
 	});
 	$: if (!$user && (bridge?.connected || bridge?.connecting)) bridge.end();
-	$: if (selectedModelIds && $models && $config) bridge?.syncModel();
+	$: if (selectedModelIds && $chatModels && $config) bridge?.syncModel();
 
 	const dispatchCallOverlayAudio = (message, final = false) => {
 		if (message.error || !$voiceCall || callMode !== 'current') {
@@ -3721,6 +3753,7 @@
 		if (input) files = [...input.files, ...files];
 		if (signal.aborted) return;
 		// Clear the previous chat first, so its id and history don't affect the new chat's defaults.
+		setWiloChat(null);
 		await chatId.set('');
 		if (!machineIdOf(destinationFolder?.data)) {
 			selectedMachineId.set(
@@ -3923,6 +3956,7 @@
 
 		if (loadedChat) {
 			chat = loadedChat;
+			setWiloChat(loadedChat);
 
 			const chatContent = chat.chat;
 			chatVariables = chat?.variables ?? {};
@@ -3934,10 +3968,15 @@
 					messageCount: Object.keys(chatContent?.history?.messages ?? {}).length
 				});
 
-				selectedModels =
-					(chatContent?.models ?? undefined) !== undefined
-						? chatContent.models
-						: [chatContent.models ?? ''];
+				if ($activeWiloChat) {
+					selectedModels = ['wilo'];
+					atSelectedModel = undefined;
+				} else {
+					selectedModels =
+						(chatContent?.models ?? undefined) !== undefined
+							? chatContent.models
+							: [chatContent.models ?? ''];
+				}
 				if ($machines === null) {
 					const servers = await getMachines(localStorage.token);
 					if (signal.aborted) return;
@@ -3971,7 +4010,7 @@
 				if (signal.aborted) return;
 
 				// An empty model list is not evidence that the chat's models are gone.
-				if (($models ?? []).length > 0) {
+				if (!$activeWiloChat && ($models ?? []).length > 0) {
 					selectedModels = selectedModels.filter(
 						(modelId) =>
 							modelId.startsWith('agent:') || ($models ?? []).map((m) => m.id).includes(modelId)
@@ -4154,6 +4193,7 @@
 			activeChatId: $chatId
 		});
 		chat = null;
+		setWiloChat(null);
 		if (!embedded) await goto('/');
 		else loading = false;
 		return false;
@@ -4500,7 +4540,7 @@
 
 			const responseMessages = [];
 			for (const [modelIdx, modelId] of selectedModels.entries()) {
-				const model = ($models ?? []).filter((m) => m.id === modelId).at(0);
+				const model = ($chatModels ?? []).find((m) => m.id === modelId);
 
 				if (model) {
 					const responseMessageId = uuidv4();
@@ -4574,7 +4614,7 @@
 	};
 
 	const addMessages = async ({ modelId, parentId, messages }) => {
-		const model = ($models ?? []).filter((m) => m.id === modelId).at(0);
+		const model = ($chatModels ?? []).find((m) => m.id === modelId);
 
 		let parentMessage = history.messages[parentId];
 		let currentParentId = parentMessage ? parentMessage.id : null;
@@ -4819,6 +4859,7 @@
 		continuation: GoalTurn | null = null
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
+		if ($activeWiloChat && !$activeWiloChat.model) throw new Error($i18n.t('Model not found'));
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
 			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles)) {
 				atSelectedModel = undefined;
@@ -4984,13 +5025,13 @@
 	};
 
 	const handleModelCommand = (modelId = '') => {
-		if (!modelId) {
-			const currentModels = (atSelectedModel?.id ? [atSelectedModel.id] : selectedModels).filter(
-				Boolean
-			);
+		if (!modelId || $activeWiloChat) {
+			const modelNames =
+				fixedModelName ||
+				(atSelectedModel?.id ? [atSelectedModel.id] : selectedModels).filter(Boolean).join(', ');
 			toast.message(
-				currentModels.length
-					? $i18n.t('Current model: {{models}}', { models: currentModels.join(', ') })
+				modelNames
+					? $i18n.t('Current model: {{models}}', { models: modelNames })
 					: $i18n.t('Model not selected')
 			);
 			messageInput?.setText('');
@@ -5309,13 +5350,17 @@
 			}
 		}
 		if (processing === 'uploading') return { status: 'deferred' };
-		if ($models === null) return { status: 'deferred' };
+		if ($chatModels === null) return { status: 'deferred' };
+		if ($activeWiloChat && !$activeWiloChat.model) {
+			toast.error($i18n.t('Model not found'));
+			return { status: 'rejected' };
+		}
 		emitTyping(false);
 		if (bridgeRequest && (selectedModelIds.length !== 1 || !bridgeRequest.modelId))
 			return { status: 'rejected' };
 
 		const _selectedModels = selectedModels.map((modelId) =>
-			modelId.startsWith('agent:') || ($models ?? []).map((m) => m.id).includes(modelId)
+			modelId.startsWith('agent:') || ($chatModels ?? []).some((model) => model.id === modelId)
 				? modelId
 				: ''
 		);
@@ -5383,7 +5428,7 @@
 			toast.error($i18n.t('Model not selected'));
 			return { status: 'rejected' };
 		}
-		const form = getChatVariablesForm(selectedModelIds, chatVariables, $models ?? []);
+		const form = getChatVariablesForm(selectedModelIds, chatVariables, $chatModels ?? []);
 		if (form.conflicts.length > 0) {
 			showChatVariablesModal = true;
 			toast.error($i18n.t('Chat Variables have conflicting model definitions'));
@@ -5505,7 +5550,7 @@
 
 	// Agent ids are checked by the backend, so an unlisted one can still be sent.
 	const getModel = (id: string) =>
-		($models ?? []).find((model) => model.id === id) ??
+		($chatModels ?? []).find((model) => model.id === id) ??
 		(id.startsWith('agent:') ? { id, name: id.split(':').slice(2).join('/') } : undefined);
 
 	const sendMessage = async (
@@ -5527,6 +5572,14 @@
 			goal?: ActiveGoalTurn | null;
 		} = {}
 	) => {
+		if ($activeWiloChat) {
+			if (!$activeWiloChat.model) {
+				toast.error($i18n.t('Model not found'));
+				return { status: 'rejected' as const };
+			}
+			modelId = $activeWiloChat.model.id;
+			modelIdx = null;
+		}
 		const parent = _history.messages[parentId];
 		if (parent?.files?.some((file: any) => file.type === 'filesystem')) {
 			const attached = parent.files.filter((file: any) => file.type === 'filesystem');
@@ -5557,7 +5610,7 @@
 			atSelectedModel = undefined;
 		}
 		const selectedModelIds = modelId ? [modelId] : selectedModels;
-		if (!modelId && history.messages[parentId]) {
+		if ((!modelId || $activeWiloChat) && history.messages[parentId]) {
 			history.messages[parentId].models = [...selectedModelIds];
 		}
 
@@ -5615,7 +5668,7 @@
 
 		// Vision capability check
 		for (const mid of selectedModelIds) {
-			const model = ($models ?? []).filter((m) => m.id === mid).at(0);
+			const model = ($chatModels ?? []).find((m) => m.id === mid);
 			if (model) {
 				const hasImages = createMessagesList(_history, parentId).some((message) =>
 					message.files?.some(
@@ -6183,6 +6236,10 @@
 			toast.error($i18n.t('Model not selected'));
 			return;
 		}
+		if ($activeWiloChat && !$activeWiloChat.model) {
+			toast.error($i18n.t('Model not found'));
+			return;
+		}
 		let userPrompt = prompt;
 		let userMessageId = uuidv4();
 
@@ -6260,9 +6317,11 @@
 
 		if (history.messages[message.id].done == true) {
 			const responseMessage = history.messages[message.id];
-			const model = ($models ?? [])
-				.filter((m) => m.id === (responseMessage?.selectedModelId ?? responseMessage.model))
-				.at(0);
+			const model = $activeWiloChat
+				? $activeWiloChat.model
+				: ($chatModels ?? []).find(
+						(m) => m.id === (responseMessage?.selectedModelId ?? responseMessage.model)
+					);
 
 			if (model) {
 				delete messageStreams[responseMessage.id]?.sequence;
@@ -6436,7 +6495,7 @@
 		if (isShared && !chat?.write_access) return;
 		if (!$chatId || $temporaryChat || chat?.id !== $chatId) return;
 		// Model choices are passed explicitly; automatic fallbacks must not be saved.
-		if (!models?.length || !models.every(Boolean)) models = null;
+		if ($activeWiloChat || !models?.length || !models.every(Boolean)) models = null;
 		if (isShared && !models) return;
 		if (!models && equal(chatFiles, chat.chat?.files ?? [])) return;
 		const id = $chatId;
@@ -6747,7 +6806,7 @@
 
 <audio bind:this={audioElement} style="display: none;"></audio>
 
-{#if getChatVariablesForm(selectedModelIds, chatVariables, $models ?? []).conflicts.length > 0}
+{#if getChatVariablesForm(selectedModelIds, chatVariables, $chatModels ?? []).conflicts.length > 0}
 	<Modal ariaLabel={$i18n.t('Chat Variables')} bind:show={showChatVariablesModal} size="md">
 		<div>
 			<div class="flex justify-between px-4 pt-3 pb-1 dark:text-base-300">
@@ -6768,7 +6827,7 @@
 					{$i18n.t('Selected models define incompatible Chat Variables.')}
 				</div>
 				<div class="flex flex-col gap-1">
-					{#each getChatVariablesForm(selectedModelIds, chatVariables, $models ?? []).conflicts as conflict}
+					{#each getChatVariablesForm(selectedModelIds, chatVariables, $chatModels ?? []).conflicts as conflict}
 						<div class="rounded-lg border border-red-200 px-3 py-2 text-xs dark:border-red-900/60">
 							<div class="font-medium text-red-600 dark:text-red-400">{conflict.key}</div>
 							<div class="mt-1 text-base-500 dark:text-base-400">
@@ -6784,7 +6843,7 @@
 	<InputVariablesModal
 		bind:show={showChatVariablesModal}
 		title={$i18n.t('Chat Variables')}
-		variables={getChatVariablesForm(selectedModelIds, chatVariables, $models ?? []).variables}
+		variables={getChatVariablesForm(selectedModelIds, chatVariables, $chatModels ?? []).variables}
 		onSave={saveChatVariables}
 	/>
 {/if}
@@ -7093,7 +7152,7 @@
 							: 'overflow-auto'}"
 					>
 						<div class="sr-only" aria-live="polite" aria-atomic="true">{liveStatus}</div>
-						{#if (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
+						{#if $activeWiloChat || (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
 							<div
 								class=" pb-2.5 flex flex-col justify-between w-full flex-auto overflow-auto h-0 max-w-full z-10 scrollbar-hidden"
 								class:hidden={embeddedCollapsed}

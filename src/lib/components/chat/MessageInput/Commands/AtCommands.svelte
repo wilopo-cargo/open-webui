@@ -34,6 +34,7 @@
 	export let modelId: string | null = null;
 	export let onSelect: (e: any) => void = () => {};
 	export let fileUploadEnabled: boolean = true;
+	export let allowModelControls = true;
 
 	let selectedIdx = 0;
 	export let filteredItems: any[] = [];
@@ -47,7 +48,7 @@
 	let filteredModels: any[] = [];
 	let knowledgeResults: any[] = [];
 
-	$: modelItems = (($models ?? []) as any[])
+	$: modelItems = (allowModelControls ? ($models ?? []) : [])
 		.filter((model) => !model?.info?.meta?.hidden)
 		.map((model) => ({
 			...model,

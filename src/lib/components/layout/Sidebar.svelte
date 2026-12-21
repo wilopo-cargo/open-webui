@@ -68,6 +68,7 @@
 		getChatById,
 		updateChatFolderIdById,
 		importChats,
+		createWiloChat,
 		deleteAllChats,
 		archiveChatById,
 		deleteChatById,
@@ -128,6 +129,7 @@
 	import TaskListIcon from '$lib/components/icons/TaskList.svelte';
 	import NotesIcon from './Sidebar/icons/Notes.svelte';
 	import SearchIcon from './Sidebar/icons/Search.svelte';
+	import WiloIcon from './Sidebar/icons/Wilo.svelte';
 	import Sidebar from '../icons/Sidebar.svelte';
 	import WorkspaceIcon from './Sidebar/icons/Workspace.svelte';
 	import HotkeyHint from '../common/HotkeyHint.svelte';
@@ -448,12 +450,17 @@
 		folderRegistry[folder.id]?.setFolderItems?.(false, false);
 	};
 
-	// New Chat and Search are always shown; a saved order without them puts them first.
+	$: showWilo =
+		import.meta.env.VITE_MORNING_BRIEF_PROTOTYPE === 'true' && $config?.features?.wilo_available;
+	let wiloChatId: string | null = null;
+	let openingWilo = false;
+
+	// New Chat and Search are always shown; Wilo sits directly below New Chat.
 	$: savedPinnedItems = $settings?.pinnedMenuItems ?? DEFAULT_PINNED_ITEMS;
 	$: pinnedItems = [
 		...['newChat', 'search'].filter((id) => !savedPinnedItems.includes(id)),
-		...savedPinnedItems
-	];
+		...savedPinnedItems.filter((id) => id !== 'wilo')
+	].flatMap((id) => (id === 'newChat' && showWilo ? [id, 'wilo'] : [id]));
 
 	$: isMenuItemVisible = (id) => {
 		switch (id) {
@@ -1333,6 +1340,26 @@
 
 		await tick();
 	};
+	const openWiloChat = async (event: MouseEvent) => {
+		if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		if (openingWilo) return;
+
+		openingWilo = true;
+		try {
+			const { id } = await createWiloChat(localStorage.token);
+			wiloChatId = id;
+			selectedChatId = null;
+			selectedFolder.set(null);
+			closeMobileSidebar();
+			await goto(`/c/${id}`);
+		} catch (error) {
+			toast.error(`${error}`);
+		} finally {
+			openingWilo = false;
+		}
+	};
 
 	const isWindows = /Windows/i.test(navigator.userAgent);
 </script>
@@ -1607,6 +1634,22 @@
 									</a>
 								</Tooltip>
 							</div>
+						{:else if itemId === 'wilo'}
+							<div>
+								<Tooltip content="Wilo" placement="right">
+									<button
+										type="button"
+										class="cursor-pointer flex h-7.5 w-8 items-center justify-center transition group rounded-xl hover:bg-base-100 dark:hover:bg-base-900 {$page.url.pathname === `/c/${wiloChatId}` ? 'bg-base-100 dark:bg-base-900' : ''}"
+										on:click={openWiloChat}
+										aria-label="Wilo Morning Brief"
+										aria-current={$page.url.pathname === `/c/${wiloChatId}` ? 'page' : undefined}
+										aria-busy={openingWilo}
+										disabled={openingWilo}
+									>
+										{#if openingWilo}<Spinner className="size-3.5" />{:else}<WiloIcon />{/if}
+									</button>
+								</Tooltip>
+							</div>
 						{:else if itemId === 'search'}
 							<div>
 								<Tooltip content={$i18n.t('Search')} placement="right">
@@ -1859,6 +1902,26 @@
 
 											<HotkeyHint name="newChat" className=" hover-reveal " />
 										</a>
+									</div>
+								{:else if itemId === 'wilo'}
+									<div class="px-1 flex justify-center text-base-700 dark:text-base-300" data-id={itemId}>
+										<button
+											type="button"
+											class="group grow flex items-center space-x-2 rounded-xl h-7.5 px-2 hover:bg-base-100 dark:hover:bg-base-900 transition outline-none {$page.url.pathname === `/c/${wiloChatId}` ? 'bg-base-100 dark:bg-base-900' : ''}"
+											on:click={openWiloChat}
+											aria-label="Wilo Morning Brief"
+											aria-current={$page.url.pathname === `/c/${wiloChatId}` ? 'page' : undefined}
+											aria-busy={openingWilo}
+											disabled={openingWilo}
+										>
+											<div class="self-center flex size-4 shrink-0 items-center justify-center">
+												<WiloIcon />
+											</div>
+											<div class="flex flex-1 self-center translate-y-[0.5px]">
+												<div class="self-center text-[0.8125rem] leading-5">Wilo</div>
+											</div>
+											{#if openingWilo}<Spinner className="size-3.5" />{/if}
+										</button>
 									</div>
 								{:else if itemId === 'search'}
 									<div
