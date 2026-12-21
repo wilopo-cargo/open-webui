@@ -1,11 +1,32 @@
 """Resource-aware producers and reads for the general inbox."""
 
+import logging
+import time
 from collections import defaultdict
 from copy import deepcopy
+from typing import Literal
 
-from open_webui.models.notifications import Notification, insert_notifications
-from sqlalchemy import and_, case, false, or_, select, true, union
+from open_webui.models.notifications import (
+    DATASET_EVENT_STATUSES,
+    DatasetEmail,
+    DatasetRevision,
+    DatasetScope,
+    DatasetStatus,
+    Notification,
+    emit_changes,
+    insert_notifications,
+)
+from pydantic import ValidationError
+from sqlalchemy import and_, case, false, or_, select, true, union, update
 from sqlalchemy.orm import load_only
+
+log = logging.getLogger(__name__)
+
+
+class DatasetEvent(DatasetScope):
+    event: Literal['requested', 'approved', 'rejected', 'revoked']
+    request_revision: DatasetRevision
+    owner: DatasetEmail
 
 
 def source_models():
@@ -31,10 +52,18 @@ def source_models():
 
 
 async def validate_source(event_type, resource_type, resource_id, object_type, object_id, db):
+    if event_type in DATASET_EVENT_STATUSES:
+        if (resource_type, resource_id, object_type) != (None, None, 'dataset_access') or not object_id:
+            raise ValueError('Missing Sites request revision')
+        return
     if event_type == 'system.announcement':
         if any((resource_type, resource_id, object_type, object_id)):
             raise ValueError('System announcements cannot attach resources')
         return
+    await _validate_resource(event_type, resource_type, resource_id, object_type, object_id, db)
+
+
+async def _validate_resource(event_type, resource_type, resource_id, object_type, object_id, db):
     models = source_models()
     if (
         not all((resource_type, resource_id, object_type, object_id))
@@ -228,6 +257,122 @@ async def eligible_recipients(recipients, resource_type, resource_id, actor_id, 
     return eligible
 
 
+def dataset_visible_clause(user):
+    from open_webui.models.users import User
+
+    if user.role not in {'user', 'admin'}:
+        return false()
+    return and_(
+        Notification.user_id == user.id,
+        Notification.event_type.in_(DATASET_EVENT_STATUSES),
+        Notification.resource_type.is_(None),
+        Notification.object_type == 'dataset_access',
+        Notification.data['recipient_email'].as_string() == user.email,
+        select(User.id).where(User.id == user.id, User.email == user.email, User.role.in_(['user', 'admin'])).exists(),
+    )
+
+
+def dataset_item_data(data):
+    return {key: value for key, value in data.items() if key != 'recipient_email'}
+
+
+async def resolve_dataset_request(id, data, status: DatasetStatus, *, db):
+    from open_webui.models.users import User
+
+    # A publisher outcome can replace a stale status. A conflict cannot replace an outcome.
+    states = ['pending'] if status == 'stale' else ['pending', 'stale']
+    user_id = await db.scalar(
+        update(Notification)
+        .where(
+            Notification.id == id,
+            Notification.event_type == 'dataset.requested',
+            Notification.data['status'].as_string().in_(states),
+        )
+        .values(data={**data, 'status': status}, updated_at=time.time_ns())
+        .returning(Notification.user_id)
+        .execution_options(synchronize_session=False)
+    )
+    if user_id is None:
+        return set()
+    current = select(User.id).where(
+        User.id == user_id, User.email == data['recipient_email'], User.role.in_(['user', 'admin'])
+    )
+    return set(await db.scalars(current))
+
+
+async def _deliver_dataset_event(event, db):
+    from open_webui.models.users import User
+
+    requested = event.event == 'requested'
+    event_type = f'dataset.{event.event}'
+    event_key = f'dataset:{event.request_revision}:{event.revision}'
+    # Use the inbox object index across recipients, including accounts that changed email.
+    prior = await db.execute(
+        select(Notification.id, Notification.event_type, Notification.event_key, Notification.data).where(
+            Notification.object_type == 'dataset_access', Notification.object_id == event.request_revision
+        )
+    )
+    changed = set()
+    for row in prior:
+        if row.event_key == event_key or requested:
+            # Never reopen an already resolved request if delivery was delayed.
+            return set()
+        if row.event_type == 'dataset.requested' and row.data['status'] in ('pending', 'stale'):
+            changed.update(await resolve_dataset_request(row.id, row.data, event.event, db=db))
+
+    recipient_email = event.owner if requested else event.app_owner
+    recipient = await db.scalar(select(User.id).where(User.email == recipient_email, User.role.in_(['user', 'admin'])))
+    if recipient is not None:
+        inserted = await insert_notifications(
+            recipients={recipient: event_type},
+            event_key=event_key,
+            object_type='dataset_access',
+            object_id=event.request_revision,
+            data={
+                **event.model_dump(exclude={'event', 'owner', 'request_revision'}),
+                'status': DATASET_EVENT_STATUSES[event_type],
+                'recipient_email': recipient_email,
+            },
+            db=db,
+        )
+        changed.update(inserted)
+    return changed
+
+
+async def deliver_dataset_events(events: list[dict]) -> list[str]:
+    """Return only revisions that are safe to acknowledge after the inbox transaction commits."""
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.config import Config
+
+    if not events or not await Config.get('notifications.enable'):
+        return []
+
+    acknowledged: dict[str, None] = {}
+    changed = set()
+    async with get_async_db_context() as db:
+        for raw in events:
+            try:
+                event = DatasetEvent.model_validate(raw)
+            except ValidationError:
+                log.warning('Ignored an invalid Sites dataset event')
+                continue
+            requested = event.event == 'requested'
+            if requested != (event.revision == event.request_revision):
+                log.warning('Ignored a Sites dataset event with inconsistent revisions')
+                continue
+            if event.revision in acknowledged:
+                continue
+
+            changed.update(await _deliver_dataset_event(event, db))
+            acknowledged[event.revision] = None
+
+        if not await Config.get('notifications.enable'):
+            return []
+        await db.commit()
+    await emit_changes(changed)
+    return list(acknowledged)
+
+
 async def visible_clause(user, db):
     config, groups = await resource_access([user.id], db)
     queries = resource_queries(user, groups[user.id], config)
@@ -274,6 +419,7 @@ async def visible_clause(user, db):
                     Notification.resource_type.is_(None),
                     Notification.object_type.is_(None),
                 ),
+                dataset_visible_clause(user),
                 and_(resources, or_(*objects)),
             ),
         )
@@ -306,7 +452,7 @@ async def hydrate(rows, db):
     for row in rows:
         if row.resource_type:
             ids[row.resource_type].add(row.resource_id)
-        if row.object_type:
+        if row.object_type and row.object_type != 'dataset_access':
             ids[row.object_type].add(row.object_id)
     objects = {}
     for kind, values in ids.items():
@@ -340,7 +486,7 @@ async def hydrate(rows, db):
             if row.object_type in {'comment', 'message'}
             else ''
         )
-        data = dict(row.data or {})
+        data = dataset_item_data(row.data) if row.event_type in DATASET_EVENT_STATUSES else dict(row.data or {})
         if row.object_type == 'comment':
             data.update(target_type=obj.target_type, target_id=obj.target_id, parent_id=obj.parent_id)
         elif row.object_type == 'message':
