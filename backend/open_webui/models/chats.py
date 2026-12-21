@@ -311,7 +311,10 @@ class ChatModel(BaseModel):
     def hide_wilo_worker_meta(cls, meta):
         if meta.get('wilo') is not True:
             return meta
-        return {key: value for key, value in meta.items() if not key.startswith(('wilo_first_', 'wilo_claim_'))}
+        return {
+            key: value for key, value in meta.items()
+            if key != 'wilo_activity' and not key.startswith(('wilo_first_', 'wilo_claim_'))
+        }
 
     @field_validator('variables', mode='before')
     @classmethod

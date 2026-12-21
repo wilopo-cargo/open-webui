@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections import Counter
+from copy import deepcopy
 from datetime import datetime, timedelta
 from time import time_ns
 from urllib.parse import urlsplit
@@ -40,8 +41,15 @@ def wilo_intro(name: str | None) -> str:
     )
 
 
-def next_wilo_brief_ns(now_ns: int) -> int:
+DAYTIME_HOURS = (12, 16)
+
+
+def next_wilo_brief_ns(now_ns: int, *, daytime=False) -> int:
     now = datetime.fromtimestamp(now_ns // NS, WIB)
+    if daytime and now.weekday() != 6 and (now.hour, now.minute) >= (7, 30):
+        for hour in DAYTIME_HOURS:
+            if now.hour < hour:
+                return int(now.replace(hour=hour, minute=0, second=0).timestamp()) * NS
     slot = now.replace(hour=7, minute=30, second=0)
     if slot <= now:
         slot += timedelta(days=1)
@@ -326,8 +334,15 @@ async def wilo_link(request, user, source, chat_id):
     return url
 
 
-def _morning(now):
-    return now.weekday() != 6 and (7, 30) <= (now.hour, now.minute) < (12, 0)
+def _window(chat, now):
+    if 'wilo_first_regular_at' in chat.meta:
+        return 'first'
+    if now.weekday() != 6:
+        if (7, 30) <= (now.hour, now.minute) < (12, 0):
+            return 'morning'
+        if now.hour in DAYTIME_HOURS and chat.meta.get('wilo_activity', {}).get('daytime'):
+            return 'daytime'
+    return None
 
 
 def _advance(chat, now_ns, *, first_done=False):
@@ -336,10 +351,13 @@ def _advance(chat, now_ns, *, first_done=False):
     meta.pop('wilo_first_toolkits', None)
     meta.pop('wilo_claim_id', None)
     meta.pop('wilo_claim_date', None)
+    meta.pop('wilo_claim_window', None)
     if first_done:
         meta.pop('wilo_first_brief_pending', None)
     chat.meta = meta
-    chat.wilo_next_brief_at = regular_slot if regular_slot is not None else next_wilo_brief_ns(now_ns)
+    chat.wilo_next_brief_at = regular_slot if regular_slot is not None else next_wilo_brief_ns(
+        now_ns, daytime=meta.get('wilo_activity', {}).get('daytime')
+    )
 
 
 async def claim_due_wilo_briefs(now_ns: int, limit: int = 10) -> list[tuple[str, str]]:
@@ -356,13 +374,14 @@ async def claim_due_wilo_briefs(now_ns: int, limit: int = 10) -> list[tuple[str,
         else:
             stmt = stmt.with_for_update(skip_locked=True)
         for chat in (await db.scalars(stmt)).all():
-            if not is_owner_wilo_chat(chat, chat.user_id) or (
-                'wilo_first_regular_at' not in chat.meta and not _morning(now)
-            ):
+            if not is_owner_wilo_chat(chat, chat.user_id) or not (window := _window(chat, now)):
                 _advance(chat, now_ns)
                 continue
             claim = str(uuid4())
-            chat.meta = {**chat.meta, 'wilo_claim_id': claim, 'wilo_claim_date': now.date().isoformat()}
+            chat.meta = {
+                **chat.meta, 'wilo_claim_id': claim, 'wilo_claim_date': now.date().isoformat(),
+                'wilo_claim_window': window,
+            }
             chat.wilo_next_brief_at = now_ns + 300 * NS
             claimed.append((chat.id, claim))
         await db.commit()
@@ -376,7 +395,8 @@ def _live(chat, owner, claim, now_ns):
         and chat.meta.get('wilo_claim_id') == claim
         and chat.meta.get('wilo_claim_date') == now.date().isoformat()
         and (chat.wilo_next_brief_at or 0) > now_ns
-        and ('wilo_first_regular_at' in chat.meta or _morning(now))
+        and chat.meta.get('wilo_claim_window') is not None
+        and chat.meta['wilo_claim_window'] == _window(chat, now)
     )
 
 
@@ -416,6 +436,10 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         if not chat or not _live(chat, chat.user_id, claim_id, time_ns()):
             return
         owner = chat.user_id
+        daytime = chat.meta['wilo_claim_window'] == 'daytime'
+        previous = chat.meta.get('wilo_activity', {})
+        activity = deepcopy(previous)
+        activity['result'] = 'unavailable'
         first_toolkits = chat.meta.get('wilo_first_toolkits')
         intro_id = chat.meta.get('wilo_intro_id')
         original = await _idle_leaf(db, chat)
@@ -452,7 +476,10 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             if not _live(row, owner, claim_id, time_ns()):
                 return False
             leaf = await _idle_leaf(db, row)
-            defer = leaf is False or (leaf and leaf['id']) != parent_id
+            defer = (
+                leaf is False or (leaf and leaf['id']) != parent_id
+                or row.meta.get('wilo_activity', {}).get('items', []) != previous.get('items', [])
+            )
             return not defer
 
     content = None
@@ -492,12 +519,17 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
                             event_caller = approve
                     now = datetime.fromtimestamp(time_ns() // NS, WIB)
-                    content = await summarize(request, user, chat_id, sources, now, still_allowed, gmail_event_caller=event_caller)
-                    if content and not await still_allowed():
+                    content = await summarize(
+                        request, user, chat_id, sources, now, still_allowed,
+                        gmail_event_caller=event_caller, activity=activity, daytime=daytime,
+                    )
+                    if not await still_allowed():
                         content = None
+                        activity = {**previous, 'result': 'unavailable'}
     except Exception:
         log.warning('Wilo brief generation failed')
         content = None
+        activity = {**previous, 'result': 'unavailable'}
     if defer:
         return
     message_id = None
@@ -505,11 +537,17 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         now_ns = time_ns()
         if not _live(chat, owner, claim_id, now_ns):
             return
+        current_activity = chat.meta.get('wilo_activity', {})
+        if current_activity.get('items', []) != previous.get('items', []):
+            return
+        activity['daytime'] = current_activity.get('daytime', False)
         if content:
             leaf = await _idle_leaf(db, chat)
             if leaf is False or (leaf and leaf['id']) != parent_id:
                 return
             message_id = await Chats.append_wilo_message(db, chat, leaf, content, now_ns // NS)
-        _advance(chat, now_ns, first_done=message_id is not None or declined)
+        activity['last_at'] = now_ns // NS
+        chat.meta = {**chat.meta, 'wilo_activity': activity}
+        _advance(chat, now_ns, first_done=not daytime and (message_id is not None or declined))
     if message_id or (first_toolkits and intro_id):
         await reload_wilo_chat(owner, chat_id, message_id or intro_id)

@@ -1,0 +1,290 @@
+<script lang="ts">
+	import { onDestroy } from 'svelte';
+	import {
+		getWiloActivity,
+		updateWiloActivity,
+		type WiloActivity,
+		type WiloActivityUpdate,
+		type WiloFollowUp
+	} from '$lib/apis/chats';
+	import Modal from '../common/Modal.svelte';
+
+	export let pausePending = false;
+
+	const limit = 10;
+	const results = {
+		posted: 'Pembaruan ditampilkan di chat.',
+		quiet: 'Tidak ada perubahan yang perlu ditampilkan.',
+		unavailable: 'Pemeriksaan tidak dapat diselesaikan.',
+		partial: 'Pemeriksaan selesai dengan cakupan terbatas.'
+	};
+	const dateTime = new Intl.DateTimeFormat('id-ID', {
+		timeZone: 'Asia/Jakarta',
+		day: 'numeric',
+		month: 'short',
+		year: 'numeric',
+		hour: '2-digit',
+		minute: '2-digit',
+		hourCycle: 'h23'
+	});
+	const buttonClass =
+		'cursor-pointer rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-base-100 dark:hover:bg-base-800 focus-visible:outline-2 focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50';
+
+	let show = false;
+	let activity: WiloActivity | null = null;
+	let openItems: WiloFollowUp[] = [];
+	let doneItems: WiloFollowUp[] = [];
+	let text = '';
+	let loadError = '';
+	let saveError = '';
+	let saving = false;
+	let destroyed = false;
+	let token = '';
+	let read: AbortController | null = null;
+	let poll: ReturnType<typeof setInterval> | undefined;
+
+	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
+	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
+	$: trimmed = text.trim();
+	$: tooLong = /^.{201}/su.test(trimmed);
+
+	const lostAccess = (error: unknown) =>
+		error instanceof Error && (error.cause === 401 || error.cause === 403 || error.cause === 404);
+
+	async function refresh() {
+		if (!show || saving || read || document.hidden) return;
+		if (token !== localStorage.token) return close();
+		const request = (read = new AbortController());
+		try {
+			const latest = await getWiloActivity(
+				token,
+				AbortSignal.any([request.signal, AbortSignal.timeout(10000)])
+			);
+			if (!request.signal.aborted) {
+				activity = latest;
+				loadError = '';
+			}
+		} catch (error) {
+			if (!request.signal.aborted) {
+				if (lostAccess(error)) activity = null;
+				loadError = 'Aktivitas belum bisa dimuat.';
+			}
+		} finally {
+			if (read === request) read = null;
+		}
+	}
+
+	function cancelRead() {
+		read?.abort();
+		read = null;
+	}
+
+	function open() {
+		if (show || pausePending) return;
+		if (token !== localStorage.token) {
+			if (saving) return;
+			token = localStorage.token;
+			text = '';
+		}
+		if (!saving) activity = null;
+		loadError = saveError = '';
+		show = true;
+		void refresh();
+		poll = setInterval(refresh, 5000);
+	}
+
+	function close() {
+		show = false;
+		clearInterval(poll);
+		cancelRead();
+	}
+
+	async function save(update: WiloActivityUpdate) {
+		if (!activity || !show || saving) return;
+		if (token !== localStorage.token) return close();
+		cancelRead();
+		saving = true;
+		saveError = '';
+		try {
+			const latest = await updateWiloActivity(token, update, AbortSignal.timeout(10000));
+			if (destroyed) return;
+			activity = latest;
+			loadError = '';
+			if ('text' in update) text = '';
+		} catch (error) {
+			if (destroyed) return;
+			if (lostAccess(error)) activity = null;
+			saveError = 'Perubahan belum bisa dipastikan. Periksa aktivitas sebelum mencoba lagi.';
+		} finally {
+			saving = false;
+			if (!destroyed && saveError) void refresh();
+		}
+	}
+
+	function add() {
+		if (trimmed && !tooLong && openItems.length < limit) void save({ text: trimmed });
+	}
+
+	onDestroy(() => {
+		destroyed = true;
+		close();
+	});
+</script>
+
+<svelte:document on:visibilitychange={refresh} />
+
+<button
+	type="button"
+	class="{buttonClass} shrink-0 text-base-700 dark:text-base-200"
+	data-testid="wilo-activity-open"
+	aria-haspopup="dialog"
+	disabled={pausePending}
+	on:click|stopPropagation={open}
+>
+	Aktivitas
+</button>
+
+<Modal {show} onRequestClose={close} size="sm" ariaLabel="Aktivitas Wilo">
+	<div class="space-y-4 p-4 text-sm text-base-800 dark:text-base-100" lang="id">
+		<div class="flex items-center justify-between gap-2">
+			<h2 class="text-base font-semibold">Aktivitas Wilo</h2>
+			<button type="button" class={buttonClass} on:click={close}>Tutup</button>
+		</div>
+
+		{#if loadError}
+			<div class="flex flex-wrap items-center gap-2">
+				<p role="status" class="text-base-600 dark:text-base-300">{loadError}</p>
+				<button type="button" class={buttonClass} on:click={refresh}>Muat ulang</button>
+			</div>
+		{:else if !activity}
+			<p role="status">Memuat aktivitas…</p>
+		{/if}
+		{#if saveError}<p role="alert">{saveError}</p>{/if}
+
+		{#if activity}
+			<div class="rounded-xl bg-base-50 p-3 dark:bg-base-850" aria-live="polite">
+				<p class="mb-2 font-medium" data-testid="wilo-activity-status">
+					{activity.running
+						? 'Sedang memeriksa'
+						: activity.next_at === null
+							? 'Pemeriksaan dijeda'
+							: 'Menunggu waktu pemeriksaan'}
+				</p>
+				<dl class="grid gap-x-3 gap-y-1 text-xs sm:grid-cols-[auto_1fr]">
+					<dt class="text-base-600 dark:text-base-300">Pemeriksaan terakhir</dt>
+					<dd data-testid="wilo-activity-last">{@render time(activity.last_at, 'Belum pernah')}</dd>
+					<dt class="text-base-600 dark:text-base-300">Hasil terakhir</dt>
+					<dd data-testid="wilo-activity-result">{activity.result ? results[activity.result] : 'Belum ada hasil'}</dd>
+					<dt class="text-base-600 dark:text-base-300">Pemeriksaan berikutnya</dt>
+					<dd data-testid="wilo-activity-next">{@render time(activity.next_at, 'Tidak terjadwal')}</dd>
+				</dl>
+			</div>
+
+			<div>
+				<div class="flex items-center justify-between gap-2">
+					<h3 class="font-medium">Cek tambahan siang dan sore</h3>
+					<button
+						type="button"
+						role="switch"
+						aria-label="Cek tambahan siang dan sore"
+						aria-checked={activity.daytime}
+						data-testid="wilo-activity-daytime"
+						class="{buttonClass} shrink-0 border border-base-200 dark:border-base-700"
+						disabled={saving}
+						on:click={() => activity && save({ daytime: !activity.daytime })}
+					>
+						{activity.daytime ? 'Aktif' : 'Nonaktif'}
+					</button>
+				</div>
+				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
+					Jika aktif, Wilo juga memeriksa Gmail dan Google Calendar setiap Senin–Sabtu pukul
+					12.00 dan 16.00 WIB. Wilo hanya memberi kabar jika ada perubahan penting.
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
+					Wilo hanya membaca cuplikan email masuk dan jadwal hari ini dari akun kerja yang terhubung.
+					Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
+				</p>
+			</div>
+
+			<div class="space-y-3 border-t border-base-200 pt-3 dark:border-base-800">
+				<h3 class="font-medium">Tindak lanjut</h3>
+				<form on:submit|preventDefault={add}>
+					<label class="block text-xs" for="wilo-follow-up-text">Tindak lanjut baru</label>
+					<div class="mt-1 flex items-center gap-2">
+						<input
+							id="wilo-follow-up-text"
+							data-testid="wilo-follow-up-text"
+							class="min-w-0 flex-1 rounded-lg border border-base-300 bg-transparent px-2 py-1.5 focus-visible:outline-2 dark:border-base-700"
+							bind:value={text}
+							aria-invalid={tooLong}
+							readonly={saving}
+						/>
+						<button
+							type="submit"
+							data-testid="wilo-follow-up-add"
+							class="{buttonClass} border border-base-200 dark:border-base-700"
+							disabled={saving || !trimmed || tooLong || openItems.length >= limit}
+						>Tambah</button>
+					</div>
+					{#if tooLong}<p role="status" class="mt-1 text-xs">Tulis paling banyak 200 karakter.</p>{/if}
+				</form>
+				<p class="text-xs text-base-600 dark:text-base-300">
+					Wilo bisa menambahkan saran dari ringkasan. Tandai yang sudah selesai agar tidak diingatkan lagi.
+					Wilo menyimpan maksimal 10 tindak lanjut aktif dan 10 terakhir yang selesai.
+				</p>
+				{#if openItems.length >= limit}
+					<p class="text-xs">Selesaikan atau hapus satu tindak lanjut sebelum menambah atau membuka kembali.</p>
+				{/if}
+				<h4 class="text-xs font-medium">Belum selesai ({openItems.length})</h4>
+				{#if openItems.length}
+					<ul class="space-y-1" data-testid="wilo-follow-ups-open">
+						{#each openItems as item (item.id)}{@render followUp(item)}{/each}
+					</ul>
+				{:else}
+					<p class="text-xs text-base-600 dark:text-base-300">Tidak ada tindak lanjut yang belum selesai.</p>
+				{/if}
+				<h4 class="text-xs font-medium">Selesai ({doneItems.length})</h4>
+				{#if doneItems.length}
+					<ul class="space-y-1" data-testid="wilo-follow-ups-done">
+						{#each doneItems as item (item.id)}{@render followUp(item)}{/each}
+					</ul>
+				{:else}
+					<p class="text-xs text-base-600 dark:text-base-300">Belum ada tindak lanjut yang selesai.</p>
+				{/if}
+			</div>
+		{/if}
+	</div>
+</Modal>
+
+{#snippet time(seconds: number | null, fallback: string)}
+	{#if seconds === null}
+		{fallback}
+	{:else}
+		{@const date = new Date(seconds * 1000)}
+		<time datetime={date.toISOString()}>{dateTime.format(date)} WIB</time>
+	{/if}
+{/snippet}
+
+{#snippet followUp(item: WiloFollowUp)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-follow-up">
+		<p class="min-w-0 flex-1 break-words" id="wilo-follow-up-{item.id}">{item.text}</p>
+		<div class="flex flex-wrap items-center">
+			<button
+				type="button"
+				class={buttonClass}
+				aria-describedby="wilo-follow-up-{item.id}"
+				data-testid={item.done ? 'wilo-follow-up-reopen' : 'wilo-follow-up-complete'}
+				disabled={saving || (item.done && openItems.length >= limit)}
+				on:click={() => save({ id: item.id, done: !item.done })}
+			>{item.done ? 'Buka kembali' : 'Tandai selesai'}</button>
+			<button
+				type="button"
+				class={buttonClass}
+				aria-describedby="wilo-follow-up-{item.id}"
+				data-testid="wilo-follow-up-remove"
+				disabled={saving}
+				on:click={() => save({ remove: item.id })}
+			>Hapus</button>
+		</div>
+	</li>
+{/snippet}

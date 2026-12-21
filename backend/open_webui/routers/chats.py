@@ -1017,6 +1017,96 @@ async def connect_wilo(toolkit: str, request: Request, response: Response, user=
         raise _wilo_error(502, detail='Connection unavailable') from None
 
 
+class WiloDaytime(BaseModel, extra='forbid'):
+    daytime: StrictBool
+
+
+class WiloAddItem(BaseModel, extra='forbid', str_strip_whitespace=True):
+    text: str = Field(min_length=1, max_length=200)
+
+
+class WiloSetDone(BaseModel, extra='forbid'):
+    id: str
+    done: StrictBool
+
+
+class WiloRemoveItem(BaseModel, extra='forbid'):
+    remove: str
+
+
+def _activity_view(chat):
+    if chat.wilo_next_brief_at is None:
+        raise _wilo_error(409, 'Wilo has not started')
+    activity = chat.meta.get('wilo_activity', {})
+    running = 'wilo_claim_id' in chat.meta
+    due = chat.meta.get('wilo_first_regular_at', chat.wilo_next_brief_at)
+    if running and 'wilo_first_regular_at' not in chat.meta:
+        due = next_wilo_brief_ns(time.time_ns(), daytime=activity.get('daytime'))
+    return {
+        'daytime': activity.get('daytime', False),
+        'items': [{k: item[k] for k in ('id', 'text', 'done')} for item in activity.get('items', [])],
+        'last_at': activity.get('last_at'),
+        'result': activity.get('result'),
+        'running': running,
+        'next_at': due // NS if due else None,
+    }
+
+
+@router.get('/wilo/activity')
+async def get_wilo_activity(request: Request, response: Response, user=Depends(get_verified_user)):
+    chat, _ = await _wilo_access(request, response, user)
+    return _activity_view(chat)
+
+
+@router.post('/wilo/activity')
+async def update_wilo_activity(
+    request: Request, response: Response, form: WiloDaytime | WiloAddItem | WiloSetDone | WiloRemoveItem,
+    user=Depends(get_verified_user),
+):
+    owner_chat, _ = await _wilo_access(request, response, user)
+    async with Chats._chat_transaction(owner_chat.id) as (_, chat):
+        if not is_owner_wilo_chat(chat, user.id):
+            raise _wilo_error(404, ERROR_MESSAGES.NOT_FOUND)
+        if chat.wilo_next_brief_at is None:
+            raise _wilo_error(409, 'Wilo has not started')
+        activity = dict(chat.meta.get('wilo_activity', {}))
+        items = list(activity.get('items', []))
+        if isinstance(form, WiloDaytime):
+            if form.daytime == activity.get('daytime', False):
+                return _activity_view(chat)
+            activity['daytime'] = form.daytime
+            due = next_wilo_brief_ns(time.time_ns(), daytime=form.daytime)
+            if 'wilo_first_regular_at' in chat.meta:
+                chat.meta = {**chat.meta, 'wilo_first_regular_at': due}
+            elif chat.meta.get('wilo_claim_window') == 'daytime':
+                # Turning checks off also invalidates a pending daytime delivery.
+                chat.meta = {k: v for k, v in chat.meta.items() if not k.startswith('wilo_claim_')}
+                chat.wilo_next_brief_at = due
+            elif chat.wilo_next_brief_at and 'wilo_claim_id' not in chat.meta:
+                if not form.daytime or chat.wilo_next_brief_at > due:
+                    chat.wilo_next_brief_at = due
+        elif isinstance(form, WiloAddItem):
+            if any(not item['done'] and item['text'].casefold() == form.text.casefold() for item in items):
+                return _activity_view(chat)
+            items.append({'id': str(uuid4()), 'text': form.text, 'done': False})
+        else:
+            target = form.remove if isinstance(form, WiloRemoveItem) else form.id
+            item = next((item for item in items if item['id'] == target), None)
+            if not item:
+                raise _wilo_error(404, ERROR_MESSAGES.NOT_FOUND)
+            items.remove(item)
+            if isinstance(form, WiloSetDone):
+                items.append({**item, 'done': form.done})
+            elif 'evidence_key' in item:
+                activity['dismissed'] = [*activity.get('dismissed', [])[-99:], item['evidence_key']]
+        opened = [item for item in items if not item['done']]
+        if len(opened) > 10:
+            raise _wilo_error(409, 'Too many open follow-ups')
+        activity['items'] = opened + [item for item in items if item['done']][-10:]
+        chat.meta = {**chat.meta, 'wilo_activity': activity}
+        return _activity_view(chat)
+
+
 @router.post('/wilo/brief')
 async def set_wilo_brief(
     request: Request, response: Response, form_data: WiloBriefForm, user=Depends(get_verified_user)
@@ -1030,11 +1120,13 @@ async def set_wilo_brief(
             raise _wilo_error(409, detail='Wilo has not started')
         changed = form_data.enabled != (chat.wilo_next_brief_at > 0)
         if changed:
-            chat.wilo_next_brief_at = next_wilo_brief_ns(time.time_ns()) if form_data.enabled else 0
+            chat.wilo_next_brief_at = next_wilo_brief_ns(
+                time.time_ns(), daytime=chat.meta.get('wilo_activity', {}).get('daytime')
+            ) if form_data.enabled else 0
             chat.meta = {
                 k: v
                 for k, v in chat.meta.items()
-                if k not in ('wilo_claim_id', 'wilo_claim_date', 'wilo_first_regular_at', 'wilo_first_toolkits')
+                if not k.startswith('wilo_claim_') and k not in ('wilo_first_regular_at', 'wilo_first_toolkits')
             }
         state = brief_state(chat.wilo_next_brief_at)
         message_id = chat.current_message_id
