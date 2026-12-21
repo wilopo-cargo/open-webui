@@ -814,6 +814,13 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
     ):
         assert wilo.next_wilo_brief_ns(instant) == slot
 
+    noon, afternoon = (_ns(f'2025-03-04T{hour}:00:00') for hour in (12, 16))
+    for instant, slot in (
+        (tue - 1, tue), (tue, noon), (noon, afternoon), (afternoon, wed),
+        (_ns('2025-03-01T16:00:00'), mon), (_ns('2025-03-02T10:00:00'), mon),
+    ):
+        assert wilo.next_wilo_brief_ns(instant, daytime=True) == slot
+
     async def snapshot(cid=chat_id):
         return await _snapshot(cid)
 
@@ -1154,6 +1161,98 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         generate.return_value = JSONResponse(valid)
         single = await attempt(GMAIL_IDENTITY, SEARCH_THREADS, containing=BRIEF, calls=1)
         assert single == BRIEF
+
+        async def activity(**change):
+            response = await request('POST', '/wilo/activity', json=change) if change else await request(
+                'GET', '/wilo/activity'
+            )
+            assert response.status_code == 200, response.text
+            assert response.headers['cache-control'] == 'no-store'
+            assert 'snapshots' not in response.text
+            return response.json()
+
+        status = await activity()
+        assert not status['daytime'] and status['next_at'] == wed // NS and status['result'] == 'posted'
+        for bad in ({'text': '  '}, {'text': 'x' * 201}, {'daytime': 'true'}, {'text': 'x', 'daytime': True}):
+            assert (await request('POST', '/wilo/activity', json=bad)).status_code == 422
+        [item] = (await activity(text='  Cek biaya pengiriman  '))['items']
+        assert item['text'] == 'Cek biaya pengiriman' and not item['done']
+        assert (await activity(text=item['text']))['items'] == [item]
+        assert (await request('GET', '/wilo/activity', 'bob')).json()['items'] == []
+        assert (await request('POST', '/wilo/activity', 'bob', json={'remove': item['id']})).status_code == 404
+        assert (await request('GET', '/wilo/activity', 'admin')).status_code == 404
+        assert 'wilo_activity' not in (await request('GET', '/' + chat_id)).json()['meta']
+        assert (await activity(daytime=True))['next_at'] == noon // NS
+        await set_enabled(False)
+        assert (await activity())['next_at'] is None
+        assert not await wilo.claim_due_wilo_briefs(noon)
+        await set_enabled(True)
+        assert (await activity())['next_at'] == noon // NS
+
+        # Identical previews do not generate another message or spend a model call.
+        now, next_slot = noon, afternoon
+        before = await snapshot()
+        generate.reset_mock()
+        emit.reset_mock()
+        [(cid, check)] = await wilo.claim_due_wilo_briefs(now)
+        assert cid == chat_id and (await activity())['running']
+        await run(check)
+        generate.assert_not_awaited()
+        await finished(before)
+        status = await activity()
+        assert status['result'] == 'quiet' and status['last_at'] == noon // NS and status['items'] == [item]
+
+        # A changed thread can produce a single private follow-up, not another agenda.
+        now, next_slot = afternoon, wed
+        updated = {**sample_mail['threads'][0]['messages'][0], 'id': 'update', 'snippet': 'Tenggat maju ke besok.'}
+        provider.contents('alice', GMAIL, {'threads': [{'id': 'thread', 'messages': [updated]}]})
+        generate.return_value = _completion('Tenggat maju ke besok.')
+        await attempt(GMAIL_IDENTITY, SEARCH_THREADS, calls=1, containing='Tenggat maju ke besok.')
+        assert item['text'] in generate.await_args.args[1]['messages'][1]['content']
+        assert (await activity(id=item['id'], done=True))['items'][0]['done']
+        assert (await activity(id=item['id'], done=False))['items'] == [item]
+        assert not (await activity(remove=item['id']))['items']
+        for n in range(10):
+            full = await activity(text=f'Cek biaya {n}')
+        assert (await request('POST', '/wilo/activity', json={'text': 'Over limit'})).status_code == 409
+        for entry in full['items']:
+            await activity(id=entry['id'], done=True)
+        extra = (await activity(text='Terbaru'))['items'][0]
+        completed = (await activity(id=extra['id'], done=True))['items']
+        assert len(completed) == 10 and completed[-1]['text'] == 'Terbaru'
+        assert full['items'][0]['id'] not in {entry['id'] for entry in completed}
+        for entry in completed:
+            await activity(remove=entry['id'])
+
+        # Withdrawing consent after claim prevents even a read and restores the morning slot.
+        now = _ns('2025-03-05T12:00:00')
+        [(cid, check)] = await wilo.claim_due_wilo_briefs(now)
+        assert (await activity(daytime=False))['next_at'] == _ns('2025-03-06T07:30:00') // NS
+        provider.calls.clear()
+        await run(check)
+        assert not provider.calls
+
+        # Removing a suggestion dismisses this preview, not the whole thread.
+        now = _ns('2025-03-10T07:30:00')
+        for version, action in enumerate(('Cek biaya pengiriman', 'Cek revisi biaya')):
+            next_slot = now + 86400 * NS
+            snippet = f'Tolong {action.lower()}.'
+            message = {**updated, 'id': f'request-{version}', 'snippet': snippet}
+            provider.contents('alice', GMAIL, {'threads': [{'id': 'thread', 'messages': [message]}]})
+            generate.return_value = _completion(json.dumps({
+                'text': action, 'follow_ups': [{'mail': 1, 'text': action, 'evidence': snippet}],
+            }))
+            await attempt(GMAIL_IDENTITY, SEARCH_THREADS, calls=1, containing=action)
+            [suggestion] = (await activity())['items']
+            assert suggestion['text'] == action
+            assert not (await activity(remove=suggestion['id']))['items']
+            now, next_slot = next_slot, next_slot + 86400 * NS
+            if version == 0:
+                await attempt(GMAIL_IDENTITY, SEARCH_THREADS, containing='belum ada email baru')
+                assert not (await activity())['items']
+                now = next_slot
+        now, next_slot = tue, wed
+        provider.contents('alice', GMAIL, {'threads': sample_mail['threads']})
 
         # Busy chats do not read previews, and the unused lease remains available for recovery.
         before = await snapshot()
@@ -1870,6 +1969,7 @@ async def _check():
             assert (await request('POST', '/wilo/brief', json={'enabled': 'true'})).status_code in (400, 422)
             assert (await request('POST', '/wilo/brief', json={})).status_code in (400, 422)
             assert (await request('POST', '/wilo/brief', 'bob', json={'enabled': False})).status_code == 409
+            assert (await request('POST', '/wilo/activity', 'bob', json={'daytime': True})).status_code == 409
             assert (await request('POST', '/wilo/brief', 'admin', json={'enabled': False})).status_code == 404
             async with get_async_db_context() as db:
                 row = await db.get(Chat, chat_id)

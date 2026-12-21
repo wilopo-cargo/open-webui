@@ -35,6 +35,7 @@
 	import ChatParticipants from '$lib/components/common/ChatParticipants.svelte';
 	import TaskChip from '$lib/components/tasks/TaskChip.svelte';
 	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
+	import WiloActivity from './WiloActivity.svelte';
 	import { getChatContext } from './context';
 
 	const { isWilo, wiloIntro, toggleWiloBrief } = getChatContext();
@@ -50,6 +51,7 @@
 	export let history: any;
 	export let title = '';
 	export let tabbed = false;
+	export let showWiloActivity = false;
 	export let tabTitleEditor: Snippet | undefined = undefined;
 	export let tabActions: Snippet | undefined = undefined;
 	export let tabBarActions: Snippet | undefined = undefined;
@@ -111,8 +113,13 @@
 			disabled={$wiloIntro.pending}
 			on:click|stopPropagation={() => toggleWiloBrief()}
 		>
-			{$wiloIntro.brief === 'enabled' ? 'Jeda ringkasan' : 'Lanjutkan ringkasan'}
+			{$wiloIntro.brief === 'enabled' ? 'Jeda' : 'Lanjutkan'}<span class="max-sm:sr-only"> ringkasan</span>
 		</button>
+		{#if showWiloActivity}
+			{#key chat.id}
+				<WiloActivity pausePending={$wiloIntro.pending} />
+			{/key}
+		{/if}
 	{/if}
 {/snippet}
 

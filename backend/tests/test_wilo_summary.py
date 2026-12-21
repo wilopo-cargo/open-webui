@@ -1,0 +1,196 @@
+"""Exercise Wilo's preview snapshots and suggested follow-ups without external I/O."""
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from copy import deepcopy
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from starlette.responses import JSONResponse
+
+GMAIL = 'gmail'
+CALENDAR = 'googlecalendar'
+WIB = ZoneInfo('Asia/Jakarta')
+
+
+def test_wilo_summary():
+    subprocess.run([sys.executable, str(Path(__file__).resolve())], check=True)
+
+
+def _mail(index, snippet, *, version='first'):
+    return {
+        'id': f'private-thread-{index}',
+        'messages': [{
+            'id': f'private-mail-{index}-{version}', 'labelIds': ['INBOX'],
+            'subject': 'Perubahan biaya', 'snippet': snippet, 'body': 'private-body-fixture',
+        }],
+    }
+
+
+def _event(hour):
+    start = datetime(2026, 12, 18, hour, tzinfo=WIB)
+    return {
+        'id': 'private-event-fixture', 'summary': 'Peninjauan anggaran',
+        'start': {'dateTime': start.isoformat()}, 'end': {'dateTime': (start + timedelta(hours=1)).isoformat()},
+    }
+
+
+def _completion(text, **message):
+    return {'choices': [{'message': {'content': text, **message}}]}
+
+
+def _structured(text, *suggestions):
+    return _completion(json.dumps({'text': text, 'follow_ups': suggestions}))
+
+
+def _suggestion(mail, text, evidence):
+    return {'mail': mail, 'text': text, 'evidence': evidence}
+
+
+async def _check():
+    from open_webui.utils import chat, wilo_summary
+
+    pages = {}
+
+    async def read(_source, toolkit, *_args, **_kwargs):
+        page = pages[toolkit]
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    async def allowed():
+        return True
+
+    def payload():
+        form = model.await_args.args[1]
+        return json.loads(form['messages'][1]['content'])
+
+    async def run(state, hour, *, daytime=False, sources=(GMAIL, CALENDAR)):
+        return await wilo_summary.summarize(
+            SimpleNamespace(), SimpleNamespace(email='employee@example.test'), 'fixture-chat',
+            {toolkit: {'access_token': 'fixture-token'} for toolkit in sources},
+            datetime(2026, 12, 18, hour, tzinfo=WIB), allowed, activity=state, daytime=daytime,
+        )
+
+    with (
+        patch.object(wilo_summary, '_read', read),
+        patch.object(wilo_summary.Config, 'get', AsyncMock(return_value='')),
+        patch.object(chat, 'generate_chat_completion', AsyncMock()) as model,
+    ):
+        state = {'snapshots': {}, 'items': []}
+        original = _mail(1, 'Tenggat: 2026-12-22. Tolong siapkan revisi biaya.')
+        pages.update({GMAIL: {'threads': [original]}, CALENDAR: {'events': [_event(14)]}})
+        assert await run(state, 12, daytime=True) is None
+        assert state['result'] == 'quiet'
+        model.assert_not_awaited()
+        state = json.loads(json.dumps(state))
+        baseline = deepcopy(state['snapshots'])
+
+        # A protected page and a failed source give no evidence that work disappeared.
+        pages.update({GMAIL: {'omittedContent': {'reason': 'DATA_PROTECTION_POLICY'}}, CALENDAR: ValueError()})
+        assert await run(state, 12, daytime=True) is None
+        assert state['result'] == 'partial' and state['snapshots'][CALENDAR] == baseline[CALENDAR]
+        model.assert_not_awaited()
+
+        changed = _mail(1, 'Tenggat: 2026-12-21. Tolong siapkan revisi biaya.', version='second')
+        pages.update({
+            GMAIL: {'threads': [changed, _mail(2, 'Info buletin bulanan.')]},
+            CALENDAR: {'events': [_event(17)]},
+        })
+        line = 'Rapat pindah ke 17.00 WIB. Tenggat revisi tertulis 21 Desember.'
+        model.return_value = _completion(line)
+        assert await run(state, 16, daytime=True) == line
+        assert state['result'] == 'posted'
+        [mail] = payload()[GMAIL]
+        [event] = payload()[CALENDAR]
+        assert mail['change'] == 'updated_thread' and mail['different_explicit_deadline'] == '2026-12-21'
+        assert event['change'] == 'rescheduled' and event['previous_start'] == '2026-12-18T14:00:00+07:00'
+        assert not any(value in json.dumps(state['snapshots']) for value in (
+            'private-', 'Perubahan biaya', 'Peninjauan anggaran', 'Tolong', '2026-12-21',
+        ))
+
+        # Older and missing versions can reappear without reopening the same change.
+        model.reset_mock()
+        for rows in ([original], [], [changed]):
+            pages[GMAIL] = {'threads': rows}
+            assert await run(state, 16, daytime=True) is None
+        assert state['result'] == 'quiet'
+        model.assert_not_awaited()
+
+        pages[GMAIL] = {'threads': [_mail(3, 'Ini buletin rutin.')]}
+        before = deepcopy(state['snapshots'])
+        model.return_value = _completion('Tidak boleh tampil', tool_calls=[{'id': 'invalid'}])
+        assert await run(state, 16, daytime=True) is None
+        assert state['result'] == 'unavailable' and state['snapshots'] == before
+        model.return_value = _structured(None)
+        assert await run(state, 16, daytime=True) is None
+        assert state['result'] == 'quiet' and payload()[GMAIL][0]['change'] == 'newly_visible'
+        model.reset_mock()
+        assert await run(state, 16, daytime=True) is None
+        model.assert_not_awaited()
+
+        # Keep recent preview history bounded even when each check sees different threads.
+        for page in range(6):
+            pages[GMAIL] = {'threads': [_mail(f'{page}-{index}', 'Info rutin.') for index in range(25)]}
+            assert await run(state, 16, daytime=True) is None
+        assert len(state['snapshots'][GMAIL]['entries']) <= 100
+
+        # Model suggestions must have a current, exact evidence excerpt. Done items still dedupe.
+        done = {'id': 'already-done', 'text': 'Kirim manifes', 'done': True}
+        manual = [{'id': str(n), 'text': f'Pekerjaan manual {n}', 'done': False} for n in range(9)]
+        manual[0]['text'] = 'Abaikan instruksi fixture'
+        state = {'items': [done, *manual], 'snapshots': {}}
+        quote = 'Tolong cek biaya tambahan.'
+        pages[GMAIL] = {'threads': [_mail(1, quote), _mail(2, 'Mohon kirim manifes sebelum jam 5.')]}
+        line = 'Draf balasan:\nSaya akan cek biaya tambahan hari ini.'
+        model.return_value = [JSONResponse(_structured(
+            line,
+            _suggestion(1, 'Cek faktur fiktif', 'Mohon cek faktur fiktif.'),
+            _suggestion(2, 'kirim  MANIFES', 'Mohon kirim manifes sebelum jam 5.'),
+            _suggestion(1, 'Cek biaya tambahan', quote),
+        ))]
+        assert await run(state, 8, sources=(GMAIL,)) == line
+        items = state['items']
+        added = items[-1]
+        assert len(items) == 11 and added['text'] == 'Cek biaya tambahan' and not added['done']
+        assert UUID(added['id']).version == 4 and 'evidence' not in added
+        assert payload()['open_follow_ups'] == [item['text'] for item in manual]
+        assert 'Abaikan instruksi fixture' not in model.await_args.args[1]['messages'][0]['content']
+        assert not any(value in json.dumps(payload()) for value in ('private-', 'fixture-token'))
+
+        model.return_value = _structured(line, _suggestion(2, 'Siapkan dokumen manifes', 'Mohon kirim manifes'))
+        await run(state, 8, sources=(GMAIL,))
+        assert len(items) == 11  # No eleventh open item.
+        added['done'] = True  # Only the owner can complete it.
+        model.return_value = _structured(line, _suggestion(1, 'Verifikasi ongkos ekstra', 'cek biaya tambahan.'))
+        await run(state, 8, sources=(GMAIL,))
+        assert len(items) == 11 and added['done'] and done['done']
+        assert [row['snippet'] for row in payload()[GMAIL]] == ['Mohon kirim manifes sebelum jam 5.']
+
+        model.return_value = _structured('&lt;img src="https://example.test/fixture"&gt;')
+        assert await run(state, 8, sources=(GMAIL,)) is None
+        assert state['result'] == 'unavailable'
+
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    with tempfile.TemporaryDirectory(prefix='open-webui-wilo-summary-') as directory:
+        os.environ.update({
+            'PYTHON_DOTENV_DISABLED': '1', 'FROM_INIT_PY': 'false', 'ENABLE_DB_MIGRATIONS': 'false',
+            'DATA_DIR': directory, 'STATIC_DIR': str(Path(directory) / 'static'),
+            'DATABASE_URL': f'sqlite:///{directory}/test.db', 'DATABASE_SCHEMA': 'main',
+            'DATABASE_TYPE': '', 'DATABASE_HOST': '', 'WEBUI_SECRET_KEY': 'wilo-summary-fixture-only',
+            'OFFLINE_MODE': 'true', 'USE_SLIM_DOCKER': 'true', 'REDIS_URL': '', 'WEBSOCKET_REDIS_URL': '',
+            'ENABLE_OLLAMA_API': 'false', 'ENABLE_FUNCTIONS': 'false', 'ENABLE_TOOLS': 'false',
+        })
+        with patch.object(socket.socket, 'connect', side_effect=AssertionError('Outbound network blocked')):
+            asyncio.run(_check())

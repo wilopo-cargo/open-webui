@@ -7166,6 +7166,7 @@
 					{:else if !embedded}
 						<Navbar
 							tabbed={fullWidthTabs}
+							showWiloActivity={tabActive && (!fullWidthTabs || mainChatActive) && !isShared}
 							{tabTitleEditor}
 							{chatMenu}
 							{chatStatus}
@@ -7266,7 +7267,8 @@
 							<section class="m-auto max-w-md px-6 py-10 text-center text-base-900 dark:text-base-100">
 								<div class="mx-auto mb-4 w-fit [&>svg]:size-10"><WiloIcon /></div>
 								<h1 class="text-2xl font-medium tracking-tight">Kenalan dengan Wilo</h1>
-								<p class="mt-3 text-sm leading-6 text-base-600 dark:text-base-300">Wilo akan merangkum cuplikan email dan jadwal dari akun kerja yang kamu hubungkan. Ringkasan pertama muncul setelah satu akun terhubung. Setelah itu, ringkasan dikirim setiap Senin sampai Sabtu pukul 07.30 WIB. Kamu bisa menjedanya kapan saja.</p>
+								<p class="mt-3 text-sm leading-6 text-base-600 dark:text-base-300">Wilo merangkum cuplikan email dan jadwal dari akun kerja yang kamu hubungkan. Ringkasan pertama muncul setelah satu akun terhubung, lalu setiap Senin sampai Sabtu pukul 07.30 WIB. Kamu bisa menjedanya kapan saja.</p>
+								<p class="mt-2 text-sm leading-6 text-base-600 dark:text-base-300">Wilo juga menyimpan tindak lanjut di Aktivitas. Kamu bisa menandainya selesai atau menghapusnya. Draf balasan hanya muncul di chat, tidak dikirim.</p>
 								<button type="button" class="mt-6 rounded-full bg-base-900 px-6 py-3 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-4 disabled:opacity-50 dark:bg-white dark:text-base-900" disabled={$wiloControls.pending} on:click={() => wiloAction('start')}>Let's go</button>
 								{#if $wiloControls.error}<p role="alert" class="mt-3 text-sm">{$wiloControls.error}</p>{/if}
 							</section>
