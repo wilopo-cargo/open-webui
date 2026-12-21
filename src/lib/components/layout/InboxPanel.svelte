@@ -3,8 +3,10 @@
 	import dayjs from 'dayjs';
 	import { setInboxCount } from '$lib/stores/inbox';
 	import {
+		datasetStatusLabels,
 		inboxRequest,
 		inboxLabels,
+		isDatasetInboxItem,
 		type InboxItem,
 		type InboxPage
 	} from '$lib/apis/notifications/inbox';
@@ -158,6 +160,7 @@
 				>
 			</div>{/if}
 		{#each items as item, index (item.id)}
+			{@const dataset = isDatasetInboxItem(item) ? item.data : null}
 			{#if index === 0 || dateLabel(item.created_at) !== dateLabel(items[index - 1].created_at)}<div
 					class="px-2.5 pt-3 pb-1.5 text-[0.6875rem] font-normal leading-4 text-base-500 dark:text-base-400"
 				>
@@ -165,8 +168,9 @@
 				</div>{/if}
 			<button
 				type="button"
-				class="my-0.5 flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-start font-normal hover:bg-base-100 dark:hover:bg-base-900 transition-colors duration-75 disabled:opacity-60"
-				disabled={!!selecting}
+				class="my-0.5 flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-start font-normal hover:bg-base-100 dark:hover:bg-base-900 transition-colors duration-75 aria-disabled:opacity-60"
+				aria-disabled={!!selecting}
+				aria-haspopup={dataset ? 'dialog' : undefined}
 				on:click={() => select(item)}
 			>
 				<span class="sr-only">{$i18n.t(item.read_at ? 'Read' : 'Unread')}</span>
@@ -209,15 +213,26 @@
 							{shortTime(item.created_at)}
 						</time>
 					</div>
-					{#if item.title}
+					{#if dataset || item.title}
 						<div
 							class="mt-0.5 truncate text-xs leading-[1.125rem] text-base-600 dark:text-base-400"
-							title={item.title}
+							title={dataset?.name ?? item.title}
 						>
-							{item.title}
+							{dataset?.name ?? item.title}
 						</div>
 					{/if}
-					{#if item.preview || item.data.message}
+					{#if dataset}
+						<div class="mt-0.5 flex gap-2 text-xs text-base-600 dark:text-base-400">
+							<span class="min-w-0 flex-1 truncate" title={dataset.slug}>{dataset.slug}</span>
+							{#if item.event_type === 'dataset.requested'}
+								<span class="shrink-0">
+									{dataset.status === 'pending'
+										? $i18n.t('Review')
+										: $i18n.t(datasetStatusLabels[dataset.status])}
+								</span>
+							{/if}
+						</div>
+					{:else if item.preview || item.data.message}
 						<div
 							class="mt-0.5 {item.resource_type
 								? 'line-clamp-1'

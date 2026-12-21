@@ -5,12 +5,19 @@
 	import { mobile, showTabs, showSidebar, socket, onSocketRestored, user } from '$lib/stores';
 	import { commentLink } from '$lib/utils';
 	import { refreshInboxCount, setInboxCount } from '$lib/stores/inbox';
-	import { inboxRequest, type InboxItem } from '$lib/apis/notifications/inbox';
-	import InboxPanel from './InboxPanel.svelte';
+	import {
+		inboxRequest,
+		isDatasetInboxItem,
+		type DatasetInboxItem,
+		type InboxItem
+	} from '$lib/apis/notifications/inbox';
+	import DatasetAccessDialog from './DatasetAccessDialog.svelte';
+	import type InboxPanel from './InboxPanel.svelte';
 	import Comments from '$lib/components/comments/Comments.svelte';
 	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
 	export let panel: InboxPanel | undefined = undefined;
 	let comments: CommentsRequest | null = null;
+	let datasetItem: DatasetInboxItem | null = null;
 	let alive = true;
 	let timer: ReturnType<typeof setTimeout>;
 	let connection: import('socket.io-client').Socket | null = null;
@@ -38,6 +45,10 @@
 	export const select = async (item: InboxItem) => {
 		const current = await inboxRequest<InboxItem>(`/${encodeURIComponent(item.id)}`, 'PATCH');
 		if (!alive) return;
+		if (isDatasetInboxItem(current)) {
+			if ($page.state.inbox) datasetItem = current;
+			return;
+		}
 		if (!current.resource_type) return;
 		const state = { inbox: $page.state.inbox, inboxUserId: $page.state.inboxUserId };
 		if ($mobile) showSidebar.set(false);
@@ -94,3 +105,12 @@
 
 <svelte:window on:focus={changed} />
 <Comments modal bind:view={comments} />
+{#if datasetItem}
+	{#key datasetItem.id}
+		<DatasetAccessDialog
+			item={datasetItem}
+			onClose={() => (datasetItem = null)}
+			onDecision={refresh}
+		/>
+	{/key}
+{/if}

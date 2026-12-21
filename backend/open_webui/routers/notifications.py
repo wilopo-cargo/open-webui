@@ -1,22 +1,24 @@
 from __future__ import annotations
 
-from typing import Any
 import logging
 import time
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
-from open_webui.internal.db import get_async_session
-from open_webui.models.notifications import Notification, emit_changes
-from open_webui.utils.inbox import hydrate, visible_clause
-from pydantic import BaseModel
-
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.internal.db import get_async_session
 from open_webui.models.config import Config
+from open_webui.models.notifications import Notification, emit_changes
 from open_webui.utils.access_control import has_permission
-from open_webui.utils.auth import get_verified_user
+from open_webui.utils.auth import get_human_user, get_verified_user
+from open_webui.utils.inbox import (
+    dataset_item_data,
+    dataset_visible_clause,
+    hydrate,
+    resolve_dataset_request,
+    visible_clause,
+)
 from open_webui.utils.notifications import (
     create_target,
     delete_target,
@@ -26,6 +28,9 @@ from open_webui.utils.notifications import (
     test_target,
     update_target,
 )
+from pydantic import BaseModel
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
 
@@ -143,6 +148,46 @@ async def read_inbox_item(id: str, user=Depends(get_verified_user), db: AsyncSes
     await db.commit()
     await emit_changes({user.id})
     return response
+
+
+@router.post('/inbox/{id}/dataset/{decision}')
+async def decide_inbox_dataset(
+    request: Request,
+    id: str,
+    decision: Literal['approve', 'reject'],
+    user=Depends(get_human_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.utils.sites import decide_dataset
+
+    await _check_notifications_enabled()
+    data = await db.scalar(
+        select(Notification.data).where(
+            dataset_visible_clause(user),
+            Notification.id == id,
+            Notification.event_type == 'dataset.requested',
+        )
+    )
+    if data is None:
+        raise HTTPException(404, 'Notification not found')
+    if data['status'] != 'pending':
+        raise HTTPException(409, 'This dataset request is no longer pending.')
+
+    # Do not hold a database connection during the publisher call.
+    await db.commit()
+    try:
+        resolution = await decide_dataset(request, user, dataset_item_data(data), decision)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            changed = await resolve_dataset_request(id, data, 'stale', db=db)
+            await db.commit()
+            await emit_changes(changed)
+        raise
+
+    changed = await resolve_dataset_request(id, data, resolution, db=db)
+    await db.commit()
+    await emit_changes(changed)
+    return {'status': resolution}
 
 
 class NotificationTargetForm(BaseModel):
