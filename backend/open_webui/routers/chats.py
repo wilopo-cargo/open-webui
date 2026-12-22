@@ -2270,6 +2270,8 @@ async def fork_chat_by_id(
     chat = await Chats.get_accessible_chat_by_id(id, user, db=db)
     if not chat:
         chat = ChatResponse.model_validate(await get_shared_chat_by_id(id, user=user, db=db))
+    if is_wilo_chat(chat):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     is_snapshot = chat.id == chat.share_id
     is_owner = chat.user_id == user.id
@@ -2399,6 +2401,9 @@ async def clone_chat_by_id(
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if chat:
+        if is_wilo_chat(chat):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
         updated_chat = {
             **chat.chat,
             'originalChatId': chat.id,
@@ -2479,6 +2484,8 @@ async def clone_shared_chat_by_id(
 
     if not chat:
         raise chat_not_found()
+    if is_wilo_chat(chat):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     updated_chat = {
         **(await shared_chat_response(chat, user, db=db))['chat'],

@@ -1915,6 +1915,8 @@
 			selectedToolIds = selectedToolIds.filter((id) => {
 				const tool = ($tools as any[]).find((tool) => tool.id === id);
 				if (tool?.authenticated !== false) return true;
+				// Wilo offers optional connections in its intro, not as required composer tools.
+				if ($activeWiloChat) return false;
 				const parts = id.split(':');
 				pendingOAuthTools.push({
 					id,
@@ -5216,8 +5218,8 @@
 		}
 	};
 
-	// Note chats can't be forked.
-	const forkHandler = embedded && !tabbed ? null : handleForkChat;
+	$: forkHandler =
+		(embedded && !tabbed) || $activeWiloChat || chat?.meta?.wilo_private ? null : handleForkChat;
 
 	const clearCommandInput = () => {
 		messageInput?.setText('');

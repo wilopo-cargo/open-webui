@@ -179,14 +179,14 @@ async def _resolve_grant(request, user, toolkit, connection):
         if not client_id:
             return None
         manager = request.app.state.oauth_client_manager
-        # A rejected refresh removes the old session. Distinguish it from a first ERP sign-in.
-        if toolkit == 'erp' and not await OAuthSessions.get_session_by_provider_and_user_id(client_id, user.id):
-            return {'client_id': client_id, 'action': 'connect'}
         token = await manager.get_oauth_token(user.id, client_id)
         if token is None:
-            if await OAuthSessions.get_session_by_provider_and_user_id(client_id, user.id):
-                return {'failed': True}
-            return {'client_id': client_id, 'action': 'reconnect' if toolkit == 'erp' else 'connect'}
+            session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user.id)
+            if not session:
+                return {'client_id': client_id, 'action': 'connect'}
+            if toolkit == 'erp' and not session.token:
+                return {'client_id': client_id, 'action': 'reconnect'}
+            return {'failed': True}
         action = {'client_id': client_id, 'action': 'reconnect'}
         access = token.get('access_token')
         if not access or not token.get('refresh_token'):
@@ -488,6 +488,8 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
     async def still_allowed():
         nonlocal defer
+        if defer:
+            return False
         current, preset = await _owner_model(request, owner)
         if not preset or current.email != user.email or preset.get('info') != model.get('info'):
             return False

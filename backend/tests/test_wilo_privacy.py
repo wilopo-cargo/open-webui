@@ -193,7 +193,7 @@ async def _check():
 
     async with async_engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-    await Config.upsert({'folders.enable': True, 'user.permissions': {'chat': {'delete': True, 'share': True}}})
+    await Config.upsert({'folders.enable': True, 'user.permissions': {'chat': {'delete': True, 'share': True, 'import': True}}})
     async with get_async_db_context() as db:
         for user in users.values():
             db.add(User(id=user.id, name=user.name, email=user.email, role=user.role,
@@ -221,7 +221,7 @@ async def _check():
             private_id = (await request('POST', f'{CHATS}/wilo', OWNER)).json()['id']
             child = await Chats.insert_new_chat(
                 'wilo-child', OWNER, ChatForm(chat={'title': 'Private follow-up'}),
-                internal_meta={'internal': True, 'type': 'subagent', 'parent_chat_id': private_id},
+                internal_meta={'internal': True, 'type': 'subagent', 'parent_chat_id': private_id, 'wilo_private': True},
             )
             path = f'{CHATS}/{private_id}'
             async with get_async_db_context() as db:
@@ -243,6 +243,11 @@ async def _check():
 
             for method, url, body in _direct_requests(private_id):
                 await request(method, url, expected=404, body=body)
+            await request('POST', f'{path}/clone', OWNER, expected=403, body={})
+            await request('POST', f'{path}/fork', OWNER, expected=403, body={'message_id': MESSAGE})
+            await request('POST', f'{path}/clone', OTHER, expected=404, body={})
+            await request('POST', f'{path}/fork', OTHER, expected=404, body={'message_id': MESSAGE})
+            await request('POST', f'{CHATS}/{child.id}/fork', OWNER, expected=403, body={'message_id': MESSAGE})
             await request('GET', f'{CHATS}/{child.id}', expected=404)
             await request('GET', path, OTHER, expected=404)
             await request('GET', f'{CHATS}/share/{SHARE}', None, expected=404)
@@ -327,6 +332,14 @@ async def _check():
             assert detail['write_access'] is True
             assert detail['chat']['history']['messages'][MESSAGE]['content'] == SECRET + ' (owner edit)'
             await _check_feedback(request, detail)
+
+            # Admins can clone ordinary chats by ID through the shared route, but not their own Wilo.
+            admin_id = (await request('POST', f'{CHATS}/wilo', ADMIN)).json()['id']
+            await request('POST', f'{CHATS}/{admin_id}/clone/shared', ADMIN, expected=403)
+            for action, body in (('clone', {}), ('fork', {'message_id': MESSAGE})):
+                copy = (await request('POST', f'{CHATS}/{ORDINARY}/{action}', OWNER, body=body)).json()
+                assert copy['user_id'] == OWNER and copy['id'] != ORDINARY
+                assert ORDINARY_CONTENT in (await request('GET', f'{CHATS}/{copy["id"]}', OWNER)).text
 
     await async_engine.dispose()
 

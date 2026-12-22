@@ -81,6 +81,7 @@ from open_webui.env import (
     ENABLE_OAUTH_EMAIL_FALLBACK,
     ENABLE_OAUTH_ID_TOKEN_COOKIE,
     ENABLE_TOOL_SERVERS,
+    ERP_MCP_SERVER_ID,
     OAUTH_CLIENT_INFO_ENCRYPTION_KEY,
     OAUTH_MAX_SESSIONS_PER_USER,
     REDIS_KEY_PREFIX,
@@ -1260,7 +1261,7 @@ class OAuthClientManager(OAuthSessionRefresher):
         try:
             # Get the OAuth session
             session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user_id)
-            if not session:
+            if not session or not session.token:
                 log.debug('No OAuth session found for user %s, client_id %s', user_id, client_id)
                 return None
 
@@ -1273,12 +1274,13 @@ class OAuthClientManager(OAuthSessionRefresher):
                 refreshed_token = await self._refresh_token(session)
                 if refreshed_token:
                     return refreshed_token
+                log.warning('Token refresh failed for user %s, client_id %s', user_id, client_id)
+                if client_id == f'mcp:{ERP_MCP_SERVER_ID or "erp"}':
+                    # Keep only the connection history until the owner reconnects or disconnects.
+                    await OAuthSessions.update_session_by_id(session.id, {})
                 else:
-                    log.warning(
-                        f'Token refresh failed for user {user_id}, client_id {session.provider}, deleting session {session.id}'
-                    )
                     await OAuthSessions.delete_session_by_id(session.id)
-                    return None
+                return None
             return session.token
 
         except Exception as e:

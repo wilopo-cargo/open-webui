@@ -404,10 +404,22 @@ async def _check_erp(request, callback, provider, connections, model, chat_id):
     await provider.set_grant('alice', ERP, expires_at=1)
     with patch.object(provider.oauth, '_perform_token_refresh', side_effect=TimeoutError):
         await status()  # A temporary failure is not a revoked grant.
-    with patch.object(provider.oauth, '_perform_token_refresh', return_value=None):
+    # The tool catalog can discover the rejection before Wilo opens.
+    with patch.object(provider.oauth, '_perform_token_refresh', return_value=None) as refresh:
+        assert await get_token('alice', client_id(ERP)) is None
         await status('reconnect')
-    assert not await OAuthSessions.get_session_by_provider_and_user_id(client_id(ERP), 'alice')
+        await status('reconnect')
+        refresh.assert_awaited_once()
+    assert not (await OAuthSessions.get_session_by_provider_and_user_id(client_id(ERP), 'alice')).token
     assert await OAuthSessions.get_session_by_provider_and_user_id(client_id(ERP), 'bob')
+
+    redirect = (await request('POST', path)).json()['redirect_url']
+    state = parse_qs(urlsplit(redirect).query)['state'][0]
+    with patch.object(client, 'fetch_access_token', return_value=provider.token('alice', ERP)):
+        await callback(ERP, state, code='reconnect-code')
+    await status()
+    assert await OAuthSessions.delete_sessions_by_user_id_and_provider('alice', client_id(ERP))
+    await status('connect')
     connections.pop()
     ids.pop()
 
@@ -1169,6 +1181,21 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         held, messages = await snapshot()
         assert messages == original[1] and held.wilo_next_brief_at == now + 300 * NS
         assert await update_wilo_call(chat_id, 'alice', 'late', 'end')
+
+        # The source check interrupted the brief, but the call ends before the worker's final check.
+        async def interrupted_summary(request, user, cid, sources, today, still_allowed, **kwargs):
+            await update_wilo_call(cid, user.id, 'short', 'start')
+            await still_allowed()
+            await update_wilo_call(cid, user.id, 'short', 'end')
+
+        now = held.wilo_next_brief_at
+        [(cid, retry)] = await wilo.claim_due_wilo_briefs(now)
+        with patch('open_webui.utils.wilo_summary.summarize', new=interrupted_summary):
+            await run(retry)
+        held, messages = await snapshot()
+        assert messages == original[1] and held.wilo_next_brief_at == now + 300 * NS
+        emit.assert_not_awaited()
+
         now = held.wilo_next_brief_at
         [(cid, recovered)] = await wilo.claim_due_wilo_briefs(now)
         assert cid == chat_id
@@ -2161,7 +2188,7 @@ if __name__ == '__main__':
             'LICENSE_BLOB_PATH': '', 'ENV': 'test', 'OFFLINE_MODE': 'true', 'USE_SLIM_DOCKER': 'true',
             'ENABLE_FUNCTIONS': 'false', 'ENABLE_TOOLS': 'false', 'REDIS_URL': '',
             'ENABLE_PLUGINS': 'true', 'ENABLE_TOOL_SERVERS': 'true', 'ENABLE_OLLAMA_API': 'false',
-            'WEBSOCKET_REDIS_URL': '', 'WEBSOCKET_MANAGER': '',
+            'ERP_MCP_SERVER_ID': 'erp', 'WEBSOCKET_REDIS_URL': '', 'WEBSOCKET_MANAGER': '',
         })
         with ExitStack() as stack:
             provider_logs = io.StringIO()
