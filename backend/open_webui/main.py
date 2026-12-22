@@ -148,7 +148,14 @@ from open_webui.events import (
 from open_webui.internal.db import engine, get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.channels import Channels
-from open_webui.models.chats import WILO_MODEL_ID, ChatForm, Chats, get_wilo_preset, is_owner_wilo_chat
+from open_webui.models.chats import (
+    WILO_MODEL_ID,
+    ChatForm,
+    Chats,
+    get_wilo_preset,
+    is_foreign_wilo_chat,
+    is_owner_wilo_chat,
+)
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
 from open_webui.models.messages import Messages
@@ -223,6 +230,7 @@ from open_webui.runs import (
     cleanup_run,
     create_run,
     get_response_streams_by_chat_id,
+    get_run_item_ids,
     has_active_runs,
     list_run_ids_by_item_id,
     list_runs,
@@ -1125,6 +1133,8 @@ async def chat_completion(
     if not isinstance(chat_id, str):
         raise HTTPException(400, 'Invalid chat ID.')
     existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    if existing_chat and is_foreign_wilo_chat(existing_chat, user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     wilo = is_owner_wilo_chat(existing_chat, user.id)
     model_id = form_data.get('model')
     if wilo:
@@ -2294,7 +2304,12 @@ async def verify_chat_ownership(chat_id: str | None, user) -> None:
             detail='Channel chats are not supported on this endpoint',
         )
 
-    if not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS) and not await Chats.is_chat_owner(chat_id, user.id):
+    allowed = (
+        await Chats.chat_exists_for_viewer(chat_id, user.id)
+        if user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS
+        else await Chats.is_chat_owner(chat_id, user.id)
+    )
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.DEFAULT(),
@@ -2330,8 +2345,16 @@ async def chat_action(request: Request, action_id: str, form_data: dict, user=De
 
 
 # A run is a model reply (or sub-agent run) still generating in a chat.
+async def _foreign_wilo_runs(redis, run_ids: list[str], viewer_id: str) -> set[str]:
+    items = await get_run_item_ids(redis, run_ids)
+    private_ids = await Chats.get_foreign_wilo_chat_ids(set(items.values()), viewer_id)
+    return {run_id for run_id, item_id in items.items() if item_id in private_ids}
+
+
 @app.post('/api/v1/runs/{run_id}/cancel')
 async def cancel_run_endpoint(request: Request, run_id: str, user=Depends(get_admin_user)):
+    if await _foreign_wilo_runs(request.app.state.redis, [run_id], user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     try:
         result = await stop_run(request.app.state.redis, run_id)
         return result
@@ -2341,7 +2364,10 @@ async def cancel_run_endpoint(request: Request, run_id: str, user=Depends(get_ad
 
 @app.get('/api/v1/runs')
 async def list_runs_endpoint(request: Request, user=Depends(get_admin_user)):
-    return {'runs': await list_runs(request.app.state.redis)}
+    redis = request.app.state.redis
+    run_ids = await list_runs(redis)
+    private_runs = await _foreign_wilo_runs(redis, run_ids, user.id)
+    return {'runs': [run_id for run_id in run_ids if run_id not in private_runs]}
 
 
 @app.get('/api/v1/chats/{chat_id:path}/runs')
@@ -2355,6 +2381,8 @@ async def list_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=Dep
     else:
         chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write')
         if chat is None:
+            if not await Chats.chat_exists_for_viewer(chat_id, user.id):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
             return {'run_ids': []}
 
     run_ids = await list_run_ids_by_item_id(request.app.state.redis, chat_id)

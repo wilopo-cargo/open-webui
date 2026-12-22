@@ -553,11 +553,16 @@ class ChatMessageTable:
         skip: int = 0,
         limit: int = 50,
         db: Optional[AsyncSession] = None,
+        *,
+        viewer_id: str,
     ) -> list[ChatMessageModel]:
+        from open_webui.models.chats import Chat, wilo_chat_scope
+
         async with get_async_db_context(db) as db:
             result = await db.execute(
                 select(ChatMessage)
-                .filter_by(user_id=user_id)
+                .outerjoin(Chat, Chat.id == ChatMessage.chat_id)
+                .where(ChatMessage.user_id == user_id, wilo_chat_scope(viewer_id))
                 .order_by(ChatMessage.created_at.desc(), ChatMessage.id)
                 .offset(skip)
                 .limit(limit)
@@ -573,9 +578,17 @@ class ChatMessageTable:
         skip: int = 0,
         limit: int = 100,
         db: Optional[AsyncSession] = None,
+        *,
+        viewer_id: str,
     ) -> list[ChatMessageModel]:
+        from open_webui.models.chats import Chat, wilo_chat_scope
+
         async with get_async_db_context(db) as db:
-            stmt = select(ChatMessage).filter_by(model_id=model_id)
+            stmt = (
+                select(ChatMessage)
+                .outerjoin(Chat, Chat.id == ChatMessage.chat_id)
+                .where(ChatMessage.model_id == model_id, wilo_chat_scope(viewer_id))
+            )
             if start_date:
                 stmt = stmt.filter(ChatMessage.created_at >= start_date)
             if end_date:
@@ -593,14 +606,18 @@ class ChatMessageTable:
         skip: int = 0,
         limit: int = 50,
         db: Optional[AsyncSession] = None,
+        *,
+        viewer_id: str,
     ) -> list[str]:
         """Get distinct chat_ids that used a specific model."""
+        from open_webui.models.chats import Chat, wilo_chat_scope
 
         async with get_async_db_context(db) as db:
-            stmt = select(
-                ChatMessage.chat_id,
-                func.max(ChatMessage.created_at).label('last_message_at'),
-            ).filter(ChatMessage.model_id == model_id)
+            stmt = (
+                select(ChatMessage.chat_id, func.max(ChatMessage.created_at).label('last_message_at'))
+                .outerjoin(Chat, Chat.id == ChatMessage.chat_id)
+                .where(ChatMessage.model_id == model_id, wilo_chat_scope(viewer_id))
+            )
             if start_date:
                 stmt = stmt.filter(ChatMessage.created_at >= start_date)
             if end_date:

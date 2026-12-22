@@ -68,12 +68,19 @@ def _wilo_chat_id(user_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f'open-webui:wilo:{user_id}'))
 
 
+def is_wilo_chat(chat) -> bool:
+    meta = chat.meta or {}
+    return meta.get('wilo') is True or meta.get('wilo_private') is True
+
+
+def is_foreign_wilo_chat(chat, viewer_id: str | None) -> bool:
+    """Apply Wilo privacy before checking the route's other access rules."""
+    return (viewer_id is None or chat.user_id != viewer_id) and is_wilo_chat(chat)
+
+
 def is_owner_wilo_chat(chat, user_id: str) -> bool:
     return bool(
-        chat
-        and chat.user_id == user_id
-        and (chat.meta or {}).get('wilo') is True
-        and chat.id == _wilo_chat_id(user_id)
+        chat and chat.user_id == user_id and (chat.meta or {}).get('wilo') is True and chat.id == _wilo_chat_id(user_id)
     )
 
 
@@ -280,6 +287,12 @@ class Chat(Base):  # database table mapping for chat entity
     )
 
 
+def wilo_chat_scope(viewer_id: str | None, *, meta=Chat.meta, owner_id=Chat.user_id) -> ColumnElement[bool]:
+    """SQL equivalent of not is_foreign_wilo_chat, also for saved snapshots."""
+    ordinary = and_(meta['wilo'].as_boolean().is_not(True), meta['wilo_private'].as_boolean().is_not(True))
+    return ordinary if viewer_id is None else or_(owner_id.is_not_distinct_from(viewer_id), ordinary)
+
+
 class ChatModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)  # allows ORM model binding
     id: str
@@ -313,7 +326,7 @@ class ChatModel(BaseModel):
             return meta
         return {
             key: value for key, value in meta.items()
-            if key != 'wilo_activity' and not key.startswith(('wilo_first_', 'wilo_claim_'))
+            if key != 'wilo_activity' and not key.startswith(('wilo_first_', 'wilo_claim_', 'wilo_call'))
         }
 
     @field_validator('variables', mode='before')
@@ -831,6 +844,12 @@ class ChatTable:
     ) -> ChatModel | None:
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
+            parent_id = (internal_meta or {}).get('parent_chat_id')
+            if parent_id and await session.scalar(
+                select(exists().where(Chat.id == parent_id, Chat.user_id == user_id, ~wilo_chat_scope(None)))
+            ):
+                # A timer or sub-agent may contain private context from its parent.
+                internal_meta = {**internal_meta, 'wilo_private': True}
             chat = ChatModel(
                 **{
                     'id': id,
@@ -884,7 +903,9 @@ class ChatTable:
         self, user_id: str, folder_id: str, db: AsyncSession | None = None
     ) -> list[str]:
         async with get_async_db_context(db) as session:
-            result = await session.execute(select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id))
+            result = await session.execute(
+                select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id).where(wilo_chat_scope(None))
+            )
             return list(result.scalars().all())
 
     async def get_children_by_parent_id(self, parent_chat_id: str, user_id: str) -> list:
@@ -1614,7 +1635,7 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             chat = await session.get(Chat, chat_id)
-            if not chat or (chat.meta or {}).get('wilo') is True:
+            if not chat or is_wilo_chat(chat):
                 return None
 
             # If already shared, just update the existing snapshot
@@ -1641,7 +1662,7 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             record = await session.get(Chat, chat_id)
-            if record and (record.meta or {}).get('wilo') is True:
+            if record and is_wilo_chat(record):
                 return None
             if not record or not record.share_id:
                 return await self.insert_shared_chat_by_chat_id(chat_id, db=session)
@@ -1674,7 +1695,7 @@ class ChatTable:
         try:
             async with get_async_db_context(db) as session:
                 chat = await session.get(Chat, id)
-                if chat is None or ((chat.meta or {}).get('wilo') is True and share_id is not None):
+                if chat is None or (is_wilo_chat(chat) and share_id is not None):
                     return None
                 chat.share_id = share_id
                 await session.commit()
@@ -1797,12 +1818,16 @@ class ChatTable:
         skip: int = 0,
         limit: int = 50,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
             stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
                 user_id=user_id
             )
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
+            if viewer_id is not None and viewer_id != user_id:
+                stmt = stmt.where(wilo_chat_scope(viewer_id))
             if not include_archived:
                 stmt = stmt.filter_by(archived=False)
 
@@ -1935,9 +1960,18 @@ class ChatTable:
             result = await session.execute(select(Chat.id, Chat.user_id).filter(Chat.id.in_(chat_ids)))
             return dict(result.all())
 
+    async def get_foreign_wilo_chat_ids(self, chat_ids, viewer_id: str, db: AsyncSession | None = None) -> set[str]:
+        if not chat_ids:
+            return set()
+        async with get_async_db_context(db) as session:
+            return set(
+                await session.scalars(select(Chat.id).where(Chat.id.in_(chat_ids), ~wilo_chat_scope(viewer_id)))
+            )
+
     async def get_chats_by_model_id(
         self,
         model_id: str,
+        viewer_id: str,
         filter: dict | None = None,
         skip: int = 0,
         limit: int = 50,
@@ -1967,7 +2001,7 @@ class ChatTable:
                 select(Chat.id, Chat.user_id, Chat.title, Chat.updated_at, User.name.label('user_name'))
                 .join(chat_ids, chat_ids.c.chat_id == Chat.id)
                 .outerjoin(User, User.id == Chat.user_id)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(Chat.meta['internal'].as_boolean().is_not(True), wilo_chat_scope(viewer_id))
             )
 
             order_by = filter.get('order_by') if filter else None
@@ -2011,12 +2045,14 @@ class ChatTable:
         self,
         id: str,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str | None = None,
     ) -> ChatModel | None:
-        """Fetch a chat by PK, auto-sanitizing null bytes on read."""
+        """Fetch a chat by PK. A viewer ID applies Wilo privacy, not other access rules."""
         try:
             async with get_async_db_context(db) as session:
                 chat_item = await session.get(Chat, id)
-                if chat_item is None:
+                if chat_item is None or (viewer_id is not None and is_foreign_wilo_chat(chat_item, viewer_id)):
                     return None
 
                 model = await self._with_history(chat_item, db=session)
@@ -2101,7 +2137,7 @@ class ChatTable:
     ) -> ChatModel | None:
         if user.role not in {'user', 'admin'}:
             return None
-        chat = chat if chat is not None else await self.get_chat_by_id(id, db=db)
+        chat = chat if chat is not None else await self.get_chat_by_id(id, db=db, viewer_id=user.id)
         if chat and await self.has_chat_access(id, user, db=db, permission=permission, chat=chat):
             return ChatModel.model_validate(chat)
         return None
@@ -2121,12 +2157,10 @@ class ChatTable:
             async with get_async_db_context(db) as session:
                 result = await session.execute(select(Chat.user_id, Chat.meta, Chat.folder_id).filter_by(id=id))
                 chat = result.first()
-        if not chat:
+        if not chat or is_foreign_wilo_chat(chat, user.id):
             return False
         if chat.user_id == user.id or user.role == 'admin' and permission == 'read' and ENABLE_ADMIN_CHAT_ACCESS:
             return True
-        if (chat.meta or {}).get('wilo') is True:
-            return False
         from open_webui.models.shared_chats import SharedChats
 
         shared = await SharedChats.get_by_chat_id(id, db=db)
@@ -2171,6 +2205,11 @@ class ChatTable:
             for m in (chat.chat.get('history', {}).get('messages') or {}).values()
         }
         return [run_id for run_id in run_ids if actors.get(run_id, chat.user_id) == user_id]
+
+    async def chat_exists_for_viewer(self, id: str, viewer_id: str, db: AsyncSession | None = None) -> bool:
+        """Check existence without disclosing another user's Wilo chat."""
+        async with get_async_db_context(db) as session:
+            return await session.scalar(select(exists().where(Chat.id == id, wilo_chat_scope(viewer_id))))
 
     async def is_chat_owner(self, id: str, user_id: str, db: AsyncSession | None = None) -> bool:
         """
@@ -2272,9 +2311,9 @@ class ChatTable:
                 in_progress_chats[chat_id] = (folder_id, waiting or has_pending_tool_approval(output), updated_at)
             return in_progress_chats
 
-    async def get_chats(self, skip: int = 0, limit: int = 50, db: AsyncSession | None = None) -> list[ChatModel]:
+    async def get_chats(self, viewer_id: str, db: AsyncSession | None = None) -> list[ChatModel]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat).where(Chat.meta['internal'].as_boolean().is_not(True))
+            stmt = select(Chat).where(Chat.meta['internal'].as_boolean().is_not(True), wilo_chat_scope(viewer_id))
             result = await session.execute(stmt.order_by(Chat.updated_at.desc()))
             all_chats = result.scalars().all()
             return await self._with_histories(all_chats, db=session)
@@ -2622,14 +2661,14 @@ class ChatTable:
         unread_for_user_id: str | None = None,
         db: AsyncSession | None = None,
     ) -> list[dict]:
-        """Get chats in a folder across ALL users. Returns dicts with user_id."""
+        """Get ordinary chats in a folder across all users. Returns dicts with user_id."""
         async with get_async_db_context(db) as session:
             stmt = (
                 select(Chat.id, Chat.title, Chat.user_id, Chat.updated_at, Chat.created_at, Chat.last_read_at)
                 .filter_by(folder_id=folder_id)
                 .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(Chat.meta['internal'].as_boolean().is_not(True), wilo_chat_scope(None))
             )
             stmt = stmt.order_by(*chat_list_order(sort_by, sort_dir, unread_for_user_id))
 
@@ -2686,6 +2725,7 @@ class ChatTable:
             Chat.folder_id == folder_id,
             Chat.archived.is_(False),
             Chat.meta['internal'].as_boolean().is_not(True),
+            wilo_chat_scope(None),
         ]
 
         # Same matching as the sidebar search: the phrase, or every term.
@@ -2903,6 +2943,7 @@ class ChatTable:
             Chat.folder_id == folder_id,
             Chat.archived.is_(False),
             Chat.meta['internal'].as_boolean().is_not(True),
+            wilo_chat_scope(None),
         )
         return await Tags.get_tag_counts('chat', chat_ids, db=db)
 
@@ -2917,7 +2958,9 @@ class ChatTable:
         async with get_async_db_context(db) as session:
             row = (
                 await session.execute(
-                    select(Chat.meta).filter_by(id=id, folder_id=folder_id, **({'user_id': user_id} if user_id else {}))
+                    select(Chat.meta)
+                    .filter_by(id=id, folder_id=folder_id, **({'user_id': user_id} if user_id else {}))
+                    .where(wilo_chat_scope(None))
                 )
             ).one_or_none()
             if row is None:
@@ -2960,7 +3003,9 @@ class ChatTable:
         async with get_async_db_context(db) as session:
             row = (
                 await session.execute(
-                    select(Chat.meta).filter_by(id=id, folder_id=folder_id, **({'user_id': user_id} if user_id else {}))
+                    select(Chat.meta)
+                    .filter_by(id=id, folder_id=folder_id, **({'user_id': user_id} if user_id else {}))
+                    .where(wilo_chat_scope(None))
                 )
             ).one_or_none()
             if row is None:
@@ -2983,7 +3028,7 @@ class ChatTable:
                 .filter_by(folder_id=folder_id)
                 .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(Chat.meta['internal'].as_boolean().is_not(True), wilo_chat_scope(None))
             )
             result = await session.execute(stmt)
             return result.scalar_one()
@@ -3010,7 +3055,7 @@ class ChatTable:
         try:
             async with get_async_db_context(db) as session:
                 chat = await session.get(Chat, id)
-                if chat is None or ((chat.meta or {}).get('wilo') is True and folder_id is not None):
+                if chat is None or is_foreign_wilo_chat(chat, user_id) or (is_wilo_chat(chat) and folder_id is not None):
                     return None
                 chat.folder_id = folder_id
                 if chat.user_id == user_id:
@@ -3068,8 +3113,13 @@ class ChatTable:
             return 0
 
         async with get_async_db_context(db) as session:
-            stmt = select(func.count(Chat.id)).filter(Chat.user_id == user_id, Chat.folder_id.in_(folder_ids))
-            result = await session.execute(stmt.where(Chat.meta['internal'].as_boolean().is_not(True)))
+            stmt = select(func.count(Chat.id)).where(
+                Chat.user_id == user_id,
+                Chat.folder_id.in_(folder_ids),
+                Chat.meta['internal'].as_boolean().is_not(True),
+                wilo_chat_scope(None),
+            )
+            result = await session.execute(stmt)
             count = result.scalar()
 
             log.info("Count of chats for folders '%s': %s", folder_ids, count)
@@ -3158,10 +3208,13 @@ class ChatTable:
 
         try:
             async with get_async_db_context(db) as session:
-                folder_chat_ids_stmt = select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id)
+                folder_chat_ids_stmt = select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id).where(
+                    wilo_chat_scope(None)
+                )
                 # Internal child chats sit outside the folder but go with their parent.
                 chat_ids_stmt = select(Chat.id).where(
                     Chat.user_id == user_id,
+                    wilo_chat_scope(None),
                     or_(
                         Chat.folder_id == folder_id,
                         and_(
@@ -3180,7 +3233,7 @@ class ChatTable:
                 await session.execute(delete(SharedChatTable).filter(SharedChatTable.chat_id.in_(chat_ids_stmt)))
                 recipients.update(
                     await delete_resource_comments(
-                        'chat', select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id), db=session
+                        'chat', folder_chat_ids_stmt, db=session
                     )
                 )
                 await session.execute(delete(ChatViewState).where(ChatViewState.chat_id.in_(chat_ids_stmt)))
@@ -3200,7 +3253,12 @@ class ChatTable:
     ) -> bool:
         try:
             async with get_async_db_context(db) as session:
-                await session.execute(update(Chat).filter_by(folder_id=folder_id).values(folder_id=new_folder_id))
+                await session.execute(
+                    update(Chat)
+                    .filter_by(folder_id=folder_id)
+                    .where(wilo_chat_scope(None))
+                    .values(folder_id=new_folder_id)
+                )
                 await session.commit()
 
                 return True
@@ -3209,13 +3267,15 @@ class ChatTable:
 
     async def delete_shared_chats_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> bool:
         """Delete all shared chat snapshots created by a user."""
-        from open_webui.models.shared_chats import SharedChat as SharedChatTable
-        from open_webui.models.shared_chats import SharedChats
+        from open_webui.models.shared_chats import SharedChat
 
         try:
             async with get_async_db_context(db) as session:
-                # Delete shared_chat rows for this user's chats
-                await session.execute(delete(SharedChatTable).filter_by(user_id=user_id))
+                await session.execute(
+                    delete(SharedChat)
+                    .filter_by(user_id=user_id)
+                    .where(SharedChat.chat_id.not_in(select(Chat.id).where(~wilo_chat_scope(user_id))))
+                )
 
                 # Clear share_id on all of this user's chats
                 await session.execute(update(Chat).filter_by(user_id=user_id).values(share_id=None))

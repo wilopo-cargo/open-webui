@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from tempfile import TemporaryDirectory
 
 import black
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -71,20 +72,48 @@ async def execute_code(request: Request, form_data: CodeForm, user=Depends(get_v
         )
 
 
+def _snapshot_path():
+    # A request-scoped dependency keeps the file until streaming ends, even on disconnect.
+    with TemporaryDirectory(prefix='webui-export-') as directory:
+        yield f'{directory}/webui.db'
+
+
 @router.get('/db/download')
-async def download_db(user=Depends(get_admin_user)):
-    """Download the raw SQLite database file (admin-only, SQLite deployments only)."""
+async def download_db(user=Depends(get_admin_user), path: str = Depends(_snapshot_path)):
+    """Download a consistent SQLite snapshot when it contains no other user's Wilo data."""
     if not ENABLE_ADMIN_EXPORT:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     # Lazy import avoids circular dependency at module load time
-    from open_webui.internal.db import engine
+    from open_webui.internal.db import async_engine
+    from open_webui.models.chats import wilo_chat_scope
+    from open_webui.models.feedbacks import feedback_wilo_scope
+    from sqlalchemy import exists, select
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
 
-    if engine.name != 'sqlite':
+    if async_engine.name != 'sqlite' or not async_engine.url.database:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.DB_NOT_SQLITE)
 
+    async def check_export(db):
+        private = exists().where(~wilo_chat_scope(user.id)) | exists().where(~feedback_wilo_scope(user.id))
+        if await db.scalar(select(private)):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, detail='Database contains private Wilo chats. Export chats instead.'
+            )
+
+    # Reject before copying a large database. VACUUM drops deleted records, and rechecking
+    # the exact file we send closes the race with a Wilo post created during export.
+    async with async_engine.connect() as db:
+        await check_export(db)
+        await db.exec_driver_sql('VACUUM INTO ?', (path,))
+    snapshot = create_async_engine(f'sqlite+aiosqlite:///{path}', poolclass=NullPool)
+    async with snapshot.connect() as db:
+        await check_export(db)
+
     return FileResponse(
-        str(engine.url.database),
+        path,
+        headers={'Cache-Control': 'no-store'},
         media_type='application/octet-stream',
         filename='webui.db',
     )

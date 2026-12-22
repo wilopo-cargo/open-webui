@@ -66,7 +66,8 @@ export const updateChatConfig = async (token: string, config: object) => {
 	return res;
 };
 
-export type WiloToolkit = 'gmail' | 'googlecalendar';
+export const WILO_TOOLKITS = { gmail: 'Gmail', googlecalendar: 'Google Calendar', erp: 'ERP' };
+export type WiloToolkit = keyof typeof WILO_TOOLKITS;
 export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect' };
 export type WiloBrief = 'new' | 'enabled' | 'paused';
 type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };

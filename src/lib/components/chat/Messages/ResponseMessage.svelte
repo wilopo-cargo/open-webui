@@ -17,7 +17,7 @@
 	const dispatch = createEventDispatcher();
 
 	import { createNewFeedback, getFeedbackById, updateFeedbackById } from '$lib/apis/evaluations';
-	import { getChatById } from '$lib/apis/chats';
+	import { getChatById, WILO_TOOLKITS } from '$lib/apis/chats';
 	import { generateTags } from '$lib/apis';
 
 	import { config, settings, tools, TTSWorker, user, visibleControls } from '$lib/stores';
@@ -1057,8 +1057,7 @@
 								{#if $user && $isWilo && chatId === $activeChatId && !compactPreview && !readOnly && connectWilo && $wiloIntro?.id === message.id && $wiloIntro.actions.length > 0}
 									<div class="mt-2 text-sm text-base-700 dark:text-base-200">
 										<p class="mb-2">
-											Hubungkan akun kerja kamu agar saya bisa menyertakan informasi berikut dalam
-											ringkasan pagi.
+											Hubungkan akun kerja yang ingin kamu pakai di chat ini.
 										</p>
 										<div class="flex flex-wrap gap-2">
 											{#each $wiloIntro.actions as { toolkit, action } (toolkit)}
@@ -1069,7 +1068,7 @@
 													on:click={() => connectWilo(toolkit)}
 												>
 													{action === 'reconnect' ? 'Hubungkan ulang' : 'Hubungkan'}
-													{toolkit === 'gmail' ? 'Gmail' : 'Google Calendar'}
+													{WILO_TOOLKITS[toolkit]}
 												</button>
 											{/each}
 										</div>

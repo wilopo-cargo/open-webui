@@ -3,6 +3,8 @@ import time
 import uuid
 from typing import Optional
 
+from fastapi import HTTPException
+from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.users import User, UserModel
 from pydantic import BaseModel, ConfigDict
@@ -140,6 +142,66 @@ class ModelHistoryResponse(BaseModel):
     history: list[ModelHistoryEntry]
 
 
+_WILO_FEEDBACK_OWNER = 'wilo_owner_id'
+
+
+def feedback_wilo_scope(viewer_id: str):
+    """Keep feedback private even after the source Wilo chat is deleted."""
+    from open_webui.models.chats import Chat, wilo_chat_scope
+
+    marked_owner = Feedback.meta[_WILO_FEEDBACK_OWNER].as_string()
+    snapshot_chat = Feedback.snapshot['chat']
+    foreign_source = (
+        select(Chat.id)
+        .where(
+            or_(Chat.id == Feedback.meta['chat_id'].as_string(), Chat.id == snapshot_chat['id'].as_string()),
+            ~wilo_chat_scope(viewer_id),
+        )
+        .correlate(Feedback)
+        .exists()
+    )
+    return (
+        or_(marked_owner.is_(None), marked_owner == viewer_id)
+        & wilo_chat_scope(
+            viewer_id, meta=snapshot_chat['meta'],
+            owner_id=func.coalesce(snapshot_chat['user_id'].as_string(), Feedback.user_id),
+        )
+        & ~foreign_source
+    )
+
+
+async def _feedback_meta(db, viewer_id, form_data, existing=None):
+    from open_webui.models.chats import Chat, wilo_chat_scope
+
+    old_meta = (existing.meta or {}) if existing else {}
+    old_chat = ((existing.snapshot or {}).get('chat') or {}) if existing else {}
+    new_chat = (form_data.snapshot.chat or {}) if form_data.snapshot else {}
+    meta = form_data.meta or old_meta
+
+    chat_ids = {
+        id for id in (meta.get('chat_id'), old_meta.get('chat_id'), new_chat.get('id'), old_chat.get('id'))
+        if isinstance(id, str) and id
+    }
+    owners = set()
+    if chat_ids:
+        owners = set(await db.scalars(select(Chat.user_id).where(Chat.id.in_(chat_ids), ~wilo_chat_scope(None))))
+        if owners - {viewer_id}:
+            raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    private = old_chat.get('meta') or {}
+    if owners or old_meta.get(_WILO_FEEDBACK_OWNER) or private.get('wilo') is True or private.get('wilo_private') is True:
+        return {**meta, _WILO_FEEDBACK_OWNER: viewer_id}
+    if _WILO_FEEDBACK_OWNER in meta:
+        meta = {key: value for key, value in meta.items() if key != _WILO_FEEDBACK_OWNER}
+    return meta or None
+
+
+async def _feedback_by_id(db, id, viewer_id, admin_access):
+    stmt = select(Feedback).where(Feedback.id == id, feedback_wilo_scope(viewer_id))
+    if not admin_access:
+        stmt = stmt.where(Feedback.user_id == viewer_id)
+    return await db.scalar(stmt)
+
+
 class FeedbackTable:
     async def insert_new_feedback(
         self, user_id: str, form_data: FeedbackForm, db: Optional[AsyncSession] = None
@@ -152,6 +214,7 @@ class FeedbackTable:
                     **form_data.model_dump(),
                     'id': id,
                     'user_id': user_id,
+                    'meta': await _feedback_meta(db, user_id, form_data),
                     'version': 0,
                     'created_at': int(time.time()),
                     'updated_at': int(time.time()),
@@ -169,27 +232,13 @@ class FeedbackTable:
                 log.exception(f'Error creating a new feedback: {e}')
                 return None
 
-    async def get_feedback_by_id(self, id: str, db: Optional[AsyncSession] = None) -> Optional[FeedbackModel]:
-        try:
-            async with get_async_db_context(db) as db:
-                result = await db.execute(select(Feedback).filter_by(id=id))
-                feedback = result.scalars().first()
-                if not feedback:
-                    return None
-                return FeedbackModel.model_validate(feedback)
-        except Exception:
-            return None
-
-    async def get_feedback_by_id_and_user_id(
-        self, id: str, user_id: str, db: Optional[AsyncSession] = None
+    async def get_feedback_by_id(
+        self, id: str, viewer_id: str, db: Optional[AsyncSession] = None, *, admin_access: bool = False
     ) -> Optional[FeedbackModel]:
         try:
             async with get_async_db_context(db) as db:
-                result = await db.execute(select(Feedback).filter_by(id=id, user_id=user_id))
-                feedback = result.scalars().first()
-                if not feedback:
-                    return None
-                return FeedbackModel.model_validate(feedback)
+                feedback = await _feedback_by_id(db, id, viewer_id, admin_access)
+                return FeedbackModel.model_validate(feedback) if feedback else None
         except Exception:
             return None
 
@@ -210,14 +259,18 @@ class FeedbackTable:
 
     async def get_feedback_items(
         self,
+        viewer_id: str,
         filter: dict = {},
         skip: int = 0,
         limit: int = 30,
         db: Optional[AsyncSession] = None,
     ) -> FeedbackListResponse:
         async with get_async_db_context(db) as db:
-            stmt = select(Feedback, User).join(User, Feedback.user_id == User.id)
-            count_stmt = select(func.count(Feedback.id)).select_from(Feedback).join(User, Feedback.user_id == User.id)
+            scope = feedback_wilo_scope(viewer_id)
+            stmt = select(Feedback, User).join(User, Feedback.user_id == User.id).where(scope)
+            count_stmt = (
+                select(func.count(Feedback.id)).select_from(Feedback).join(User, Feedback.user_id == User.id).where(scope)
+            )
 
             if filter:
                 query_key = filter.get('query')
@@ -290,13 +343,14 @@ class FeedbackTable:
 
     async def get_all_feedbacks(
         self,
+        viewer_id: str,
         model_id: Optional[str] = None,
         start_date: Optional[int] = None,
         end_date: Optional[int] = None,
         db: Optional[AsyncSession] = None,
     ) -> list[FeedbackModel]:
         async with get_async_db_context(db) as db:
-            stmt = select(Feedback)
+            stmt = select(Feedback).where(feedback_wilo_scope(viewer_id))
             if model_id:
                 stmt = stmt.filter(Feedback.data['model_id'].as_string() == model_id)
             if start_date:
@@ -306,12 +360,12 @@ class FeedbackTable:
             result = await db.execute(stmt.order_by(Feedback.updated_at.desc()))
             return [FeedbackModel.model_validate(feedback) for feedback in result.scalars().all()]
 
-    async def get_all_feedback_ids(self, db: Optional[AsyncSession] = None) -> list[FeedbackIdResponse]:
+    async def get_all_feedback_ids(self, viewer_id: str, db: Optional[AsyncSession] = None) -> list[FeedbackIdResponse]:
         async with get_async_db_context(db) as db:
             result = await db.execute(
-                select(Feedback.id, Feedback.user_id, Feedback.created_at, Feedback.updated_at).order_by(
-                    Feedback.updated_at.desc()
-                )
+                select(Feedback.id, Feedback.user_id, Feedback.created_at, Feedback.updated_at)
+                .where(feedback_wilo_scope(viewer_id))
+                .order_by(Feedback.updated_at.desc())
             )
             return [
                 FeedbackIdResponse(
@@ -461,7 +515,7 @@ class FeedbackTable:
             stmt = (
                 select(Feedback, User)
                 .join(User, Feedback.user_id == User.id)
-                .filter(Feedback.user_id == user_id)
+                .where(Feedback.user_id == user_id, feedback_wilo_scope(user_id))
                 .order_by(Feedback.updated_at.desc(), Feedback.id)
             )
 
@@ -485,43 +539,22 @@ class FeedbackTable:
             return FeedbackListResponse(items=feedbacks, total=total)
 
     async def update_feedback_by_id(
-        self, id: str, form_data: FeedbackForm, db: Optional[AsyncSession] = None
-    ) -> Optional[FeedbackModel]:
-        async with get_async_db_context(db) as db:
-            result = await db.execute(select(Feedback).filter_by(id=id))
-            feedback = result.scalars().first()
-            if not feedback:
-                return None
-
-            if form_data.data:
-                feedback.data = form_data.data.model_dump()
-            if form_data.meta:
-                feedback.meta = form_data.meta
-            if form_data.snapshot:
-                feedback.snapshot = form_data.snapshot.model_dump()
-
-            feedback.updated_at = int(time.time())
-
-            await db.commit()
-            return FeedbackModel.model_validate(feedback)
-
-    async def update_feedback_by_id_and_user_id(
         self,
         id: str,
-        user_id: str,
+        viewer_id: str,
         form_data: FeedbackForm,
         db: Optional[AsyncSession] = None,
+        *,
+        admin_access: bool = False,
     ) -> Optional[FeedbackModel]:
         async with get_async_db_context(db) as db:
-            result = await db.execute(select(Feedback).filter_by(id=id, user_id=user_id))
-            feedback = result.scalars().first()
+            feedback = await _feedback_by_id(db, id, viewer_id, admin_access)
             if not feedback:
                 return None
 
+            feedback.meta = await _feedback_meta(db, viewer_id, form_data, feedback)
             if form_data.data:
                 feedback.data = form_data.data.model_dump()
-            if form_data.meta:
-                feedback.meta = form_data.meta
             if form_data.snapshot:
                 feedback.snapshot = form_data.snapshot.model_dump()
 
@@ -530,20 +563,11 @@ class FeedbackTable:
             await db.commit()
             return FeedbackModel.model_validate(feedback)
 
-    async def delete_feedback_by_id(self, id: str, db: Optional[AsyncSession] = None) -> bool:
+    async def delete_feedback_by_id(
+        self, id: str, viewer_id: str, db: Optional[AsyncSession] = None, *, admin_access: bool = False
+    ) -> bool:
         async with get_async_db_context(db) as db:
-            result = await db.execute(select(Feedback).filter_by(id=id))
-            feedback = result.scalars().first()
-            if not feedback:
-                return False
-            await db.delete(feedback)
-            await db.commit()
-            return True
-
-    async def delete_feedback_by_id_and_user_id(self, id: str, user_id: str, db: Optional[AsyncSession] = None) -> bool:
-        async with get_async_db_context(db) as db:
-            result = await db.execute(select(Feedback).filter_by(id=id, user_id=user_id))
-            feedback = result.scalars().first()
+            feedback = await _feedback_by_id(db, id, viewer_id, admin_access)
             if not feedback:
                 return False
             await db.delete(feedback)
@@ -552,13 +576,15 @@ class FeedbackTable:
 
     async def delete_feedbacks_by_user_id(self, user_id: str, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
-            result = await db.execute(delete(Feedback).filter_by(user_id=user_id))
+            result = await db.execute(
+                delete(Feedback).where(Feedback.user_id == user_id, feedback_wilo_scope(user_id))
+            )
             await db.commit()
             return result.rowcount > 0
 
-    async def delete_all_feedbacks(self, db: Optional[AsyncSession] = None) -> bool:
+    async def delete_all_feedbacks(self, viewer_id: str, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
-            result = await db.execute(delete(Feedback))
+            result = await db.execute(delete(Feedback).where(feedback_wilo_scope(viewer_id)))
             await db.commit()
             return result.rowcount > 0
 

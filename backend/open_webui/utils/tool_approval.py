@@ -74,10 +74,7 @@ async def resolve_tool_call_output(
 ) -> dict:
     chat = await Chats.get_accessible_chat_by_id(chat_id, user, db=db, permission='write')
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
     async with Chats.edit_message_output(chat_id, message_id) as message:
         if not message:

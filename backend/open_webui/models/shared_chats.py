@@ -69,10 +69,10 @@ class SharedChatsTable:
         Returns the SharedChatModel with the share token as its id.
         """
         async with get_async_db_context(db) as db:
-            from open_webui.models.chats import Chats
+            from open_webui.models.chats import Chats, is_wilo_chat
 
             chat = await Chats.get_chat_by_id(chat_id, db=db)
-            if not chat:
+            if not chat or is_wilo_chat(chat):
                 return None
 
             share_id = str(uuid.uuid4())
@@ -100,14 +100,14 @@ class SharedChatsTable:
         Re-snapshot: update the shared chat with the current state of the original chat.
         """
         async with get_async_db_context(db) as db:
-            from open_webui.models.chats import Chats
+            from open_webui.models.chats import Chats, is_wilo_chat
 
             shared_chat = await db.get(SharedChat, share_id)
             if not shared_chat:
                 return None
 
             chat = await Chats.get_chat_by_id(shared_chat.chat_id, db=db)
-            if not chat:
+            if not chat or is_wilo_chat(chat):
                 return None
 
             shared_chat.title = chat.title
@@ -137,9 +137,15 @@ class SharedChatsTable:
                 await db.commit()
 
     async def get_by_id(self, share_id: str, db: Optional[AsyncSession] = None) -> Optional[SharedChatModel]:
-        """Get a shared chat by its share token."""
+        """Get a shared chat by its share token. Wilo never has a share link."""
+        from open_webui.models.chats import Chat, wilo_chat_scope
+
         async with get_async_db_context(db) as db:
-            shared_chat = await db.get(SharedChat, share_id)
+            shared_chat = await db.scalar(
+                select(SharedChat)
+                .join(Chat, Chat.id == SharedChat.chat_id)
+                .where(SharedChat.id == share_id, wilo_chat_scope(None))
+            )
             if shared_chat:
                 return SharedChatModel.model_validate(shared_chat)
             return None
@@ -164,8 +170,14 @@ class SharedChatsTable:
         db: Optional[AsyncSession] = None,
     ) -> list[SharedChatResponse]:
         """List all shared chats created by a user."""
+        from open_webui.models.chats import Chat, wilo_chat_scope
+
         async with get_async_db_context(db) as db:
-            stmt = select(SharedChat).filter_by(user_id=user_id)
+            stmt = (
+                select(SharedChat)
+                .join(Chat, Chat.id == SharedChat.chat_id)
+                .where(SharedChat.user_id == user_id, wilo_chat_scope(None))
+            )
 
             if filter:
                 query_key = filter.get('query')
@@ -229,10 +241,16 @@ class SharedChatsTable:
             return False
 
     async def delete_all_by_user_id(self, user_id: str, db: Optional[AsyncSession] = None) -> bool:
-        """Delete all shared chats created by a user."""
+        """Delete shares created by a user without changing another user's Wilo."""
+        from open_webui.models.chats import Chat, wilo_chat_scope
+
         try:
             async with get_async_db_context(db) as db:
-                await db.execute(delete(SharedChat).filter_by(user_id=user_id))
+                await db.execute(
+                    delete(SharedChat)
+                    .filter_by(user_id=user_id)
+                    .where(SharedChat.chat_id.not_in(select(Chat.id).where(~wilo_chat_scope(user_id))))
+                )
                 await db.commit()
                 return True
         except Exception:

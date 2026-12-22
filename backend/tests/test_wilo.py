@@ -20,12 +20,15 @@ from zoneinfo import ZoneInfo
 
 GMAIL = 'gmail'
 CALENDAR = 'googlecalendar'
+ERP = 'erp'
+ERP_ORIGIN = 'https://core.wilopocargo.com'
 SEARCH_THREADS, LIST_EVENTS = 'search_threads', 'list_events'
 GMAIL_IDENTITY, CALENDAR_IDENTITY = 'userinfo:gmail', 'userinfo:googlecalendar'
 TOOLS = {GMAIL: SEARCH_THREADS, CALENDAR: LIST_EVENTS}
 MCP_URLS = {
     GMAIL: 'https://gmailmcp.googleapis.com/mcp/v1self',
     CALENDAR: 'https://calendarmcp.googleapis.com/mcp/v1self',
+    ERP: f'{ERP_ORIGIN}/mcp',
 }
 WEBUI_URL = 'https://work.example.test/webui'
 GOOGLE_AUTHORIZE = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -35,6 +38,7 @@ EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email'
 SCOPES = {
     GMAIL: ('openid', EMAIL_SCOPE, 'https://www.googleapis.com/auth/gmail.readonly'),
     CALENDAR: ('openid', EMAIL_SCOPE, 'https://www.googleapis.com/auth/calendar.events.readonly'),
+    ERP: ('mcp:access',),
 }
 CLIENT_SECRET = 'fixture-client-secret'
 PRIVATE_RESPONSE = 'fixture-provider-private-field'
@@ -59,7 +63,7 @@ def allow_user(user_id):
 
 
 def client_id(toolkit):
-    return f'mcp:work-{toolkit}'
+    return 'mcp:erp' if toolkit == ERP else f'mcp:work-{toolkit}'
 
 
 def callback_path(toolkit):
@@ -69,8 +73,8 @@ def callback_path(toolkit):
 def work_connection(toolkit, server_id=None):
     from open_webui.utils.oauth import encrypt_data
 
-    server_id = server_id or f'work-{toolkit}'
-    google_client_id = f'{server_id}.apps.googleusercontent.com'
+    server_id = server_id or client_id(toolkit).removeprefix('mcp:')
+    oauth_id = 'webui-erp' if toolkit == ERP else f'{server_id}.apps.googleusercontent.com'
     scope = ' '.join(SCOPES[toolkit])
     return {
         'type': 'mcp',
@@ -78,18 +82,19 @@ def work_connection(toolkit, server_id=None):
         'auth_type': 'oauth_2.1_static',
         'info': {
             'id': server_id,
-            'oauth_client_id': google_client_id,
+            'oauth_client_id': oauth_id,
             'oauth_client_secret': CLIENT_SECRET,
             'oauth_scope': scope,
+            'oauth_resource_parameter': 'omit' if toolkit == ERP else 'auto',
             'oauth_client_info': encrypt_data({
-                'client_id': google_client_id,
+                'client_id': oauth_id,
                 'redirect_uris': [f'{WEBUI_URL}/oauth/clients/mcp:{server_id}/callback'],
                 'scope': scope,
                 'resource': MCP_URLS[toolkit],
                 'server_metadata': {
-                    'issuer': 'https://accounts.google.com',
-                    'authorization_endpoint': GOOGLE_AUTHORIZE,
-                    'token_endpoint': GOOGLE_TOKEN,
+                    'issuer': ERP_ORIGIN if toolkit == ERP else 'https://accounts.google.com',
+                    'authorization_endpoint': f'{ERP_ORIGIN}/oauth/authorize' if toolkit == ERP else GOOGLE_AUTHORIZE,
+                    'token_endpoint': f'{ERP_ORIGIN}/oauth/token' if toolkit == ERP else GOOGLE_TOKEN,
                     'response_types_supported': ['code'],
                     'code_challenge_methods_supported': ['S256'],
                 },
@@ -98,7 +103,7 @@ def work_connection(toolkit, server_id=None):
         'config': {
             'enable': True,
             'access_grants': [allow_user('alice')],
-            'function_name_filter_list': TOOLS[toolkit],
+            'function_name_filter_list': 'customer_get' if toolkit == ERP else TOOLS[toolkit],
         },
     }
 
@@ -121,7 +126,7 @@ def _authorize_params(response, toolkit):
 
 
 class GoogleFixture:
-    """Run native OAuth against the test database. Stub only Google I/O."""
+    """Use native OAuth against disposable SQLite. Stub external providers only."""
 
     def __init__(self, oauth):
         self.oauth = oauth
@@ -293,6 +298,118 @@ def _migration_check():
     assert connection.execute('SELECT wilo_next_brief_at FROM chat').fetchall() == [(None,)]
     db.close()
     engine.dispose()
+
+
+async def _check_erp(request, callback, provider, connections, model, chat_id):
+    from starlette.responses import RedirectResponse
+
+    from open_webui.models.oauth_sessions import OAuthSessions
+    from open_webui.utils import wilo
+
+    async def status(action=None):
+        response = await request('GET', '/wilo/connections')
+        expected = [{'toolkit': name, 'action': 'connect'} for name in TOOLS]
+        if action:
+            expected.append({'toolkit': ERP, 'action': action})
+        assert response.status_code == 200 and response.json()['actions'] == expected, response.text
+        assert not any(marker in response.text for marker in PRIVATE_FIELDS)
+
+    saved = (await _snapshot(chat_id))[0].wilo_next_brief_at
+    erp = work_connection(ERP)
+    connections.append(erp)
+    path = '/wilo/connect/erp'
+    ids = model['info']['meta']['toolIds']
+    await status()  # Not attached to the preset yet.
+    ids.append('server:mcp:erp')
+    for changes in (
+        {'url': 'https://core.wilopocargo.com.invalid.test/mcp'},
+        {'auth_type': 'bearer'},
+        {'headers': {'Authorization': 'shared'}},
+        {'config': {**erp['config'], 'enable': False}},
+        {'config': {**erp['config'], 'access_grants': [allow_user('bob')]}},
+        {'info': {**erp['info'], 'oauth_scope': 'mcp:access extra'}},
+    ):
+        connections[-1] = {**erp, **changes}
+        await status()
+        assert (await request('POST', path)).status_code == 404
+    connections[-1] = erp
+    connections.append(erp)
+    await status()
+    connections.pop()
+
+    # A different employee's saved grant never counts. The server picks the callback and owner.
+    await provider.set_grant('bob', ERP)
+    await status('connect')
+    get_info = provider.oauth.get_client_info
+    erp_info = await get_info(client_id(ERP))
+    for override in (
+        {'scope': 'mcp:access extra'},
+        {'oauth_resource_parameter': 'include'},
+        {'redirect_uris': ['https://invalid.test/callback']},
+        {'server_metadata': erp_info.server_metadata.model_copy(update={'token_endpoint': GOOGLE_TOKEN})},
+        {'server_metadata': erp_info.server_metadata.model_copy(update={'authorization_endpoint': GOOGLE_AUTHORIZE})},
+    ):
+        async def info_for(provider_id):
+            if provider_id == client_id(ERP):
+                return erp_info.model_copy(update=override)
+            return await get_info(provider_id)
+
+        with patch.object(provider.oauth, 'get_client_info', side_effect=info_for):
+            await status()
+            assert (await request('POST', path)).status_code == 404
+
+    response = await request('POST', path, json={'user_id': 'bob', 'return_to': '/c/wrong'})
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store', response.text
+    url = urlsplit(response.json()['redirect_url'])
+    assert url.geturl() == f'{ERP_ORIGIN}/oauth/authorize?{url.query}'
+    params = parse_qs(url.query)
+    assert params['redirect_uri'] == [WEBUI_URL + callback_path(ERP)]
+    assert params['client_id'] == ['webui-erp'] and params['scope'] == ['mcp:access']
+    assert params['code_challenge_method'] == ['S256'] and 'resource' not in params
+    assert not any(marker in response.text for marker in PRIVATE_FIELDS)
+    client = await provider.oauth.get_client(client_id(ERP))
+    with patch.object(client, 'fetch_access_token', return_value=provider.token('alice', ERP)):
+        result = await callback(ERP, params['state'][0], code='local-code')
+    assert result.headers['location'] == f'{WEBUI_URL}/c/{chat_id}?oauth_status=connected'
+    await status()
+    assert (await request('POST', path)).status_code == 409
+    assert (await _snapshot(chat_id))[0].wilo_next_brief_at == saved
+    await _check_loading(request, chat_id)
+
+    # Status and background delivery must not turn an ERP session into a Google source.
+    req = SimpleNamespace(app=provider.oauth.app)
+    owner = SimpleNamespace(id='alice', role='user')
+    get_token = provider.oauth.get_oauth_token
+    with patch.object(provider.oauth, 'get_oauth_token', wraps=get_token) as grants:
+        sources = await wilo.wilo_connections(req, owner, model)
+        assert sources.keys() == TOOLS.keys()
+        assert all(call.args[1] != client_id(ERP) for call in grants.await_args_list)
+
+    async def wait_for_erp(user_id, provider_id):
+        if provider_id == client_id(ERP):
+            await asyncio.Event().wait()
+        return await get_token(user_id, provider_id)
+
+    with patch.object(provider.oauth, 'get_oauth_token', side_effect=wait_for_erp):
+        ready = await wilo.wilo_connections(req, owner, model, toolkits=wilo.WILO_AUTH_URLS, timeout=0.5)
+        assert ready.keys() == TOOLS.keys()
+
+    for invalid in ({'refresh_token': None}, {'scope': 'other'}, {'access_token': ''}):
+        await provider.set_grant('alice', ERP, **invalid)
+        await status('reconnect')
+    with patch.object(provider.oauth, 'handle_authorize', return_value=RedirectResponse('https://invalid.test/?x=1')):
+        assert (await request('POST', path)).status_code == 502
+    assert (await request('POST', path)).status_code == 200
+
+    await provider.set_grant('alice', ERP, expires_at=1)
+    with patch.object(provider.oauth, '_perform_token_refresh', side_effect=TimeoutError):
+        await status()  # A temporary failure is not a revoked grant.
+    with patch.object(provider.oauth, '_perform_token_refresh', return_value=None):
+        await status('reconnect')
+    assert not await OAuthSessions.get_session_by_provider_and_user_id(client_id(ERP), 'alice')
+    assert await OAuthSessions.get_session_by_provider_and_user_id(client_id(ERP), 'bob')
+    connections.pop()
+    ids.pop()
 
 
 async def _check_connections(request, callback, provider, connections, model, chat_id, bob_chat_id):
@@ -574,8 +691,7 @@ async def _check_first_brief(app, request, provider, model, emit, chat_id, now):
         _check_reloads(emit, chat_id, 'alice', intro_id)
         await _check_loading(request, '61d68b5c-114c-4fdf-878a-484c5bc889db')
         with patch.object(chat_models, 'ENABLE_ADMIN_CHAT_ACCESS', True):
-            viewer = await _check_loading(request, chat_id, user='admin')
-            assert not viewer['write_access']
+            assert (await request('GET', '/' + chat_id, 'admin')).status_code == 404
 
         first, second = await asyncio.gather(wilo.claim_due_wilo_briefs(now), wilo.claim_due_wilo_briefs(now))
         [(cid, claim_id)] = first + second
@@ -1027,8 +1143,38 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         ]}
         provider.contents('alice', GMAIL, sample_mail)
         provider.contents('alice', CALENDAR, sample_events, text=True)
+        # An open call defers all work. A call starting during generation also prevents a post.
+        from open_webui.utils.wilo_calls import update_wilo_call
+
+        assert await update_wilo_call(chat_id, 'alice', 'live', 'start')
+        await run(recovered)
+        assert not provider.calls
+        generate.assert_not_awaited()
+        emit.assert_not_awaited()
+        assert (await snapshot())[1] == original[1]
+        assert await update_wilo_call(chat_id, 'alice', 'live', 'end')
+
+        async def call_during_brief(*args, **kwargs):
+            assert await update_wilo_call(chat_id, 'alice', 'late', 'start')
+            return valid
+
+        now = lease_now.wilo_next_brief_at
+        [(cid, retry)] = await wilo.claim_due_wilo_briefs(now)
+        assert cid == chat_id
+        generate.side_effect = call_during_brief
         with patch.object(oauth.aiohttp, 'ClientSession', refresh_session):
-            await run(recovered)
+            await run(retry)
+        generate.assert_awaited_once()
+        emit.assert_not_awaited()
+        held, messages = await snapshot()
+        assert messages == original[1] and held.wilo_next_brief_at == now + 300 * NS
+        assert await update_wilo_call(chat_id, 'alice', 'late', 'end')
+        now = held.wilo_next_brief_at
+        [(cid, recovered)] = await wilo.claim_due_wilo_briefs(now)
+        assert cid == chat_id
+        provider.calls.clear()
+        generate.reset_mock(side_effect=True)
+        await run(recovered)
         args = reads(GMAIL_IDENTITY, SEARCH_THREADS, CALENDAR_IDENTITY, LIST_EVENTS)
         assert args[GMAIL_IDENTITY] == refreshed_token
         saved = await OAuthSessions.get_session_by_provider_and_user_id(client_id(GMAIL), 'alice')
@@ -1831,6 +1977,7 @@ async def _check():
         patch.object(chats, 'time', wraps=chats.time, time_ns=lambda: first_check_at),
         patch.object(wilo, 'time_ns', new=lambda: first_check_at),
         patch.object(wilo, 'ENABLE_TOOL_SERVERS', True),
+        patch.object(wilo, 'ERP_MCP_SERVER_ID', 'erp'),
         patch.object(Config, 'get', side_effect=fixture_config),
         patch.object(sio, 'emit', new_callable=AsyncMock) as emit,
         provider.httpx_patch(),
@@ -1847,6 +1994,10 @@ async def _check():
             async def config_request(method, path, user='alice', **kwargs):
                 return await client.request(method, '/api/v1/configs' + path,
                                             headers={'x-test-user': user} if user else {}, **kwargs)
+
+            with patch.object(chats, 'get_available_wilo_model', return_value=None):
+                assert (await request('POST', '/wilo')).status_code == 404
+                assert not await Chats.get_chat_by_id(_wilo_chat_id('alice'))
 
             # Opening is not consent, even when the employee already granted Google access.
             for toolkit in TOOLS:
@@ -1908,6 +2059,14 @@ async def _check():
                 assert row.wilo_next_brief_at is None
                 assert not any(message.get('content', '').startswith(ALICE_GREETING)
                                for message in (await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}).values())
+
+            from open_webui.utils.wilo_calls import update_wilo_call
+
+            assert await update_wilo_call(chat_id, 'alice', 'before-start', 'start')
+            assert (await request('POST', '/wilo/start')).status_code == 409
+            assert 'wilo_calls' not in (await _check_loading(request, chat_id))['meta']
+            assert (await _snapshot(chat_id))[0].wilo_next_brief_at is None
+            assert await update_wilo_call(chat_id, 'alice', 'before-start', 'end')
 
             # Race starts from an existing branch while provider status is unavailable.
             assert not provider.calls
@@ -1977,6 +2136,7 @@ async def _check():
                 assert row.wilo_next_brief_at > 0
                 assert sum(message.get('content', '').startswith(ALICE_GREETING) for message in messages.values()) == 1
 
+            await _check_erp(request, callback, provider, connections, model, chat_id)
             await _check_first_brief(app, request, provider, model, emit, chat_id, first_check_at)
             await _check_connections(request, callback, provider, connections, model, chat_id, bob_chat.id)
             await _check_active_start(app, request, callback, provider, connections, model, emit, bob_chat.id, first_check_at)
