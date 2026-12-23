@@ -1054,7 +1054,8 @@
 										updateChat();
 									}}
 								/>
-								{#if $user && $isWilo && chatId === $activeChatId && !compactPreview && !readOnly && connectWilo && $wiloIntro?.id === message.id && $wiloIntro.actions.length > 0}
+								<!-- Old messages are not loaded, so the buttons follow the latest one. -->
+								{#if $user && $isWilo && chatId === $activeChatId && !compactPreview && !readOnly && connectWilo && isLastMessage && message.done && $wiloIntro && $wiloIntro.actions.length > 0}
 									<div class="mt-2 text-sm text-base-700 dark:text-base-200">
 										<p class="mb-2">
 											Hubungkan akun kerja yang ingin kamu pakai di chat ini.

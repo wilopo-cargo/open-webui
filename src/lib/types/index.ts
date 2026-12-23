@@ -41,7 +41,6 @@ export type ChatContext = {
 	models: typeof import('$lib/stores').models;
 	isWilo: Readable<boolean>;
 	wiloIntro: Readable<{
-		id: string;
 		actions: WiloAction[];
 		pending: boolean;
 		error: string;

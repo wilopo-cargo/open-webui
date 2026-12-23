@@ -287,10 +287,10 @@ class Chat(Base):  # database table mapping for chat entity
     )
 
 
-def wilo_chat_scope(viewer_id: str | None, *, meta=Chat.meta, owner_id=Chat.user_id) -> ColumnElement[bool]:
-    """SQL equivalent of not is_foreign_wilo_chat, also for saved snapshots."""
-    ordinary = and_(meta['wilo'].as_boolean().is_not(True), meta['wilo_private'].as_boolean().is_not(True))
-    return ordinary if viewer_id is None else or_(owner_id.is_not_distinct_from(viewer_id), ordinary)
+def wilo_chat_scope(viewer_id: str | None) -> ColumnElement[bool]:
+    """SQL equivalent of not is_foreign_wilo_chat."""
+    ordinary = and_(Chat.meta['wilo'].as_boolean().is_not(True), Chat.meta['wilo_private'].as_boolean().is_not(True))
+    return ordinary if viewer_id is None else or_(Chat.user_id.is_not_distinct_from(viewer_id), ordinary)
 
 
 class ChatModel(BaseModel):

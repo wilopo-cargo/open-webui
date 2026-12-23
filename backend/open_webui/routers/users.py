@@ -24,7 +24,7 @@ from open_webui.models.chats import Chats
 from open_webui.models.files import Files
 from open_webui.models.groups import Groups
 from open_webui.models.teams import Teams
-from open_webui.models.oauth_sessions import OAuthSessions
+from open_webui.models.oauth_sessions import OAuthSessionResponse, OAuthSessions
 from open_webui.models.users import (
     InterfaceSettings,
     UserGroupIdsListResponse,
@@ -913,7 +913,8 @@ async def get_user_info_by_id(
         )
 
 
-@router.get('/{user_id}/oauth/sessions')
+# The response model leaves out the token: it opens the person's own Gmail, Calendar or ERP.
+@router.get('/{user_id}/oauth/sessions', response_model=list[OAuthSessionResponse])
 async def get_user_oauth_sessions_by_id(
     user_id: str, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
 ):

@@ -354,7 +354,6 @@
 			wilo?.model && wilo.introId && wilo.brief
 				? {
 						...controls,
-						id: wilo.introId,
 						brief: wilo.brief
 					}
 				: null
@@ -1915,7 +1914,7 @@
 			selectedToolIds = selectedToolIds.filter((id) => {
 				const tool = ($tools as any[]).find((tool) => tool.id === id);
 				if (tool?.authenticated !== false) return true;
-				// Wilo offers optional connections in its intro, not as required composer tools.
+				// Wilo offers optional connections under its latest message, not as required composer tools.
 				if ($activeWiloChat) return false;
 				const parts = id.split(':');
 				pendingOAuthTools.push({
@@ -3094,6 +3093,8 @@
 					language: $settings?.audio?.stt?.language
 				};
 			}
+			// The server keeps files from a Wilo chat private.
+			if ($activeWiloChat) metadata = { ...metadata, chat_id: $activeWiloChat.id };
 
 			// Upload file to server
 			console.log('Uploading file to server...');

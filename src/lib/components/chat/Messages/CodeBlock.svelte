@@ -5,6 +5,7 @@
 	import type { Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
 	import { config, pyodideWorker as pyodideWorkerStore, visibleControls } from '$lib/stores';
+	import { getChatContext } from '$lib/components/chat/context';
 
 	import { createPyodideWorker } from '$lib/pyodide/createPyodideWorker';
 	import { uploadGeneratedFiles } from '$lib/pyodide/uploadGeneratedFiles';
@@ -33,6 +34,7 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
+	const { chatId } = getChatContext();
 	const markdown = getContext<{ allowRemoteContent: boolean; document?: boolean } | undefined>(
 		'markdown'
 	);
@@ -281,7 +283,7 @@
 			if ($pyodideWorkerStore === worker) pyodideWorkerStore.set(null);
 			if (localPyodideWorker === worker) localPyodideWorker = null;
 		}
-		const data = await uploadGeneratedFiles(execution, token, $config?.file?.max_size);
+		const data = await uploadGeneratedFiles(execution, token, $config?.file?.max_size, $chatId);
 		result = data.result;
 
 		if (data['stdout']) {

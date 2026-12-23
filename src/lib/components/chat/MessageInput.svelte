@@ -1206,6 +1206,8 @@
 						language: $settings?.audio?.stt?.language
 					};
 				}
+				// The server keeps files from a Wilo chat private.
+				if ($isWilo) metadata = { ...metadata, chat_id: chatId };
 
 				// During the file upload, file content is automatically extracted.
 				const uploadedFile = await uploadFile(localStorage.token, file, metadata, process);

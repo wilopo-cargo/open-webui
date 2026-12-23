@@ -324,8 +324,9 @@
 	 * @param {string} code
 	 * @param {((output: import('$lib/pyodide/uploadGeneratedFiles').PyodideOutput) => void) | undefined} cb
 	 * @param {{ id?: string; filename?: string; name?: string }[]} files
+	 * @param {string | undefined} chatId
 	 */
-	const executePythonAsWorker = async (id, code, cb, files = []) => {
+	const executePythonAsWorker = async (id, code, cb, files = [], chatId = undefined) => {
 		const token = localStorage.token;
 		let packages = [
 			/\bimport\s+requests\b|\bfrom\s+requests\b/.test(code) ? 'requests' : null,
@@ -370,7 +371,7 @@
 		const execution = await executePyodide(worker, { id, code, packages, files: filePayloads });
 		if (execution.workerTerminated && $pyodideWorker === worker) pyodideWorker.set(null);
 		// Only stored file IDs/URLs cross back to either native or legacy tool consumers.
-		const output = await uploadGeneratedFiles(execution, token, $config?.file?.max_size);
+		const output = await uploadGeneratedFiles(execution, token, $config?.file?.max_size, chatId);
 		cb?.(JSON.parse(JSON.stringify(output, (_key, value) => typeof value === 'bigint' ? value.toString() : value)));
 		if (!execution.workerTerminated) window.dispatchEvent(new Event('pyodide:files'));
 	};
@@ -472,7 +473,7 @@
 		if (data?.session_id === $socket.id) {
 			if (type === 'execute:python') {
 				console.log('execute:python', data);
-				executePythonAsWorker(data.id, data.code, cb, data.files || []);
+				executePythonAsWorker(data.id, data.code, cb, data.files || [], event.chat_id);
 				return;
 			}
 		}

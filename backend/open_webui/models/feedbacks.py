@@ -149,25 +149,21 @@ def feedback_wilo_scope(viewer_id: str):
     """Keep feedback private even after the source Wilo chat is deleted."""
     from open_webui.models.chats import Chat, wilo_chat_scope
 
+    # Users write the snapshot, so its flags are never read here. New feedback carries the marker instead.
     marked_owner = Feedback.meta[_WILO_FEEDBACK_OWNER].as_string()
-    snapshot_chat = Feedback.snapshot['chat']
     foreign_source = (
         select(Chat.id)
         .where(
-            or_(Chat.id == Feedback.meta['chat_id'].as_string(), Chat.id == snapshot_chat['id'].as_string()),
+            or_(
+                Chat.id == Feedback.meta['chat_id'].as_string(),
+                Chat.id == Feedback.snapshot['chat']['id'].as_string(),
+            ),
             ~wilo_chat_scope(viewer_id),
         )
         .correlate(Feedback)
         .exists()
     )
-    return (
-        or_(marked_owner.is_(None), marked_owner == viewer_id)
-        & wilo_chat_scope(
-            viewer_id, meta=snapshot_chat['meta'],
-            owner_id=func.coalesce(snapshot_chat['user_id'].as_string(), Feedback.user_id),
-        )
-        & ~foreign_source
-    )
+    return or_(marked_owner.is_(None), marked_owner == viewer_id) & ~foreign_source
 
 
 async def _feedback_meta(db, viewer_id, form_data, existing=None):
@@ -187,8 +183,7 @@ async def _feedback_meta(db, viewer_id, form_data, existing=None):
         owners = set(await db.scalars(select(Chat.user_id).where(Chat.id.in_(chat_ids), ~wilo_chat_scope(None))))
         if owners - {viewer_id}:
             raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
-    private = old_chat.get('meta') or {}
-    if owners or old_meta.get(_WILO_FEEDBACK_OWNER) or private.get('wilo') is True or private.get('wilo_private') is True:
+    if owners or old_meta.get(_WILO_FEEDBACK_OWNER):
         return {**meta, _WILO_FEEDBACK_OWNER: viewer_id}
     if _WILO_FEEDBACK_OWNER in meta:
         meta = {key: value for key, value in meta.items() if key != _WILO_FEEDBACK_OWNER}

@@ -1,6 +1,7 @@
 """Exercise Wilo privacy through the HTTP routes, with a disposable SQLite database and no lifespan."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -91,18 +92,62 @@ def _direct_requests(private_id):
     ]
 
 
-async def _check_feedback(request, wilo_detail):
-    from open_webui.internal.db import get_async_db_context
-    from open_webui.models.feedbacks import Feedback
+async def _check_files(request, private_id):
+    async def upload(name, chat_id):
+        response = await request(
+            'POST', f'{API}/files/?process=false', OWNER,
+            files={'file': (name, SECRET.encode())}, data={'metadata': json.dumps({'chat_id': chat_id})},
+        )
+        return response.json()['id']
 
-    private_id = wilo_detail['id']
-    async with get_async_db_context() as db:
-        db.add(Feedback(
-            id='legacy-feedback', user_id=OWNER, type='rating', data={'rating': 1},
-            snapshot={'chat': wilo_detail}, created_at=1, updated_at=1,
-        ))
-        await db.commit()
+    private, ordinary = await upload('private.txt', private_id), await upload('ordinary.txt', ORDINARY)
 
+    async def verify():
+        for url in (f'{API}/files/', f'{API}/files/search?filename=*'):
+            for user, expected in ((ADMIN, {ordinary}), (OWNER, {private, ordinary})):
+                response = (await request('GET', url, user)).json()
+                rows = response['items'] if isinstance(response, dict) else response
+                assert {row['id'] for row in rows} == expected, (url, user)
+        path = f'{API}/files/{private}'
+        for method, url, body in (
+            ('GET', path, None), ('GET', f'{path}/process/status', None), ('GET', f'{path}/data/content', None),
+            ('POST', f'{path}/data/content/update', {'content': 'Changed'}), ('GET', f'{path}/content', None),
+            ('GET', f'{path}/content/html', None), ('GET', f'{path}/content/private.txt', None),
+            ('POST', f'{path}/rename', {'filename': 'changed.txt'}), ('DELETE', path, None),
+        ):
+            await request(method, url, expected=404, body=body)
+        assert (await request('GET', f'{path}/content', OWNER)).text == SECRET
+        assert (await request('GET', f'{API}/files/{ordinary}/content')).text == SECRET
+
+    await verify()
+    return verify
+
+
+async def _check_chat_search(user, private_id):
+    """The AI in a normal chat must not copy Wilo text to where admins can read it."""
+    from types import SimpleNamespace
+
+    from open_webui.tools.builtin import search_chats, view_chat
+
+    for chat_id, visible in ((ORDINARY, False), (private_id, True)):
+        context = {
+            '__request__': SimpleNamespace(state=SimpleNamespace(metadata={'chat_id': chat_id})),
+            '__user__': user.model_dump(),
+        }
+        assert (private_id in await search_chats(SECRET, **context)) is visible
+        assert (SECRET in await view_chat(private_id, **context)) is visible
+
+
+async def _check_logins(request):
+    from open_webui.models.oauth_sessions import OAuthSessions
+
+    await OAuthSessions.create_session(OWNER, 'mcp:gmail', {'refresh_token': SECRET, 'expires_at': 9999999999})
+    response = await request('GET', f'{API}/users/{OWNER}/oauth/sessions')
+    assert [row['provider'] for row in response.json()] == ['mcp:gmail']
+    assert SECRET not in response.text
+
+
+async def _check_feedback(request, private_id):
     ordinary = (await request('POST', FEEDBACK, OWNER, body={
         'type': 'rating', 'meta': {'chat_id': ORDINARY},
     })).json()['id']
@@ -113,11 +158,10 @@ async def _check_feedback(request, wilo_detail):
     })).json()['id']
 
     async def verify():
-        for feedback_id in ('legacy-feedback', new):
-            url = f'{FEEDBACK}/{feedback_id}'
-            for method, body in [('GET', None), ('POST', {'type': 'rating'}), ('DELETE', None)]:
-                await request(method, url, expected=404, body=body)
-            assert SECRET in (await request('GET', url, OWNER)).text
+        url = f'{FEEDBACK}/{new}'
+        for method, body in [('GET', None), ('POST', {'type': 'rating'}), ('DELETE', None)]:
+            await request(method, url, expected=404, body=body)
+        assert SECRET in (await request('GET', url, OWNER)).text
         for endpoint in ('all/ids', 'all/export', 'list'):
             response = (await request('GET', f'{FEEDBACK}s/{endpoint}')).json()
             rows = response['items'] if endpoint == 'list' else response
@@ -135,8 +179,7 @@ async def _check_feedback(request, wilo_detail):
     assert (await request('DELETE', f'{FEEDBACK}s/all')).json() is True
     await request('GET', f'{FEEDBACK}/{ordinary}', expected=404)
     assert SECRET in (await request('GET', f'{FEEDBACK}/{new}', OWNER)).text
-    for feedback_id in ('legacy-feedback', new):
-        await request('DELETE', f'{FEEDBACK}/{feedback_id}', OWNER)
+    await request('DELETE', f'{FEEDBACK}/{new}', OWNER)
     exported = (await request('GET', RAW_EXPORT)).content
     assert exported.startswith(b'SQLite format 3\0') and SECRET.encode() not in exported
 
@@ -210,8 +253,10 @@ async def _check():
         patch('open_webui.events.EVENT_SINKS', []),
     ):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://webui.test') as client:
-            async def request(method, path, user=ADMIN, *, expected=200, body=None):
-                response = await client.request(method, path, headers={'x-test-user': user} if user else {}, json=body)
+            async def request(method, path, user=ADMIN, *, expected=200, body=None, **kwargs):
+                response = await client.request(
+                    method, path, headers={'x-test-user': user} if user else {}, json=body, **kwargs
+                )
                 assert response.status_code == expected, (method, path, response.status_code, response.text)
                 if expected == 404:
                     assert response.json()['detail'] != 'Not Found', (method, path, 'route missing')
@@ -331,7 +376,11 @@ async def _check():
             detail = detail_response.json()
             assert detail['write_access'] is True
             assert detail['chat']['history']['messages'][MESSAGE]['content'] == SECRET + ' (owner edit)'
-            await _check_feedback(request, detail)
+            await _check_logins(request)
+            await _check_chat_search(users[OWNER], private_id)
+            files_are_private = await _check_files(request, private_id)
+            await _check_feedback(request, private_id)
+            await files_are_private()  # The chat is deleted by now.
 
             # Admins can clone ordinary chats by ID through the shared route, but not their own Wilo.
             admin_id = (await request('POST', f'{CHATS}/wilo', ADMIN)).json()['id']
