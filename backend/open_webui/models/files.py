@@ -232,9 +232,11 @@ class FilesTable:
         self,
         user_id: str | None = None,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str,
     ) -> int:
         async with get_async_db_context(db) as db:
-            stmt = select(func.count(File.id))
+            stmt = select(func.count(File.id)).where(visible_files(viewer_id))
             if user_id:
                 stmt = stmt.filter_by(user_id=user_id)
             result = await db.execute(stmt)

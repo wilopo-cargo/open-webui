@@ -108,6 +108,8 @@ async def _check_files(request, private_id):
                 response = (await request('GET', url, user)).json()
                 rows = response['items'] if isinstance(response, dict) else response
                 assert {row['id'] for row in rows} == expected, (url, user)
+        for user, total in ((ADMIN, 1), (OWNER, 2)):
+            assert (await request('GET', f'{API}/files/count', user)).json() == total, user
         path = f'{API}/files/{private}'
         for method, url, body in (
             ('GET', path, None), ('GET', f'{path}/process/status', None), ('GET', f'{path}/data/content', None),

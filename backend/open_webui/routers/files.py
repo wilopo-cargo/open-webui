@@ -607,7 +607,7 @@ async def count_files(
     db: AsyncSession = Depends(get_async_session),
 ):
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
-    return await Files.count_files_by_user_id(user_id=user_id, db=db)
+    return await Files.count_files_by_user_id(user_id=user_id, db=db, viewer_id=user.id)
 
 
 @router.get('/user/count', response_model=int)
@@ -615,7 +615,7 @@ async def count_user_files(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await Files.count_files_by_user_id(user_id=user.id, db=db)
+    return await Files.count_files_by_user_id(user_id=user.id, db=db, viewer_id=user.id)
 
 
 # Delete All Files
