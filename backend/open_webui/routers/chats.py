@@ -80,6 +80,9 @@ from open_webui.utils.wilo_blockers import (
     Answer, BlockerChanged, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
 )
 from open_webui.utils.wilo_targets import exclude_case, teams_view
+from open_webui.utils.wilo_tips import (
+    Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
+)
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
@@ -1077,7 +1080,11 @@ async def get_wilo_activity(
     if not teams:
         return activity
     # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
-    return {**activity, 'teams': await teams_view(user.id), 'blockers': await blockers_view(user.id)}
+    return {**activity, 'teams': await teams_view(user.id), **await _shared_view(user.id)}
+
+
+async def _shared_view(user_id: str) -> dict:
+    return {'blockers': await blockers_view(user_id), 'tips': await tips_view(user_id)}
 
 
 class WiloBlockerForm(BaseModel):
@@ -1108,7 +1115,7 @@ async def share_wilo_blocker(
         await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id, form_data.audience)
     except BlockerError as error:
         raise _blocker_error(error) from None
-    return await blockers_view(user.id)
+    return await _shared_view(user.id)
 
 
 @router.post('/wilo/blockers/{blocker_id}')
@@ -1125,7 +1132,90 @@ async def answer_wilo_blocker(
             raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
     except BlockerError as error:
         raise _blocker_error(error) from None
-    return await blockers_view(user.id)
+    return await _shared_view(user.id)
+
+
+class WiloTipForm(BaseModel):
+    text: str
+    audience: str  # Who will read it, as the employee was told.
+    draft_id: str | None = None
+    blocker_id: str | None = None  # The blocker it solved.
+    reason: Reason | None = None  # Set when the draft is a blocker, which goes to their leader.
+
+
+@router.post('/wilo/tips')
+async def share_wilo_tip(
+    form_data: WiloTipForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    form = form_data
+    try:
+        if form.reason:
+            await share_blocker(user.id, form.reason, form.text, None, form.audience, form.draft_id or '')
+        else:
+            await share_tip(user.id, form.text, form.audience, form.draft_id, form.blocker_id)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
+
+
+@router.get('/wilo/tips')
+async def find_wilo_tips(
+    request: Request, response: Response, find: str = Query('', max_length=100), user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    return await tips_view(user.id, find)
+
+
+class WiloKnownTipsForm(BaseModel):
+    text: str = Field(max_length=1000)
+
+
+@router.post('/wilo/tips/known')
+async def get_known_wilo_tips(
+    form_data: WiloKnownTipsForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    return await known_tips(user.id, form_data.text)
+
+
+class WiloTipReaderForm(BaseModel):
+    team_id: str
+    reader: str
+    reads: bool
+
+
+@router.post('/wilo/tips/readers')
+async def set_wilo_tip_reader(
+    form_data: WiloTipReaderForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    if not await set_tip_reader(user.id, form_data.team_id, form_data.reader, form_data.reads):
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return await _shared_view(user.id)
+
+
+class WiloTipChangeForm(BaseModel):
+    change: Change
+    seen: str = ''  # The text this person read.
+    seen_why: str | None = None  # What it said was wrong with it.
+    text: str = ''  # What is wrong, or the corrected tip.
+
+
+@router.post('/wilo/tips/{tip_id}')
+async def change_wilo_tip(
+    tip_id: str, form_data: WiloTipChangeForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        done = form_data.change == 'remove' and await drop_draft(user.id, tip_id)
+        if not done and not await change_tip(
+            user.id, tip_id, form_data.change, form_data.seen, form_data.seen_why, form_data.text
+        ):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
 
 
 class WiloCaseForm(BaseModel):

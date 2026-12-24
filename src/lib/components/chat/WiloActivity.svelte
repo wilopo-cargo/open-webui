@@ -2,17 +2,25 @@
 	import { onDestroy, tick } from 'svelte';
 	import {
 		answerWiloBlocker,
+		changeWiloTip,
 		excludeWiloCase,
+		findWiloTips,
+		getKnownWiloTips,
 		getWiloActivity,
+		setWiloTipReader,
 		shareWiloBlocker,
+		shareWiloTip,
 		updateWiloActivity,
 		type WiloActivity,
 		type WiloActivityUpdate,
 		type WiloBlocker,
 		type WiloCase,
+		type WiloDraft,
 		type WiloFollowUp,
+		type WiloKnownTip,
 		type WiloScore,
-		type WiloTarget
+		type WiloTarget,
+		type WiloTip
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
 	import SettingsSelect from '../common/SettingsSelect.svelte';
@@ -91,9 +99,12 @@
 	let saving = false;
 	let destroyed = false;
 	let listed = false;
-	let writing = ''; // The request to share a blocker about or to leave out of the score, or the blocker to reject.
+	let writing = ''; // What the open form is about: a request, a blocker, a draft or a tip.
 	let reason = '';
 	let words = '';
+	let known: WiloKnownTip[] | null = null; // Tips that may already solve it. Null until they were looked up.
+	let opened: WiloTip | null = null; // The tip as it was when its form was opened.
+	let query = '';
 	let formError = ''; // What to change in the open form.
 	let notice = '';
 	let opener: HTMLElement | undefined; // The button that opened the form.
@@ -106,6 +117,7 @@
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: blockers = activity?.blockers ?? null;
+	$: tips = activity?.tips ?? null;
 	$: blocked = new Set(blockers?.rows.filter((row) => row.mine && row.open).map((row) => row.item_id));
 	$: trimmed = text.trim();
 	$: tooLong = /^.{201}/su.test(trimmed);
@@ -125,7 +137,7 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				activity = { teams: activity?.teams, blockers: activity?.blockers, ...latest };
+				activity = { teams: activity?.teams, blockers: activity?.blockers, tips: activity?.tips, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -151,7 +163,7 @@
 			text = writing = reason = words = '';
 		}
 		if (!saving) activity = null;
-		loadError = saveError = formError = notice = '';
+		loadError = saveError = formError = notice = query = '';
 		show = true;
 		void refresh();
 		poll = setInterval(refresh, 5000);
@@ -185,10 +197,13 @@
 		}
 	}
 
-	function write(id: string, from?: HTMLElement) {
+	function write(id: string, from?: HTMLElement, start = '', why = '') {
 		opener = from ?? opener;
 		writing = writing === id ? '' : id;
-		reason = words = formError = '';
+		words = start;
+		reason = why;
+		formError = '';
+		known = null;
 		if (!writing) void refocus();
 	}
 
@@ -203,7 +218,7 @@
 		part.querySelector<HTMLElement>('select, textarea')?.focus({ preventScroll: true });
 	}
 
-	async function send(form: string, request: () => Promise<Pick<WiloActivity, 'blockers' | 'teams'>>) {
+	async function send(form: string, request: () => Promise<Partial<WiloActivity>>) {
 		if (!activity || !show || saving) return;
 		if (token !== localStorage.token) return close();
 		cancelRead();
@@ -213,6 +228,7 @@
 			const latest = await request();
 			if (destroyed) return;
 			activity = { ...activity, ...latest };
+			if (latest.tips) query = '';
 			notice = 'Tersimpan.';
 			// A form about something else stays open, with its text.
 			if (writing === form) writing = '';
@@ -225,7 +241,8 @@
 				return;
 			}
 			// Someone answered first, the request is closed, or the reply got lost. Read everything again.
-			activity = null;
+			activity = opened = null;
+			query = '';
 			saveError =
 				cause === 409
 					? (error as Error).message
@@ -236,16 +253,48 @@
 		}
 	}
 
-	const share = (id: string, audience: string) =>
-		send(id, async () => ({
-			blockers: await shareWiloBlocker(token, { item_id: id, reason, text: words, audience })
-		}));
+	async function share(id: string, audience: string) {
+		if (tips && !known && !saving) {
+			// A colleague may have solved this before. Finding nothing, or not being able to look, never stops the blocker.
+			saving = true;
+			const found = await getKnownWiloTips(token, words).catch(() => []);
+			saving = false;
+			if (destroyed || writing !== id) return;
+			known = found;
+			if (found.length) return;
+		}
+		await send(id, () => shareWiloBlocker(token, { item_id: id, reason, text: words, audience }));
+	}
 	const answer = (row: WiloBlocker, answer: 'confirmed' | 'resolved') =>
-		send(row.id, async () => ({ blockers: await answerWiloBlocker(token, row.id, { answer }) }));
+		send(row.id, () => answerWiloBlocker(token, row.id, { answer }));
 	const reject = (row: WiloBlocker) =>
-		send(row.id, async () => ({
-			blockers: await answerWiloBlocker(token, row.id, { answer: 'rejected', why: words })
-		}));
+		send(row.id, () => answerWiloBlocker(token, row.id, { answer: 'rejected', why: words }));
+	const shareTip = (form: string, about: { draft_id?: string; blocker_id?: string; reason?: string } = {}) => {
+		const audience = about.reason ? blockers?.audience : tips?.audience;
+		if (audience) void send(form, () => shareWiloTip(token, { text: words, audience, ...about }));
+	};
+	const openTip = (row: WiloTip, change: 'wrong' | 'edit', from: HTMLElement, start = '') => {
+		opened = row;
+		write(`${change}-${row.id}`, from, start);
+	};
+	// The list can be newer than an open form. What counts is the tip they were writing about.
+	const changeTip = (row: WiloDraft | WiloTip, change: 'right' | 'wrong' | 'edit' | 'remove', text = '') => {
+		const seen = (change === 'wrong' || change === 'edit') && opened ? opened : row;
+		const seen_why = 'wrong_why' in seen ? seen.wrong_why : null;
+		return send(`${change}-${row.id}`, () => changeWiloTip(token, row.id, { change, seen: seen.text, seen_why, text }));
+	};
+	const setReader = (id: string, reader: string, reads: boolean) =>
+		send('', () => setWiloTipReader(token, id, reader, reads));
+	async function findTips() {
+		if (saving) return;
+		saving = true;
+		saveError = '';
+		const found = await findWiloTips(token, query).catch(() => null);
+		saving = false;
+		if (destroyed || !activity) return;
+		if (found) activity = { ...activity, tips: found };
+		else saveError = 'Tips belum bisa dicari.';
+	}
 	const exclude = (item: WiloCase, why: string | null) =>
 		send(`team-${item.id}`, async () => ({ teams: await excludeWiloCase(token, item.id, why) }));
 
@@ -386,6 +435,88 @@
 					<ul class="max-h-96 space-y-1 overflow-y-auto">
 						{#each blockers.rows as row (row.id)}{@render blocker(row)}{/each}
 					</ul>
+				</div>
+			{/if}
+
+			{#if tips?.drafts.length}
+				<div class="space-y-2" data-testid="wilo-drafts">
+					<h3 class="font-medium">Draf dari obrolanmu ({tips.drafts.length})</h3>
+					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+						Wilo membaca obrolanmu sendiri untuk menemukan ini. Cuma kamu yang bisa melihatnya sampai kamu bagikan.
+						Draf dihapus setelah 30 hari.
+					</p>
+					<ul class="max-h-72 space-y-1 overflow-y-auto">
+						{#each tips.drafts as row (row.id)}{@render draft(row)}{/each}
+					</ul>
+				</div>
+			{/if}
+
+			{#if tips}
+				<div class="space-y-2" data-testid="wilo-tips">
+					<div class="flex items-center justify-between gap-2">
+						<h3 class="font-medium">Tips tim ({tips.total})</h3>
+						{#if tips.audience}
+							<button
+								type="button"
+								class={buttonClass}
+								aria-expanded={writing === 'tip'}
+								data-testid="wilo-tip-write"
+								disabled={saving}
+								on:click={(event) => write('tip', event.currentTarget)}
+							>Tulis tips</button>
+						{/if}
+					</div>
+					{#if !tips.audience}
+						<p class="text-xs text-base-600 dark:text-base-300">
+							Wilo belum tahu kamu di divisi mana, jadi kamu belum bisa membagikan tips. Hubungi admin.
+						</p>
+					{:else if writing === 'tip'}{@render tipForm('tip', () => shareTip('tip'))}{/if}
+					{#if tips.total > 10}
+						<form class="flex items-center gap-2" data-testid="wilo-tip-find" on:submit|preventDefault={findTips}>
+							<input
+								type="search"
+								class={inputClass}
+								aria-label="Cari tips"
+								placeholder="Cari tips"
+								maxlength="100"
+								bind:value={query}
+								readonly={saving}
+							/>
+							<button type="submit" class="{buttonClass} shrink-0" disabled={saving}>Cari</button>
+						</form>
+					{/if}
+					{#if tips.tips.length}
+						<ul class="max-h-96 space-y-1 overflow-y-auto">
+							{#each tips.tips as row (row.id)}{@render tip(row)}{/each}
+						</ul>
+					{:else}
+						<p class="text-xs text-base-600 dark:text-base-300">
+							{tips.total
+								? 'Tidak ada tips dengan kata itu.'
+								: 'Belum ada. Tips berisi cara kerja yang akan membantu temanmu bulan depan juga.'}
+						</p>
+					{/if}
+					{#each tips.open_to as division (division.id)}
+						<details data-testid="wilo-tip-readers">
+							<summary class="{buttonClass} w-fit">Tim lain yang boleh membaca tips {division.name}</summary>
+							<ul class="mt-1 space-y-1 px-2 text-xs">
+								{#each division.teams as team (team.id)}
+									<li>
+										<label class="flex w-fit items-center gap-2">
+											<input
+												type="checkbox"
+												class="accent-blue-500"
+												checked={team.reads}
+												disabled={saving}
+												on:change={(event) => setReader(division.id, team.id, event.currentTarget.checked)}
+											/>
+											{team.name}
+										</label>
+									</li>
+								{/each}
+							</ul>
+						</details>
+					{/each}
 				</div>
 			{/if}
 
@@ -601,7 +732,17 @@
 				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
 					{audience} Judul permintaan ini ikut terlihat.
 				</div>
-				{@render sentence('Apa yang macet, dan kamu butuh apa?', 'Bagikan', !reason)}
+				{@render sentence('Apa yang macet, dan kamu butuh apa?', known?.length ? 'Tetap bagikan' : 'Bagikan', !reason)}
+				{#if known?.length}
+					<div use:reveal class="space-y-1 text-xs leading-relaxed" role="status" data-testid="wilo-known-tips">
+						<div class="font-medium">Belum terkirim. Mungkin ini solusinya, kalau tidak, tetap bagikan:</div>
+						{#each known as row (row.id)}
+							<div class="break-words">
+								{row.text} <span class="text-base-600 dark:text-base-300">({row.author}, {dueDay(row.date)})</span>
+							</div>
+						{/each}
+					</div>
+				{/if}
 			</form>
 		{:else if late?.may_exclude && !late.excluded_by && writing === item.id}
 			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-case-form" on:submit|preventDefault={() => exclude(late, words)}>
@@ -662,7 +803,13 @@
 			{#if row.may_answer && row.status === 'shared'}
 				{@render reply(row, 'Bukan hambatan', (event) => write(row.id, event.currentTarget))}
 			{/if}
+			{#if tips?.audience && tips.solved.includes(row.id)}
+				{@render reply(row, 'Bagikan solusinya', (event) => write(row.id, event.currentTarget))}
+			{/if}
 		</div>
+		{#if tips?.audience && tips.solved.includes(row.id) && writing === row.id}
+			{@render tipForm('Bagaimana akhirnya beres?', () => shareTip(row.id, { blocker_id: row.id }))}
+		{/if}
 		{#if row.may_answer && row.status === 'shared' && writing === row.id}
 			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-blocker-reject" on:submit|preventDefault={() => reject(row)}>
 				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
@@ -672,6 +819,88 @@
 			</form>
 		{/if}
 	</li>
+{/snippet}
+
+{#snippet tipForm(label: string, act: () => void)}
+	<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-tip-form" on:submit|preventDefault={act}>
+		<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">{tips?.audience}</div>
+		{@render sentence(label === 'tip' ? 'Apa yang perlu temanmu tahu?' : label, 'Bagikan')}
+	</form>
+{/snippet}
+
+{#snippet draft(row: WiloDraft)}
+	{@const audience = row.reason ? blockers?.audience : tips?.audience}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-draft">
+		<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-draft-{row.id}">
+			<div class="break-words text-sm text-base-800 dark:text-base-100">{row.text}</div>
+			{row.reason ? `Hambatan: ${blockers?.reasons[row.reason] ?? 'Lainnya'}` : 'Tips untuk tim'}, {@render time(row.created_at, '')}
+		</div>
+		<div class="flex flex-wrap items-center">
+			{#if audience}
+				{@render tipButton(`wilo-draft-${row.id}`, 'Bagikan', (event) => write(row.id, event.currentTarget, row.text, row.reason ?? ''))}
+			{/if}
+			{@render tipButton(`wilo-draft-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
+		</div>
+		{#if audience && writing === row.id}
+			<form
+				use:reveal
+				class="w-full space-y-2 pb-1 pt-2"
+				data-testid="wilo-draft-form"
+				on:submit|preventDefault={() => shareTip(row.id, { draft_id: row.id, ...(row.reason && { reason }) })}
+			>
+				{#if row.reason && blockers}
+					<SettingsSelect ariaLabel="Kenapa macet?" aria-describedby="wilo-form-note" bind:value={reason} disabled={saving}>
+						{#each Object.entries(blockers.reasons) as [value, label] (value)}<option {value}>{label}</option>{/each}
+					</SettingsSelect>
+				{/if}
+				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">{audience}</div>
+				{@render sentence('Isi yang dibagikan', 'Bagikan')}
+			</form>
+		{/if}
+	</li>
+{/snippet}
+
+{#snippet tip(row: WiloTip)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-tip">
+		<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-tip-{row.id}">
+			<div class="break-words text-sm text-base-800 dark:text-base-100">{row.text}</div>
+			<div>{row.mine ? 'Dari kamu' : `Dari ${row.author}`}, {row.team}, {day.format(row.shared_at * 1000)}{row.checked_by ? `, dicek ${row.checked_by}` : ''}</div>
+			{#if row.wrong_by}
+				<div class="break-words text-red-600 dark:text-red-400">
+					Salah menurut {row.wrong_by}: {row.wrong_why}. Wilo tidak memakainya sampai diperbaiki.
+				</div>
+			{/if}
+		</div>
+		<div class="flex flex-wrap items-center">
+			{#if row.may_check && !row.checked_by}{@render tipButton(`wilo-tip-${row.id}`, 'Benar', () => changeTip(row, 'right'))}{/if}
+			{#if !row.wrong_by}
+				{@render tipButton(`wilo-tip-${row.id}`, 'Salah', (event) => openTip(row, 'wrong', event.currentTarget))}
+			{/if}
+			{#if row.may_change}
+				{@render tipButton(`wilo-tip-${row.id}`, 'Ubah', (event) => openTip(row, 'edit', event.currentTarget, row.text))}
+				{@render tipButton(`wilo-tip-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
+			{/if}
+		</div>
+		{#if writing === `wrong-${row.id}` && !row.wrong_by}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-tip-wrong" on:submit|preventDefault={() => changeTip(row, 'wrong', words)}>
+				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					Semua yang bisa membaca tips ini melihat alasanmu. Penulis dan supervisornya diberi tahu.
+				</div>
+				{@render sentence('Apa yang salah?', 'Kirim')}
+			</form>
+		{:else if writing === `edit-${row.id}` && row.may_change}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-tip-edit" on:submit|preventDefault={() => changeTip(row, 'edit', words)}>
+				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					{row.mine ? 'Yang membacanya tetap sama.' : 'Tips ini akan tampil atas namamu.'}
+				</div>
+				{@render sentence('Isi tips', 'Simpan')}
+			</form>
+		{/if}
+	</li>
+{/snippet}
+
+{#snippet tipButton(about: string, label: string, act: (event: MouseEvent & { currentTarget: HTMLElement }) => void)}
+	<button type="button" class={buttonClass} aria-describedby={about} disabled={saving} on:click={act}>{label}</button>
 {/snippet}
 
 {#snippet reply(row: WiloBlocker, label: string, act: (event: MouseEvent & { currentTarget: HTMLElement }) => void)}

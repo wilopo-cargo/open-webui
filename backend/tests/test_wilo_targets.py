@@ -83,15 +83,15 @@ class Office(World):
             )
         return json.loads(result), cards[0] if cards else None
 
-    async def offered(self, name, user, chat_id):
-        """The tool as the model gets it in this chat, or None."""
+    async def offered(self, name, user, chat_id, *, state=None, memory=False):
+        """The tool as the model gets it in this chat, or None. state marks a background run."""
         from open_webui.utils.tools import get_builtin_tools
 
-        request = SimpleNamespace(state=SimpleNamespace(), app=self.app)
+        request = SimpleNamespace(state=SimpleNamespace(**state or {}), app=self.app)
         tools = await get_builtin_tools(
             request, {'__user__': {'id': user, 'name': user, 'email': f'{user}@example.test', 'role': 'user',
                                    'last_active_at': 1, 'created_at': 1, 'updated_at': 1},
-                      '__metadata__': {'chat_id': chat_id}}, {}, MODEL,
+                      '__metadata__': {'chat_id': chat_id}}, {'memory': memory}, MODEL,
         )
         return tools.get(name)
 
@@ -246,7 +246,7 @@ async def _check_people():
             db.add(TeamMember(id='y', team_id='fin', user_id='bob', role='owner', status='invited', created_at=1, updated_at=1))
             await db.commit()
         settings = (await w.request('GET', '/configs/wilo/targets', 'admin')).json()
-        assert settings == {'team_id': 'co', 'holidays': [], 'blockers': False, 'uncounted': ['alice']}
+        assert settings == {'team_id': 'co', 'holidays': [], 'blockers': False, 'tips': False, 'uncounted': ['alice']}
         assert not (await w.company()).leads('bob', 'fin')
         # An archived team has no leader and no people. Without the company there are no targets.
         await w.edit_team('fin', archived_at=1)

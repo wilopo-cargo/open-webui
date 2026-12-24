@@ -15,7 +15,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem
+from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem, WiloTip
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_targets import (
@@ -28,6 +28,7 @@ from open_webui.utils.wilo_targets import (
     names_of,
     target_news,
 )
+from open_webui.utils.wilo_tips import DRAFT_SECONDS, brief_tips
 
 log = logging.getLogger(__name__)
 
@@ -115,7 +116,7 @@ async def check_due_requests(app) -> None:
 
 
 async def _forget(now: int) -> None:
-    """Drop everything of people who deleted Wilo's chat, and what closed or was last seen over 120 days ago."""
+    """Drop everything of people who deleted Wilo's chat, what closed or was last seen over 120 days ago, and old drafts."""
     started = exists().where(Chat.user_id == WiloEmployee.user_id, Chat.wilo_next_brief_at.is_not(None))
     async with get_async_db() as db:
         await db.execute(delete(WiloEmployee).where(~started))
@@ -130,6 +131,10 @@ async def _forget(now: int) -> None:
         uses_wilo = exists().where(Chat.user_id == WiloBlocker.author_id, Chat.wilo_next_brief_at.is_not(None))
         await db.execute(
             delete(WiloBlocker).where(or_(~uses_wilo, WiloBlocker.ended_at < now - KEEP_CLOSED_SECONDS))
+        )
+        uses_wilo = exists().where(Chat.user_id == WiloTip.author_id, Chat.wilo_next_brief_at.is_not(None))
+        await db.execute(
+            delete(WiloTip).where(WiloTip.team_id.is_(None), or_(~uses_wilo, WiloTip.created_at < now - DRAFT_SECONDS))
         )
         await db.commit()
 
@@ -466,7 +471,10 @@ async def brief_requests(user, model, now: datetime, activity: dict) -> str | No
     async with get_async_db() as db:
         company = await load_company(db)
         news = await target_news(db, company, user.id, told_at, now.date()) if company else []
-    parts = (*map(literal_text, news), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity))
+    parts = (
+        *map(literal_text, news), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity),
+        await brief_tips(user.id, now, activity),
+    )
     return '\n\n'.join(filter(None, parts)) or None
 
 

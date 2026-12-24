@@ -128,6 +128,19 @@ class Company:
         divisions = {id for id in self.teams if len(self.chain(id)) <= 2}
         return [id for id, roles in self.roles.items() if any(roles.get(team) == 'owner' for team in divisions)]
 
+    def division(self, user_id: str) -> str | None:
+        """The team right below the company that someone works in, or the company itself for its leaders.
+
+        None for someone in two divisions, or in none.
+        """
+        roles = self.roles.get(user_id, {})
+        chains = {id: self.chain(id) for id in roles}
+        divisions = {chain[-2] for chain in chains.values() if len(chain) > 1}
+        if company := next((id for id, chain in chains.items() if len(chain) == 1), None):
+            if roles[company] == 'owner':
+                return company
+        return divisions.pop() if len(divisions) == 1 else None
+
     def home(self, user_id: str) -> str | None:
         """The team someone's requests count for: the lowest one they lead, or else the lowest one they are a member of.
 

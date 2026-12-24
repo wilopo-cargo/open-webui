@@ -208,7 +208,7 @@ async def _check_sharing():
 
         response = await w.share('alice', 1, 'Izin belum keluar')
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
-        [row] = response.json()['rows']
+        [row] = response.json()['blockers']['rows']
         assert (row['mine'], row['open'], row['status'], row['late'], row['may_answer']) == (True, True, 'shared', False, False)
         assert (row['title'], row['waits_for']) == ('Ubah marking CONTOH', 'Dina') and row['url'].endswith('/task/1/detail')
         assert await w.readers('Izin belum keluar') == {'alice', 'dina'}
@@ -487,7 +487,7 @@ async def _check_tool():
 
         tool = await w.offered('manage_blocker', 'alice', _wilo_chat_id('alice'))
         properties = tool['spec']['parameters']['properties']
-        assert set(properties) == {'method', 'reason', 'text', 'request'} and properties['method']['enum'] == ['view', 'share']
+        assert set(properties) == {'method', 'reason', 'text', 'request', 'tips_read'} and properties['method']['enum'] == ['view', 'share']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
             assert await w.offered('manage_blocker', 'alice', chat_id) is None
         await Config.upsert({'wilo.team': ''})

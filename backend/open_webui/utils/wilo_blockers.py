@@ -8,13 +8,13 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
 from open_webui.models.users import Users
-from open_webui.models.wilo import WiloBlocker, WiloItem
+from open_webui.models.wilo import WiloBlocker, WiloItem, WiloTip
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_targets import (
@@ -181,8 +181,13 @@ async def blockers_view(user_id: str) -> dict | None:
     return {'reasons': REASONS, 'audience': _audience(company, user_id, names, now), 'rows': shown}
 
 
-async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None) -> None:
-    """Save what this person just confirmed, and tell whoever reads it first. audience is what they were told."""
+async def share_blocker(
+    user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None, draft_id: str | None = None
+) -> None:
+    """Save what this person just confirmed, and tell whoever reads it first.
+
+    audience is what they were told. draft_id is what Wilo had kept for them, which ends with this.
+    """
     from open_webui.models.notifications import emit_changes, insert_notifications
 
     text = shareable(text, 'Tulis dulu apa yang macet.')
@@ -198,6 +203,14 @@ async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | 
         names = await names_of(db, {user_id, *readers})
         if audience != _audience(company, user_id, names, datetime.now(WIB)):
             raise BlockerChanged('Yang akan membacanya berubah. Periksa lagi sebelum membagikan.')
+        if draft_id is not None:
+            # Two taps can arrive together. Only one of them still finds the draft.
+            taken = await db.execute(delete(WiloTip).where(
+                WiloTip.id == draft_id, WiloTip.author_id == user_id, WiloTip.team_id.is_(None),
+                WiloTip.reason.is_not(None),
+            ))
+            if not taken.rowcount:
+                raise BlockerChanged('Draf ini sudah tidak ada.')
         db.add(row)
         try:
             await db.flush()
@@ -277,6 +290,7 @@ async def manage_blocker(
     reason: Reason | None = None,
     text: str = '',
     request: str = '',
+    tips_read: bool = False,
     __request__=None,
     __user__: dict = None,
     __event_call__: callable = None,
@@ -293,10 +307,13 @@ async def manage_blocker(
     :param reason: For share. waiting_team, waiting_customer, missing_data, system or other
     :param text: For share. 300 characters at most
     :param request: For share. The number, or words from the title, of their open V3 request if it is about one
+    :param tips_read: For share. True after they read the tips from your call before and those did not help
     :return: JSON with the blockers and how many are open per reason, or what happened to the shared one
     """
     try:
-        result = await _manage_blocker(method, reason, text, request, __request__, __user__['id'], __event_call__)
+        result = await _manage_blocker(
+            method, reason, text, request, tips_read, __request__, __user__['id'], __event_call__
+        )
     except BlockerError as error:
         result = {'shared': False, 'error': str(error)}
     except Exception as error:
@@ -305,8 +322,9 @@ async def manage_blocker(
     return JSONCodec.dumps(result, ensure_ascii=False)
 
 
-async def _manage_blocker(method, reason, text, request, http_request, user_id, ask) -> dict:
+async def _manage_blocker(method, reason, text, request, tips_read, http_request, user_id, ask) -> dict:
     from open_webui.utils.models import get_available_wilo_model
+    from open_webui.utils.wilo_tips import known_tips
     from open_webui.utils.wilo_work import requests_view
 
     view = await blockers_view(user_id)
@@ -351,6 +369,12 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
         return {'shared': False, 'error': 'Sharing a blocker needs the chat to be open in a browser.'}
     if not view['audience']:
         return {'shared': False, 'error': 'Nobody above this person can read it yet. An admin has to add a leader.'}
+    if tips_read is not True and (known := await known_tips(user_id, text)):
+        return {
+            'shared': False, 'known_tips': known,
+            'next': 'A colleague may have solved this. Show these tips first, each with its author and date. '
+                    'If they do not help, use share again with tips_read set to true.',
+        }
     about = f'Permintaan: “{item["title"]}”, judulnya ikut terlihat. ' if item else ''
     # The card cuts off the text next to a button, so who will read it is part of the question.
     choice = await tapped(ask, confirm_card(

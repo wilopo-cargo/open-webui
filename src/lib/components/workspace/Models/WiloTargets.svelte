@@ -15,6 +15,7 @@
 	let teamId = '';
 	let holidays = '';
 	let blockers = false;
+	let tips = false;
 	let uncounted: string[] = [];
 	let status: 'busy' | 'ready' | 'load-error' | 'date-error' | 'save-error' | 'saved' = 'busy';
 
@@ -22,6 +23,7 @@
 		teamId = saved.team_id;
 		holidays = saved.holidays.join('\n');
 		blockers = saved.blockers;
+		tips = saved.tips;
 		uncounted = saved.uncounted;
 	};
 
@@ -41,7 +43,7 @@
 		status = 'busy';
 		try {
 			const days = holidays.split(/\s+/).filter(Boolean);
-			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers }));
+			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips }));
 			status = 'saved';
 		} catch (error) {
 			status = error instanceof Error && error.cause === 422 ? 'date-error' : 'save-error';
@@ -126,6 +128,24 @@
 			id={`${formId}-wilo-blockers`}
 			aria-describedby={`${formId}-wilo-blockers-description`}
 			bind:value={blockers}
+			disabled={status === 'busy'}
+			on:change={() => (status = 'ready')}
+		>
+			<option value={false}>{$i18n.t('Off')}</option>
+			<option value={true}>{$i18n.t('On')}</option>
+		</SettingsSelect>
+		<label for={`${formId}-wilo-tips`} class="block text-xs font-medium text-base-900 dark:text-base-100">
+			{$i18n.t('Tips')}
+		</label>
+		<p id={`${formId}-wilo-tips-description`} class="text-xs text-base-600 dark:text-base-400">
+			{$i18n.t(
+				"People can share how something is done or was solved with their division, and all division heads can read it. Wilo reads each person's own chats after 15 quiet minutes and keeps private drafts that only they can share. The AI's own memory then holds only how someone likes to work. Tell people before you switch this on. Works only when a team is chosen for targets."
+			)}
+		</p>
+		<SettingsSelect
+			id={`${formId}-wilo-tips`}
+			aria-describedby={`${formId}-wilo-tips-description`}
+			bind:value={tips}
 			disabled={status === 'busy'}
 			on:change={() => (status = 'ready')}
 		>

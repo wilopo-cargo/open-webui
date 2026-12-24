@@ -340,7 +340,8 @@ def _calendar_agenda(previews):
     return '\n'.join(lines)
 
 
-def _completion(response):
+def completion_text(response) -> str | None:
+    """The model's whole answer. None when it failed, was cut off, or wants to use a tool."""
     if isinstance(response, list) and len(response) == 1:
         response = response[0]
     if isinstance(response, JSONResponse) and 200 <= response.status_code < 300:
@@ -363,7 +364,11 @@ def _completion(response):
     ):
         return None
     content = message.get('content')
-    if not isinstance(content, str) or not (text := content.strip()):
+    return content.strip() or None if isinstance(content, str) else None
+
+
+def _completion(response):
+    if not (text := completion_text(response)):
         return None
     suggestions = []
     if text.startswith('{'):
@@ -457,7 +462,7 @@ async def week_note(request, user, chat_id, facts: dict) -> str | None:
     try:
         async with asyncio.timeout(_NOTE_SECONDS):
             response = await generate_chat_completion(
-                request, form_data, user, bypass_system_prompt=True, task='wilo_morning_brief', task_chat_id=chat_id
+                request, form_data, user, bypass_system_prompt=True, task='wilo', task_chat_id=chat_id
             )
     except Exception:
         log.warning('Wilo week note failed')
@@ -558,7 +563,7 @@ async def summarize(
         }
         try:
             response = await generate_chat_completion(
-                request, form_data, user, bypass_system_prompt=True, task='wilo_morning_brief', task_chat_id=chat_id
+                request, form_data, user, bypass_system_prompt=True, task='wilo', task_chat_id=chat_id
             )
         except Exception:
             log.warning('Wilo brief model call failed')

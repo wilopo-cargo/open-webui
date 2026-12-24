@@ -1124,7 +1124,15 @@ async def get_builtin_tools(
         if await Config.get(BLOCKERS_KEY):
             builtin_functions.append(manage_blocker)
 
-    if getattr(request.state, 'internal', False) is True or getattr(request.state, 'subagent', False) is True:
+    # Tips come up in any chat. A background run has nobody who could decide about a draft.
+    from open_webui.utils.wilo_tips import MEMORY_RULE, offers_tips, team_tips
+
+    background = getattr(request.state, 'internal', False) is True or getattr(request.state, 'subagent', False) is True
+    tips = await offers_tips(user.get('id', ''))
+    if tips and is_saved_chat_id(metadata.get('chat_id')) and not background:
+        builtin_functions.append(team_tips)
+
+    if background:
         from open_webui.utils.subagents import MUTATING_MEMORY_TOOLS
 
         builtin_functions = [func for func in builtin_functions if func.__name__ not in MUTATING_MEMORY_TOOLS]
@@ -1148,6 +1156,8 @@ async def get_builtin_tools(
         )
 
         spec = get_builtin_tool_spec(func)
+        if func.__name__ == 'update_memory' and tips:
+            spec['description'] = MEMORY_RULE
         if func.__name__ == 'render_visualization':
             prompt = config.get('chat.visualizations.prompt_template') or ''
             spec['description'] = prompt if prompt.strip() else DEFAULT_VISUALIZATION_PROMPT_TEMPLATE

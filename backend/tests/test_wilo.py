@@ -1017,7 +1017,7 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         options = generate.await_args.kwargs
         assert user.id == 'alice' and user.email == 'alice@example.test'
         assert getattr(req.state, 'token', None) is None
-        assert options['task'] == 'wilo_morning_brief' and options['task_chat_id'] == chat_id
+        assert options['task'] == 'wilo' and options['task_chat_id'] == chat_id
         assert options['bypass_system_prompt'] and not options.get('bypass_filter')
         assert form['model'] == 'wilo' and not form.get('stream')
         assert not form.keys() & {'tools', 'tool_ids', 'tool_servers', 'tool_choice', 'machine_id', 'history'}
