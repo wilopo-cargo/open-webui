@@ -1224,7 +1224,7 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert (
             posted.index('Jadwal hari ini:')
             < posted.index('Sepanjang hari: Agenda seharian')
-            < posted.index(r'09.00 WIB: \[Ops\] Rapat tim')
+            < posted.index('09.00 WIB: (Ops) Rapat tim')
             < posted.index('10.00 WIB: Rapat operasional')
         )
         assert all(event['summary'] not in posted for event in excluded_events)
@@ -1944,7 +1944,8 @@ async def _check():
     from open_webui.utils.oauth import OAuthClientManager
 
     greeting = wilo.wilo_intro('  Siti\t<Ops> & [QA]_\n')
-    assert greeting.startswith('Halo Siti &#60;Ops&#62; &#38; &#91;QA&#93;&#95;, saya Wilo')
+    assert greeting.startswith('Halo Siti \\<Ops\\> \\& (QA)\\_, saya Wilo')
+    assert wilo.wilo_intro('A. Contoh').startswith('Halo A. Contoh, saya Wilo')
     await _check_mcp_redirect()
 
     async with async_engine.begin() as connection:

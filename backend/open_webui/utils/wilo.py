@@ -32,9 +32,17 @@ WIB = ZoneInfo('Asia/Jakarta')
 NS = 1_000_000_000
 
 
+def literal_text(text: str) -> str:
+    """Someone else's words, shown as typed: no formatting, links, HTML or math."""
+    # The chat prints entities as codes and reads \[ \] as math, so square brackets become round ones.
+    text = text.translate(str.maketrans('[]', '()'))
+    return re.sub(
+        r'[\\`*_{}<>#$&:@^|~!=+]|(?<=www)\.', lambda match: f'\\{match[0]}', text, flags=re.IGNORECASE
+    )
+
+
 def wilo_intro(name: str | None) -> str:
-    # The chat renders Markdown; keep punctuation in profile names as literal text.
-    name = re.sub(r'[^\w -]|_', lambda match: f'&#{ord(match[0])};', ' '.join((name or '').split())[:80].rstrip())
+    name = literal_text(' '.join((name or '').split())[:80].rstrip())
     greeting = f'Halo {name}' if name else 'Halo'
     return (
         f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum jadwal dan email '
