@@ -104,12 +104,16 @@ async def _quiet_chat(now: int) -> str | None:
 
 
 async def _claim(chat_id: str) -> int | None:
-    """Take a chat before another server does. Returns until when it was read before, or None when it is taken."""
+    """Take a chat before another server does. Returns until when it was read before, or None when it is taken.
+
+    The first time it starts a day back. That is kept, so a review that fails loses no message.
+    """
     async with Chats._chat_transaction(chat_id) as (_, chat):
         if not chat or (chat.meta or {}).get('wilo_review_tried', 0) >= chat.updated_at:
             return None
-        chat.meta = {**(chat.meta or {}), 'wilo_review_tried': chat.updated_at}
-        return chat.meta.get('wilo_reviewed_to', 0)
+        since = (chat.meta or {}).get('wilo_reviewed_to') or chat.updated_at - RECENT_SECONDS
+        chat.meta = {**(chat.meta or {}), 'wilo_review_tried': chat.updated_at, 'wilo_reviewed_to': since}
+        return since
 
 
 async def _review(app, chat_id: str, since: int) -> None:
@@ -125,8 +129,8 @@ async def _review(app, chat_id: str, since: int) -> None:
         chat.current_message_id or history.get('currentId'),
     )
     # A copy starts with messages from before it existed, and those can be someone else's.
-    copied = chat.created_at if (chat.chat or {}).get('originalChatId') else 0
-    since = max(since, copied - 1, int(time()) - RECENT_SECONDS)
+    if (chat.chat or {}).get('originalChatId'):
+        since = max(since, chat.created_at - 1)
     unread = [message for message in messages if (message.get('timestamp') or 0) > since]
     new, lines, theirs = unread[:_MESSAGES], [], False
     for message in new:

@@ -602,6 +602,14 @@ async def _check_memory():
         assert set(await w.memories('alice')) == {'Vendor X minta packing list', 'Suka poin singkat'}
         [liked] = [memory for text, memory in (await w.memories('alice')).items() if text == 'Suka poin singkat']
         assert await w.remember('alice', {'action': 'remove', 'id': liked.id}) is None
+        # It wanted to merge two facts into one. The new one is refused, so the old one is not removed either.
+        second = await Memories.insert_new_memory('alice', 'Vendor X minta PO', 'context')
+        merged = {'action': 'replace', 'id': old.id, 'content': 'Vendor X minta packing list dan PO', 'type': 'context'}
+        gone = {'action': 'remove', 'id': second.id}
+        assert await w.remember('alice', merged, gone, source='background_review') is None
+        assert set(await w.memories('alice')) == {'Vendor X minta packing list', 'Vendor X minta PO'}
+        assert await w.remember('alice', gone, source='background_review') is None
+        assert set(await w.memories('alice')) == {'Vendor X minta packing list'}
         # One refused change keeps the others out too, so nothing is saved by half.
         wish = {'action': 'add', 'content': 'Balas singkat saja', 'type': 'user'}
         assert 'team_tips' in await w.remember('alice', wish, {'action': 'add', 'content': 'Vendor Y', 'type': 'context'})
@@ -746,6 +754,12 @@ async def _check_whose_words():
         # A thank-you in a chat from last year sends the thank-you, and not last year.
         await w.chat('alice', (600000, 'user', 'Tahun lalu'), (30, 'user', 'Makasih'), id='year')
         assert [sent['chat'] for sent in await w.reviewed()] == [[{'employee': 'Makasih'}]]
+        # The model is down. Her next message comes two days later, and then both are read.
+        await w.chat('alice', (30, 'user', 'Vendor Q tutup'), id='down')
+        assert len(await w.reviewed(ValueError('down'))) == 1
+        w.clock.set(w.clock.now + 2 * DAY)
+        await w.chat('alice', (2 * 1440 + 30, 'user', 'Vendor Q tutup'), (30, 'user', 'Makasih'), id='down')
+        assert [sent['chat'] for sent in await w.reviewed()] == [[{'employee': 'Vendor Q tutup'}, {'employee': 'Makasih'}]]
         # A long chat is read in parts, from the start.
         await w.chat('alice', *((100 - number, 'user', f'Pesan {number}') for number in range(50)), id='long')
         parts = [[line['employee'] for line in sent['chat']] for sent in await w.reviewed()]
@@ -810,6 +824,15 @@ async def _check_brief_and_end():
         assert activity['tips_at'] == int(w.clock.time())
         w.clock.set(START + DAY)
         assert 'draf' not in (await w.line(activity) or '')
+        # Someone in two divisions cannot share a tip, so only the blocker is mentioned. That one goes to a leader.
+        for text, why in (('Tips Bob', None), ('Macet di Bob', 'system')):
+            assert (await w.ask('bob', 'save', text, blocked_by=why))[0] == {'done': True}
+        assert 'Ada 2 draf' in await w.tips.brief_tips('bob', w.clock.now, {})
+        await w.join('fin', 'bob')
+        assert 'Ada 1 draf' in await w.tips.brief_tips('bob', w.clock.now, {})
+        await w.leave('bob', 'fin')
+        for text in ('Tips Bob', 'Macet di Bob'):
+            assert (await w.change('bob', text, 'remove')).status_code == 200
         with (
             patch('open_webui.models.auths.Auths.delete_auth_by_id', AsyncMock(return_value=True)),
             patch('open_webui.models.groups.Groups.remove_user_from_all_groups', AsyncMock()),
