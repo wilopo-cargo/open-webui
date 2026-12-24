@@ -301,6 +301,7 @@ def _migration_check():
 
 
 async def _check_erp(request, callback, provider, connections, model, chat_id):
+    import httpx
     from starlette.responses import RedirectResponse
 
     from open_webui.models.oauth_sessions import OAuthSessions
@@ -404,6 +405,11 @@ async def _check_erp(request, callback, provider, connections, model, chat_id):
     await provider.set_grant('alice', ERP, expires_at=1)
     with patch.object(provider.oauth, '_perform_token_refresh', side_effect=TimeoutError):
         await status()  # A temporary failure is not a revoked grant.
+    # Neither is a server that is down when its metadata is read for the first time after a restart.
+    with patch.object(client, 'load_server_metadata', side_effect=httpx.ConnectError('down')) as metadata:
+        assert await get_token('alice', client_id(ERP)) is None
+        metadata.assert_awaited_once()
+        await status()
     # The tool catalog can discover the rejection before Wilo opens.
     with patch.object(provider.oauth, '_perform_token_refresh', return_value=None) as refresh:
         assert await get_token('alice', client_id(ERP)) is None

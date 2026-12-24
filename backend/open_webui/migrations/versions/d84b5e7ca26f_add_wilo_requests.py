@@ -20,6 +20,7 @@ def upgrade():
         sa.Column('erp_employee_id', sa.Text(), nullable=True, unique=True),
         sa.Column('started_at', sa.BigInteger(), nullable=True),
         sa.Column('checked_at', sa.BigInteger(), nullable=True),
+        sa.Column('refused_at', sa.BigInteger(), nullable=True),
         sa.Column('next_check_at', sa.BigInteger(), nullable=False),
     )
     op.create_table(

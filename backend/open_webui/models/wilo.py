@@ -12,6 +12,7 @@ class WiloEmployee(Base):
     erp_employee_id = Column(Text, nullable=True, unique=True)
     started_at = Column(BigInteger, nullable=True)  # Requests assigned before this are not tracked.
     checked_at = Column(BigInteger, nullable=True)  # The last complete check.
+    refused_at = Column(BigInteger, nullable=True)  # Since when ERP refuses them. Hides the list until it stops.
     next_check_at = Column(BigInteger, nullable=False)  # Moving this forward is also the claim.
 
 

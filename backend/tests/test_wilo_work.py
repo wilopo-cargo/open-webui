@@ -455,7 +455,8 @@ async def _check_access():
         def answer(text):
             return lambda _args: {'isError': True, 'content': [{'type': 'text', 'text': text}]}
 
-        # Each way V3 can refuse hides the list at once. An outage does not.
+        # Each way V3 can refuse hides the list at once. An outage does not. Both are tried again in five minutes,
+        # because a proxy can refuse too.
         for change, hidden in (
             ({'refused': MCPConnectionHTTPError(403)}, True), ({'tools': [{'name': 'task_get'}]}, True),
             ({'answer': answer('not permitted')}, True), ({'answer': answer('unavailable')}, False),
@@ -466,8 +467,28 @@ async def _check_access():
                 await w.check()
             assert await w.titles() == ([] if hidden else titles), change
             assert ((await w.line()) is None) == hidden, change
-            await _due_now(w, 'alice')
-            assert await w.check() == {'alice'} and await w.titles() == titles
+            assert 'alice' in await w.check(w.clock.now + timedelta(minutes=5)) and await w.titles() == titles, change
+
+        # Someone V3 keeps refusing is read at the normal pace, or a minute after they open the chat.
+        with patch.multiple(w.erp, refused=MCPConnectionHTTPError(403)):
+            for wait in (5, 30, 30):
+                await _due_now(w, 'alice')
+                await w.check()
+                assert (await w.employee()).next_check_at == w.clock.time() + wait * 60
+        await w.work.check_soon('alice')
+        assert (await w.employee()).next_check_at == w.clock.time() + 60
+
+
+async def _check_absence():
+    """After months away, only what is still kept is read. Every page of it would be more than the check allows."""
+    async with World() as w:
+        await w.check()
+        for number in range(1100):
+            w.erp.assign(number, '101', START + number * 3 * HOUR)
+            w.erp.close(number, START + number * 3 * HOUR + HOUR)
+        back = START + 138 * DAY
+        assert 'alice' in await w.check(back) and (await w.employee()).checked_at == back.timestamp()
+        assert 200 < len(await w.items()) < 300
 
 
 async def _check_schedule():
@@ -549,6 +570,7 @@ async def _check_accounts():
     """Whose requests are saved, and when they are deleted."""
     from open_webui.models.chats import Chat, _wilo_chat_id
     from open_webui.models.users import Users
+    from open_webui.utils.mcp.client import MCPConnectionHTTPError
     from sqlalchemy import delete
 
     async with World() as w:
@@ -572,6 +594,14 @@ async def _check_accounts():
             await _due_now(w, 'bob')
             await w.check()
         assert not await w.items('bob') and await w.titles() == ['Milik Alice']
+        # A refusal is not a week of silence, so the other account does not get the login.
+        await _due_now(w, 'alice')
+        with patch.multiple(w.erp, refused=MCPConnectionHTTPError(403)):
+            await w.check()
+        await _due_now(w, 'bob')
+        assert await w.check() == {'bob'} and not await w.items('bob')
+        await _due_now(w, 'alice')
+        assert await w.check() == {'alice'} and await w.titles() == ['Milik Alice']
         assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
         await w.check(START + 6 * DAY)
         assert not await w.items('bob') and await w.titles() == ['Milik Alice']
@@ -688,6 +718,10 @@ async def _check_brief():
 
         # On Sunday nothing is checked, so the first summary neither shows an old list nor blames V3 for it.
         assert (await first_brief(datetime(2027, 1, 10, 10, 0, tzinfo=WIB), summary=failed))[0] is None
+        # The same goes for the time before the first retry of the day and after its last check.
+        for hour, minute in ((7, 5), (18, 5)):
+            w.clock.set(datetime(2027, 1, 11, hour, minute, tzinfo=WIB))
+            assert await w.line() is None
         content, meta = await brief(11, sources=google, summary=failed)
         assert content.startswith('Ada 7 permintaan') and meta['wilo_activity']['result'] == 'partial'
         content, meta = await brief(12, sources={'gmail': {'client_id': 'mcp:gmail', 'action': 'reconnect'}})
@@ -754,7 +788,8 @@ async def _check():
     from open_webui.internal.db import async_engine
 
     for check in (
-        _check_setting, _check_changes, _check_bad_answers, _check_access, _check_schedule, _check_accounts, _check_brief,
+        _check_setting, _check_changes, _check_bad_answers, _check_access, _check_absence, _check_schedule,
+        _check_accounts, _check_brief,
     ):
         await check()
     await async_engine.dispose()

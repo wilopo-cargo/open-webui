@@ -165,7 +165,13 @@ async def check_soon(user_id: str) -> None:
         return
     now = int(time())
     await _check_by(
-        user_id, now + 60, or_(WiloEmployee.checked_at.is_(None), WiloEmployee.checked_at < now - 2 * CHECK_SECONDS)
+        user_id,
+        now + 60,
+        or_(
+            WiloEmployee.checked_at.is_(None),
+            WiloEmployee.checked_at < now - 2 * CHECK_SECONDS,
+            WiloEmployee.refused_at.is_not(None),
+        ),
     )
 
 
@@ -183,9 +189,14 @@ async def check_requests(request, user_id: str) -> None:
     try:
         await _check_requests(request, user_id)
     except _Refused:
-        # Hide the saved list now. The next allowed check reads everything again from the same start.
+        # Hide the saved list now. A proxy can answer the same way, so look again in five minutes the first time.
+        now = int(time())
         async with get_async_db() as db:
-            await db.execute(update(WiloEmployee).where(WiloEmployee.user_id == user_id).values(checked_at=None))
+            await db.execute(
+                update(WiloEmployee)
+                .where(WiloEmployee.user_id == user_id, WiloEmployee.refused_at.is_(None))
+                .values(refused_at=now, next_check_at=now + RETRY_SECONDS)
+            )
             await db.commit()
 
 
@@ -203,7 +214,8 @@ async def _check_requests(request, user_id: str) -> None:
         employee = await db.get(WiloEmployee, user_id)
     now = int(time())
     started_at = employee.started_at or now - LOOKBACK_SECONDS
-    changed_at = max(started_at, (employee.checked_at or 0) - OVERLAP_SECONDS)
+    # What closed longer ago is not kept, so a long absence does not ask for more pages than are allowed.
+    changed_at = max(started_at, now - KEEP_CLOSED_SECONDS, (employee.checked_at or 0) - OVERLAP_SECONDS)
     async with asyncio.timeout(60):
         try:
             connected = await connect_mcp_server(request, connection['info']['id'], user, {})
@@ -257,9 +269,9 @@ async def _read_tasks(client, status: str, since: int) -> tuple[str, list[_Task]
 
 async def _start_over(db, employee: WiloEmployee) -> None:
     """The saved requests belong to a V3 login this account no longer uses."""
+    employee.erp_employee_id = employee.started_at = employee.checked_at = employee.refused_at = None
+    await db.flush()  # The employee first, in the same order as deleting an account.
     await db.execute(delete(WiloItem).where(WiloItem.user_id == employee.user_id))
-    employee.erp_employee_id = employee.started_at = employee.checked_at = None
-    await db.flush()
 
 
 async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: int, now: int) -> None:
@@ -309,6 +321,7 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         employee.erp_employee_id = employee_id
         employee.started_at = started_at
         employee.checked_at = now
+        employee.refused_at = None
         await db.commit()
 
 
@@ -320,13 +333,13 @@ async def requests_view(user, model) -> dict | None:
     monday = int((today - timedelta(days=today.weekday())).timestamp())
     async with get_async_db() as db:
         employee = await db.get(WiloEmployee, user.id)
-        checked_at = employee.checked_at if employee else None
+        # After ERP refused, the saved titles are no longer theirs to see.
+        checked_at = employee.checked_at if employee and employee.refused_at is None else None
         view = {
             'signed_in': signed_in, 'checked_at': checked_at, 'since': employee.started_at if employee else None,
             'open': [], 'done_this_week': 0,
         }
         if not signed_in or checked_at is None:
-            # Without a live sign-in, or after ERP refused, the saved titles are no longer theirs to see.
             return view
         items = list(
             await db.scalars(
@@ -366,10 +379,10 @@ async def brief_requests(user, model, now: datetime) -> str | None:
     if not view['signed_in']:
         return 'Sambungan ERP kamu sudah berakhir. Sambungkan lagi di chat ini supaya permintaan di V3 muncul.'
     if behind:
-        # Never present an old list as today's, and blame nothing on a Sunday or before 07.00, when no check ran.
-        return None if now.weekday() == 6 or now.hour < 7 else (
-            'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
-        )
+        # Never present an old list as today's. Before 07.30, after 18.00 and on Sunday no check has failed yet.
+        if now.weekday() == 6 or not 7.5 <= now.hour + now.minute / 60 < 18:
+            return None
+        return 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
     if not (opened := view['open']):
         return None
     since = datetime.fromtimestamp(view['since'], WIB)

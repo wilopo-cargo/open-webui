@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Literal, Optional
 
 import aiohttp
+import httpx
 import jwt
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth, StarletteOAuth2App
@@ -1311,7 +1312,11 @@ class OAuthClientManager(OAuthSessionRefresher):
                 log.error(f'No OAuth client found for provider {client_id}')
                 return None
 
-            metadata = await client.load_server_metadata()
+            try:
+                metadata = await client.load_server_metadata()
+            except httpx.HTTPError as e:
+                # An unreachable server says nothing about the grant, so keep it like in any other outage.
+                raise aiohttp.ClientError('OAuth server metadata is unavailable') from e
             token_endpoint = metadata.get('token_endpoint') or client.access_token_url
             if not token_endpoint:
                 log.error(f'No token endpoint found for client_id {client_id}')
