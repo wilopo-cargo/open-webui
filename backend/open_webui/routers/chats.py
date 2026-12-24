@@ -1088,8 +1088,9 @@ async def _shared_view(user_id: str) -> dict:
 
 
 class WiloBlockerForm(BaseModel):
-    item_id: str
-    reason: Reason
+    item_id: str | None = None  # The request they are stuck on.
+    to_team: str | None = None  # Or the division they ask for help.
+    reason: Reason | None = None  # Why they are stuck. Only for a request.
     text: str
     audience: str  # Who will read it, as the employee was told.
 
@@ -1108,11 +1109,17 @@ async def share_wilo_blocker(
     form_data: WiloBlockerForm, request: Request, response: Response, user=Depends(get_verified_user)
 ):
     _, model = await _wilo_access(request, response, user)
-    lists = await requests_view(user, model)
-    if not lists or not any(row['id'] == form_data.item_id for row in lists['open']):
-        raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
+    form, item_id = form_data, None
+    if not form.to_team:
+        if not form.reason:
+            raise _wilo_error(400, detail='Pilih dulu kenapa macet.')
+        item_id, lists = form.item_id, await requests_view(user, model)
+        if not lists or not any(row['id'] == item_id for row in lists['open']):
+            raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
     try:
-        await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id, form_data.audience)
+        await share_blocker(
+            user.id, form.reason or 'waiting_team', form.text, item_id, form.audience, to_team=form.to_team
+        )
     except BlockerError as error:
         raise _blocker_error(error) from None
     return await _shared_view(user.id)
@@ -1151,7 +1158,7 @@ async def share_wilo_tip(
     form = form_data
     try:
         if form.reason:
-            await share_blocker(user.id, form.reason, form.text, None, form.audience, form.draft_id or '')
+            await share_blocker(user.id, form.reason, form.text, None, form.audience, draft_id=form.draft_id or '')
         else:
             await share_tip(user.id, form.text, form.audience, form.draft_id, form.blocker_id)
     except BlockerError as error:

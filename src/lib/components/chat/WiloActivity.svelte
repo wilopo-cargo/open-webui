@@ -81,7 +81,9 @@
 				? `Lebih dari satu hari kerja belum dijawab ${row.waits_for}`
 				: `Menunggu jawaban ${row.waits_for}`,
 			confirmed: `Sedang diurus ${row.answered_by ?? 'pimpinan'}`,
-			rejected: `Bukan hambatan menurut ${row.answered_by ?? 'pimpinan'}: ${row.why}`,
+			rejected: row.asked
+				? `${row.answered_by ?? 'Kepala divisinya'} tidak bisa membantu: ${row.why}`
+				: `Bukan hambatan menurut ${row.answered_by ?? 'pimpinan'}: ${row.why}`,
 			resolved: 'Selesai'
 		})[row.status];
 	const inputClass =
@@ -101,6 +103,7 @@
 	let listed = false;
 	let writing = ''; // What the open form is about: a request, a blocker, a draft or a tip.
 	let reason = '';
+	let division = ''; // Which one is asked for help.
 	let words = '';
 	let known: WiloKnownTip[] | null = null; // Tips that may already solve it. Null until they were looked up.
 	let opened: WiloTip | null = null; // The tip as it was when its form was opened.
@@ -117,6 +120,7 @@
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: blockers = activity?.blockers ?? null;
+	$: asked = blockers?.divisions.find((row) => row.id === division);
 	$: tips = activity?.tips ?? null;
 	$: blocked = new Set(blockers?.rows.filter((row) => row.mine && row.open).map((row) => row.item_id));
 	$: trimmed = text.trim();
@@ -265,6 +269,9 @@
 		}
 		await send(id, () => shareWiloBlocker(token, { item_id: id, reason, text: words, audience }));
 	}
+	const askDivision = () => {
+		if (asked) void send('division', () => shareWiloBlocker(token, { to_team: asked.id, text: words, audience: asked.audience }));
+	};
 	const answer = (row: WiloBlocker, answer: 'confirmed' | 'resolved') =>
 		send(row.id, () => answerWiloBlocker(token, row.id, { answer }));
 	const reject = (row: WiloBlocker) =>
@@ -429,9 +436,33 @@
 				{/if}
 			{/if}
 
-			{#if blockers?.rows.length}
+			{#if blockers?.rows.length || blockers?.divisions.length}
 				<div class="space-y-2" data-testid="wilo-blockers">
-					<h3 class="font-medium">Hambatan ({blockers.rows.filter((row) => row.open).length})</h3>
+					<div class="flex flex-wrap items-center justify-between gap-x-2">
+						<h3 class="font-medium">Hambatan ({blockers.rows.filter((row) => row.open).length})</h3>
+						{#if blockers.divisions.length}
+							<button
+								type="button"
+								class={buttonClass}
+								aria-expanded={writing === 'division'}
+								data-testid="wilo-division-ask"
+								disabled={saving}
+								on:click={(event) => write('division', event.currentTarget)}
+							>Minta bantuan divisi lain</button>
+						{/if}
+					</div>
+					{#if writing === 'division'}
+						<form use:reveal class="w-full space-y-2 pb-1" data-testid="wilo-division-form" on:submit|preventDefault={askDivision}>
+							<SettingsSelect ariaLabel="Divisi mana?" aria-describedby="wilo-form-note" bind:value={division} disabled={saving}>
+								<option value="" disabled>Divisi mana?</option>
+								{#each blockers.divisions as row (row.id)}<option value={row.id}>{row.name}</option>{/each}
+							</SettingsSelect>
+							<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+								{asked?.audience ?? 'Permintaanmu dibaca kepala divisinya, bukan stafnya.'}
+							</div>
+							{@render sentence('Kamu butuh apa dari mereka?', 'Kirim', !asked)}
+						</form>
+					{/if}
 					<ul class="max-h-96 space-y-1 overflow-y-auto">
 						{#each blockers.rows as row (row.id)}{@render blocker(row)}{/each}
 					</ul>
@@ -801,7 +832,7 @@
 				{@render reply(row, row.mine ? 'Sudah beres' : 'Selesai', () => answer(row, 'resolved'))}
 			{/if}
 			{#if row.may_answer && row.status === 'shared'}
-				{@render reply(row, 'Bukan hambatan', (event) => write(row.id, event.currentTarget))}
+				{@render reply(row, row.asked ? 'Tidak bisa' : 'Bukan hambatan', (event) => write(row.id, event.currentTarget))}
 			{/if}
 			{#if tips?.audience && tips.solved.includes(row.id)}
 				{@render reply(row, 'Bagikan solusinya', (event) => write(row.id, event.currentTarget))}
@@ -813,9 +844,9 @@
 		{#if row.may_answer && row.status === 'shared' && writing === row.id}
 			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-blocker-reject" on:submit|preventDefault={() => reject(row)}>
 				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
-					{row.author}, pimpinan di atasnya dan semua kepala divisi bisa membaca alasan ini.
+					{row.author}, {row.asked ? 'pimpinan perusahaan' : 'pimpinan di atasnya'} dan semua kepala divisi bisa membaca alasan ini.
 				</div>
-				{@render sentence('Kenapa ini bukan hambatan?', 'Kirim')}
+				{@render sentence(row.asked ? 'Kenapa tidak bisa?' : 'Kenapa ini bukan hambatan?', 'Kirim')}
 			</form>
 		{/if}
 	</li>

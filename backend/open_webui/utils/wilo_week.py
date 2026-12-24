@@ -59,7 +59,7 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
     if blockers:
         causes = Counter(row['reason'] for row in blockers).most_common()
         parts.append(
-            f'Hambatan yang masih terbuka: {", ".join(f"{reason} ({count})" for reason, count in causes)}. '
+            f'Hambatan yang masih terbuka: {", ".join(f"{literal_text(reason)} ({count})" for reason, count in causes)}. '
             'Isinya ada di Aktivitas.'
         )
     # Division heads also read what other divisions share, but the note is about what they can act on.

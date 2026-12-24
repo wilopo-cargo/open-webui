@@ -139,7 +139,7 @@ async def _solved(db, user_id: str, since: float) -> list[WiloBlocker]:
     return list(await db.scalars(
         select(WiloBlocker).where(
             WiloBlocker.author_id == user_id, WiloBlocker.ended_at >= since, WiloBlocker.status == 'resolved',
-            WiloBlocker.id.not_in(explained),
+            WiloBlocker.to_team.is_(None), WiloBlocker.id.not_in(explained),
         )
     ))
 
