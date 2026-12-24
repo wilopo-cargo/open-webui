@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date
 from typing import Any, Literal, Optional
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from mcp.shared.auth import OAuthMetadata
 from open_webui.config import BannerModel
 from open_webui.env import (
@@ -20,6 +21,7 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.models.config import Config
 from open_webui.models.models import Models
 from open_webui.models.oauth_sessions import OAuthSessions
+from open_webui.models.teams import Teams
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.composio import (
     ComposioPolicy,
@@ -58,6 +60,7 @@ from open_webui.utils.wilo_summary import (
     DEFAULT_BRIEF_GUIDANCE,
     get_brief_guidance,
 )
+from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
 from open_webui.utils.wilo_work import REQUESTS_KEY, RequestsMode, requests_mode
 from pydantic import (
     AliasChoices,
@@ -251,6 +254,43 @@ async def set_wilo_requests(request: Request, form_data: WiloRequestsForm, user=
         data={'keys': [REQUESTS_KEY]},
     )
     return form_data
+
+
+class WiloTargetsForm(BaseModel):
+    team_id: str = ''  # The company's top team. Empty switches targets off.
+    holidays: list[date] = Field(default=[], max_length=366)
+
+
+class WiloTargetsResponse(WiloTargetsForm):
+    uncounted: list[str]
+
+
+@router.get('/wilo/targets', response_model=WiloTargetsResponse)
+async def get_wilo_targets(user=Depends(get_admin_user)):
+    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY)
+    return WiloTargetsResponse(
+        team_id=config.get(COMPANY_KEY) or '', holidays=config.get(HOLIDAYS_KEY) or [],
+        uncounted=await uncounted_people(),
+    )
+
+
+@router.post('/wilo/targets', response_model=WiloTargetsResponse)
+async def set_wilo_targets(request: Request, form_data: WiloTargetsForm, user=Depends(get_admin_user)):
+    if form_data.team_id:
+        team = await Teams.get_team_by_id(form_data.team_id)
+        if not team or team.parent_id or team.archived_at:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Choose an active team without a parent team.')
+    holidays = sorted({day.isoformat() for day in form_data.holidays})
+    await Config.upsert({COMPANY_KEY: form_data.team_id, HOLIDAYS_KEY: holidays})
+    await publish_event(
+        request,
+        EVENTS.CONFIG_UPDATED,
+        actor=user,
+        subject_id='wilo',
+        subject_type='config',
+        data={'keys': [COMPANY_KEY, HOLIDAYS_KEY]},
+    )
+    return await get_wilo_targets(user)
 
 
 # Connections Config

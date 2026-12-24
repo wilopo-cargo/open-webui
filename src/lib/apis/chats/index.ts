@@ -79,6 +79,28 @@ export type WiloRequest = {
 	since: number;
 	done_at: number | null;
 	url: string;
+	due: string | null;
+	late: boolean;
+};
+export type WiloScore = { on_time: number; late: number; unknown: number };
+type WiloPromise = { team: string; due_days: number; goal: number; period: 'week' | 'month' };
+export type WiloTarget = WiloPromise & {
+	now: WiloScore;
+	before: (WiloScore & WiloPromise) | null;
+	next: { starts_on: string; goal: null } | ({ starts_on: string } & WiloPromise) | null;
+};
+export type WiloTeam = {
+	id: string;
+	name: string;
+	target: WiloTarget | null;
+	people: {
+		id: string;
+		name: string;
+		checked_at: number | null;
+		open: number;
+		score: WiloScore | null;
+	}[];
+	late: { id: string; title: string; person: string; due: string; url: string }[];
 };
 export type WiloActivity = {
 	requests: {
@@ -88,7 +110,10 @@ export type WiloActivity = {
 		open: WiloRequest[];
 		done_this_week: number;
 		made: WiloRequest[];
+		target: WiloTarget | null;
+		cases: (WiloRequest & { state: 'on_time' | 'late' | 'unknown' })[];
 	} | null;
+	teams?: WiloTeam[]; // Only when asked for.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -127,13 +152,13 @@ export const connectWilo = (token: string, toolkit: WiloToolkit) =>
 	wiloRequest<{ redirect_url: string }>(token, `connect/${toolkit}`, 'POST');
 export const setWiloBrief = (token: string, enabled: boolean) =>
 	wiloRequest<{ wilo_brief: WiloBrief }>(token, 'brief', 'POST', { enabled });
-export const getWiloActivity = (token: string, signal: AbortSignal) =>
-	wiloRequest<WiloActivity>(token, 'activity', 'GET', undefined, signal);
+export const getWiloActivity = (token: string, signal: AbortSignal, teams: boolean) =>
+	wiloRequest<WiloActivity>(token, `activity?teams=${teams}`, 'GET', undefined, signal);
 export const updateWiloActivity = (
 	token: string,
 	update: WiloActivityUpdate,
 	signal: AbortSignal
-) => wiloRequest<Omit<WiloActivity, 'requests'>>(token, 'activity', 'POST', update, signal);
+) => wiloRequest<Omit<WiloActivity, 'requests' | 'teams'>>(token, 'activity', 'POST', update, signal);
 
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {

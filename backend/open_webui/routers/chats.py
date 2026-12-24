@@ -76,6 +76,7 @@ from open_webui.utils.wilo import (
     NS, WILO_AUTH_URLS, brief_state, idle_wilo_leaf, interactive_connections, next_wilo_brief_ns,
     reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
+from open_webui.utils.wilo_targets import teams_view
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
@@ -1065,9 +1066,13 @@ def _activity_view(chat):
 
 
 @router.get('/wilo/activity')
-async def get_wilo_activity(request: Request, response: Response, user=Depends(get_verified_user)):
+async def get_wilo_activity(
+    request: Request, response: Response, teams: bool = False, user=Depends(get_verified_user)
+):
     chat, model = await _wilo_access(request, response, user)
-    return {**_activity_view(chat), 'requests': await requests_view(user, model)}
+    activity = {**_activity_view(chat), 'requests': await requests_view(user, model)}
+    # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
+    return {**activity, 'teams': await teams_view(user.id)} if teams else activity
 
 
 @router.post('/wilo/activity')

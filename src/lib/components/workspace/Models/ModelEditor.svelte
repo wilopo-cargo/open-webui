@@ -57,6 +57,7 @@
 	import AdvancedParams from '$lib/components/chat/Settings/Advanced/AdvancedParams.svelte';
 	import ReasoningEffortSelect from '$lib/components/common/ReasoningEffortSelect.svelte';
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
+	import WiloTargets from './WiloTargets.svelte';
 	import ModelControls from '$lib/components/admin/Settings/Models/ModelControls.svelte';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import Tags from '$lib/components/common/Tags.svelte';
@@ -1942,6 +1943,7 @@
 										</div>
 									{/if}
 								</div>
+								<WiloTargets {formId} />
 							{/if}
 
 							<fieldset disabled={readOnly} class="min-w-0">

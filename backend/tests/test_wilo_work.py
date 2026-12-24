@@ -65,7 +65,7 @@ class Erp:
 
         assert server_id == 'erp' and extra_params == {}
         session = await OAuthSessions.get_session_by_provider_and_user_id('mcp:erp', user.id)
-        if self.down or not session.token:
+        if self.down or not (session and session.token):
             raise MCPAuthRequiredError('Auth required')
         if self.refused:
             raise self.refused
@@ -248,8 +248,10 @@ class World:
     async def titles(self, user='alice'):
         return [item['title'] for item in (await self.activity(user))['open']]
 
-    async def line(self):
-        return await self.work.brief_requests(SimpleNamespace(id='alice'), self.grants['alice'], self.clock.now, {})
+    async def line(self, activity=None, user='alice'):
+        """The brief's lines now. Pass the same activity again for the brief after it."""
+        activity = {} if activity is None else activity
+        return await self.work.brief_requests(SimpleNamespace(id=user), self.grants[user], self.clock.now, activity)
 
     async def items(self, user='alice'):
         from open_webui.models.wilo import WiloItem
@@ -539,7 +541,8 @@ async def _check_absence():
             w.erp.close(number, START + number * 3 * HOUR + HOUR)
         back = START + 138 * DAY
         assert 'alice' in await w.check(back) and (await w.employee()).checked_at == back.timestamp()
-        assert 200 < len(await w.items()) < 300
+        # One was closed every three hours, until a day before.
+        assert 0 <= w.work.KEEP_CLOSED_SECONDS // (3 * 3600) - len(await w.items()) <= 8
 
 
 async def _check_schedule():
@@ -666,13 +669,13 @@ async def _check_accounts():
             w.erp.assign(f'2{employee}', employee, START - DAY, f'Selesai {user}')
             w.erp.close(f'2{employee}', START - HOUR)
         await w.check()
-        # Closed requests go after 30 days, also while Wilo is paused or switched off, and at night.
+        # Closed requests go after 120 days, also while Wilo is paused or switched off, and at night.
         for user in ('alice', 'bob'):
             assert (await w.request('POST', '/chats/wilo/brief', user, json={'enabled': False})).status_code == 200
         await w.mode('off')
-        await w.check(START + 29 * DAY)
+        await w.check(START + 119 * DAY)
         assert set(await w.items()) == {'1101', '2101'}
-        await w.check(START + 31 * DAY + 12 * HOUR)
+        await w.check(START + 121 * DAY + 12 * HOUR)
         assert not await w.items() and not await w.items('bob')
 
     async with World() as w:

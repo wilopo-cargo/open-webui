@@ -1,7 +1,7 @@
-"""An employee's own V3 requests, as Wilo last saw them. Times are Unix seconds."""
+"""Employees' own V3 requests, as Wilo last saw them, and the targets their leaders set. Times are Unix seconds."""
 
 from open_webui.internal.db import Base
-from sqlalchemy import JSON, BigInteger, Column, Text, UniqueConstraint, delete
+from sqlalchemy import JSON, BigInteger, Column, Integer, Text, UniqueConstraint, delete
 
 
 class WiloEmployee(Base):
@@ -30,6 +30,22 @@ class WiloItem(Base):
     done_at = Column(BigInteger, nullable=True)  # When V3 closed it.
     first_seen_at = Column(BigInteger, nullable=False)
     last_seen_at = Column(BigInteger, nullable=False)
+
+
+class WiloTarget(Base):
+    """One saved version of a team's target. Rows never change, so an old score keeps the target it had."""
+
+    __tablename__ = 'wilo_target'
+
+    id = Column(Text, primary_key=True)
+    team_id = Column(Text, nullable=False)
+    source = Column(Text, nullable=False)  # Which items it counts: the part of source_key before the colon.
+    due_days = Column(Integer, nullable=False)  # Working days, counted from the day after V3 assigned it.
+    goal = Column(Integer, nullable=True)  # Percent on time. NULL ends the team's own target.
+    period = Column(Text, nullable=False)  # week or month
+    starts_on = Column(Text, nullable=False)  # 2027-01-04. Requests assigned before it keep the version before.
+    confirmed_by = Column(Text, nullable=False)
+    confirmed_at = Column(BigInteger, nullable=False)
 
 
 async def delete_wilo_work(user_id, db):
