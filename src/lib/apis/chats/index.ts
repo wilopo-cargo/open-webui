@@ -74,7 +74,13 @@ type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };
 export type WiloFollowUp = { id: string; text: string; done: boolean };
 export type WiloRequest = { id: string; title: string; from: string; since: number; url: string };
 export type WiloActivity = {
-	requests: { checked_at: number | null; open: WiloRequest[]; done_this_week: number } | null;
+	requests: {
+		signed_in: boolean;
+		checked_at: number | null;
+		since: number | null;
+		open: WiloRequest[];
+		done_this_week: number;
+	} | null;
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;

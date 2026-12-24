@@ -588,14 +588,17 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     if defer:
         return
     summarized = content is not None
-    if model and not daytime:
+    # Opening the chat starts a failed first brief again, so that one must not repeat the list each time.
+    if model and not daytime and (summarized or declined or first_toolkits is None):
         # The request list is saved data. It still reaches the employee when Google or the model fails.
         try:
-            requests = await brief_requests(owner, datetime.fromtimestamp(time_ns() // NS, WIB))
-            if requests and await still_allowed():
+            # Read it last, so a sign-in that just ended does not post old titles.
+            if await still_allowed() and (
+                requests := await brief_requests(user, model, datetime.fromtimestamp(time_ns() // NS, WIB))
+            ):
                 content = f'{requests}\n\n{content}' if content else requests
                 if activity['result'] == 'unavailable':
-                    tried = any('action' not in source for source in sources.values())
+                    tried = any(source.get('action') != 'connect' for source in sources.values())
                     activity['result'] = 'partial' if tried else 'posted'
         except Exception:
             log.warning('Wilo request list failed')

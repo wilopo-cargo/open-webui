@@ -150,6 +150,9 @@ async def _check_logins(request):
 
 
 async def _check_feedback(request, private_id):
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.wilo import WiloItem, delete_wilo_work
+
     ordinary = (await request('POST', FEEDBACK, OWNER, body={
         'type': 'rating', 'meta': {'chat_id': ORDINARY},
     })).json()['id']
@@ -182,6 +185,17 @@ async def _check_feedback(request, private_id):
     await request('GET', f'{FEEDBACK}/{ordinary}', expected=404)
     assert SECRET in (await request('GET', f'{FEEDBACK}/{new}', OWNER)).text
     await request('DELETE', f'{FEEDBACK}/{new}', OWNER)
+    # Saved V3 requests stay private too, also after their chat is gone.
+    async with get_async_db_context() as db:
+        db.add(WiloItem(
+            id='request', user_id=OWNER, source_key='v3_task:1', title=SECRET, data={}, status='open',
+            started_at=1, first_seen_at=1, last_seen_at=1,
+        ))
+        await db.commit()
+    await request('GET', RAW_EXPORT, expected=403)
+    async with get_async_db_context() as db:
+        await delete_wilo_work(OWNER, db)
+        await db.commit()
     exported = (await request('GET', RAW_EXPORT)).content
     assert exported.startswith(b'SQLite format 3\0') and SECRET.encode() not in exported
 

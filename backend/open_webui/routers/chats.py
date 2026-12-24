@@ -1066,8 +1066,8 @@ def _activity_view(chat):
 
 @router.get('/wilo/activity')
 async def get_wilo_activity(request: Request, response: Response, user=Depends(get_verified_user)):
-    chat, _ = await _wilo_access(request, response, user)
-    return {**_activity_view(chat), 'requests': await requests_view(user.id)}
+    chat, model = await _wilo_access(request, response, user)
+    return {**_activity_view(chat), 'requests': await requests_view(user, model)}
 
 
 @router.post('/wilo/activity')

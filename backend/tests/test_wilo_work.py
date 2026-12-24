@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import logging
 import os
 import re
 import subprocess
@@ -19,6 +20,10 @@ WIB = ZoneInfo('Asia/Jakarta')
 NS = 1_000_000_000
 # Friday 8 January 2027, inside working hours.
 START = datetime(2027, 1, 8, 9, 0, tzinfo=WIB)
+HOUR = timedelta(hours=1)
+DAY = timedelta(days=1)
+# Just after nothing is due any more from the check before.
+NEXT = timedelta(minutes=31)
 MODEL = {'id': 'wilo', 'info': {'meta': {'toolIds': ['server:mcp:erp']}}}
 CONNECTION = {'type': 'mcp', 'info': {'id': 'erp'}}
 
@@ -28,20 +33,23 @@ def test_wilo_work():
 
 
 class Erp:
-    """The `task_list` contract of wilopo-service, with each employee's own tasks."""
+    """The `task_list` contract of wilopo-service: the tasks each employee received or made."""
 
     def __init__(self):
         self.employees = {'alice': '101', 'bob': '102', 'carol': '103'}
         self.tasks = {}
-        self.disconnected = set()
+        self.down = False
+        self.refused = None
+        self.between = None
+        self.tools = [{'name': 'task_list'}]
         self.calls = []
         self.answer = None
         self.page_size = 100
         self.open_clients = 0
 
-    def assign(self, number, employee, at, name='Ubah marking 102/WC-CONTOH', creator='Sari', kind='complaint'):
+    def assign(self, number, employee, at, name='Ubah marking 102/WC-CONTOH', creator='Sari', maker=None):
         self.tasks[str(number)] = {
-            'owner': employee, 'name': name, 'creator_name': creator, 'kind': kind,
+            'owner': employee, 'maker': maker, 'name': name, 'creator_name': creator, 'kind': 'complaint',
             'assigned_at': at, 'resolved_at': None, 'updated_at': at,
         }
 
@@ -52,22 +60,27 @@ class Erp:
         self.tasks[str(number)].update(resolved_at=None, updated_at=at)
 
     async def connect(self, _request, server_id, user, extra_params):
+        from open_webui.models.oauth_sessions import OAuthSessions
         from open_webui.utils.tools import MCPAuthRequiredError
 
         assert server_id == 'erp' and extra_params == {}
-        if user.id in self.disconnected:
+        session = await OAuthSessions.get_session_by_provider_and_user_id('mcp:erp', user.id)
+        if self.down or not session.token:
             raise MCPAuthRequiredError('Auth required')
+        if self.refused:
+            raise self.refused
         self.open_clients += 1
         return SimpleNamespace(
             call_tool_raw=lambda name, args: self.call(user.id, name, args), disconnect=self.disconnect
-        ), [{'name': 'task_list'}]
+        ), self.tools
 
     async def disconnect(self):
         self.open_clients -= 1
 
     async def call(self, user_id, name, args):
         assert name == 'task_list'
-        assert args['scope'] == 'own' and args['assigned_to_me'] is True and args['limit'] == 100
+        assert set(args) - {'cursor'} == {'scope', 'status', 'limit', 'changed_since'}
+        assert args['scope'] == 'own' and args['limit'] == 100
         self.calls.append((user_id, dict(args)))
         if self.answer:
             return self.answer(args)
@@ -76,26 +89,33 @@ class Erp:
         employee = self.employees[user_id]
         rows = [
             (int(number), task) for number, task in self.tasks.items()
-            if task['owner'] == employee and task['updated_at'] >= since
+            if employee in (task['owner'], task['maker']) and task['updated_at'] >= since
             and (args['status'] == 'resolved') == (task['resolved_at'] is not None)
         ]
         rows.sort(reverse=True)
         start = int(args.get('cursor', 0))
         page = rows[start:start + self.page_size]
         more = len(rows) > start + self.page_size
-        return {'structuredContent': {
+        answer = {'structuredContent': {
             'employee_id': employee,
-            'items': [{
-                'id': str(number), 'code': f'T-{number}', 'name': task['name'], 'status': args['status'],
-                'priority': None, 'created_at': task['assigned_at'].isoformat(), 'due_at': None,
-                'creator_name': task['creator_name'], 'assignee_name': user_id, 'kind': task['kind'],
-                'assigned_at': task['assigned_at'].isoformat(),
-                'resolved_at': task['resolved_at'] and task['resolved_at'].isoformat(),
-            } for number, task in page],
+            'items': [self.item(number, task, args['status'], employee) for number, task in page],
             'pagination': {'type': 'cursor', 'limit': 100, 'has_next': more,
                            'next_cursor': str(start + self.page_size) if more else None},
             'fetched_at': datetime.now(WIB).isoformat(),
         }}
+        if self.between and args['status'] == 'created':
+            self.between()
+        return answer
+
+    @staticmethod
+    def item(number, task, status, employee):
+        return {
+            'id': str(number), 'code': f'T-{number}', 'name': task['name'], 'status': status, 'priority': None,
+            'created_at': task['assigned_at'].isoformat(), 'due_at': None, 'creator_name': task['creator_name'],
+            'assignee_name': task['owner'], 'kind': task['kind'], 'assigned_to_me': task['owner'] == employee,
+            'assigned_at': task['assigned_at'].isoformat(),
+            'resolved_at': task['resolved_at'] and task['resolved_at'].isoformat(),
+        }
 
 
 class Clock:
@@ -120,6 +140,142 @@ class Clock:
                 return clock.now.astimezone(tz)
 
         return Frozen
+
+
+class World:
+    """A fresh database, a fake ERP and a clock. Alice and Bob started Wilo and connected ERP. Carol did neither."""
+
+    def __init__(self, mode='on'):
+        self.start_mode = mode
+        self.erp, self.clock, self.patches = Erp(), Clock(START), ExitStack()
+        self.grants = {'alice': MODEL, 'bob': MODEL, 'carol': MODEL}
+
+    async def __aenter__(self):
+        import httpx
+        from fastapi import FastAPI, HTTPException, Request
+        from open_webui.internal.db import Base, async_engine, get_async_db
+        from open_webui.models.oauth_sessions import OAuthSessions
+        from open_webui.models.users import User, Users
+        from open_webui.routers import chats, configs
+        from open_webui.socket.main import sio
+        from open_webui.utils import tools, wilo, wilo_work
+        from open_webui.utils.auth import get_current_user, get_verified_user
+
+        self.db, self.work = get_async_db, wilo_work
+        async with async_engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+            await connection.run_sync(Base.metadata.create_all)
+        async with get_async_db() as db:
+            for uid in ('alice', 'bob', 'carol', 'admin'):
+                db.add(User(id=uid, name=uid, email=f'{uid}@example.test', role='admin' if uid == 'admin' else 'user',
+                            last_active_at=1, created_at=1, updated_at=1))
+            await db.commit()
+        for uid in ('alice', 'bob'):
+            await OAuthSessions.create_session(uid, 'mcp:erp', {'access_token': 'fixture'})
+
+        self.app = app = FastAPI()
+        app.state.redis = None
+        app.state.oauth_client_manager = SimpleNamespace(get_oauth_token=AsyncMock(return_value={
+            'access_token': 'fixture', 'scope': 'openid email https://www.googleapis.com/auth/gmail.readonly',
+        }))
+
+        def authenticated(request: Request):
+            user_id = request.headers.get('x-test-user')
+            if not user_id:
+                raise HTTPException(status_code=401)
+            return SimpleNamespace(id=user_id, role='admin' if user_id == 'admin' else 'user', name=user_id,
+                                   email=f'{user_id}@example.test')
+
+        app.dependency_overrides[get_verified_user] = authenticated
+        app.dependency_overrides[get_current_user] = authenticated
+        app.include_router(chats.router, prefix='/chats')
+        app.include_router(configs.router, prefix='/configs')
+
+        async def owner_model(_request, owner):
+            model = self.grants.get(owner)
+            return (await Users.get_user_by_id(owner), model) if model else (None, None)
+
+        async def eligible(_user, model, toolkits=wilo.GOOGLE_TOOLS):
+            offered = 'erp' in toolkits and 'server:mcp:erp' in model['info']['meta']['toolIds']
+            return {'erp': CONNECTION} if offered else {}
+
+        for target, name, value in (
+            (tools, 'connect_mcp_server', self.erp.connect), (wilo_work, '_eligible_servers', eligible),
+            (wilo_work, '_owner_model', owner_model), (wilo, '_eligible_servers', eligible),
+            (wilo, '_owner_model', owner_model), (wilo_work, 'time', self.clock.time), (wilo_work, '_forget_at', 0),
+            (wilo_work, 'datetime', self.clock.datetime()), (wilo, 'time_ns', self.clock.time_ns),
+            (chats, 'get_available_wilo_model', AsyncMock(side_effect=lambda _request, user: self.grants.get(user.id))),
+        ):
+            self.patches.enter_context(patch.object(target, name, value))
+        self.patches.enter_context(patch.object(chats, 'time', wraps=chats.time, time_ns=self.clock.time_ns))
+        self.patches.enter_context(patch.object(sio, 'emit', new_callable=AsyncMock))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://webui.test')
+        for user in ('alice', 'bob', 'carol'):
+            assert (await self.request('POST', '/chats/wilo', user)).status_code == 200
+        for user in ('alice', 'bob'):
+            assert (await self.request('POST', '/chats/wilo/start', user)).status_code == 200
+        if self.start_mode:
+            await self.mode(self.start_mode)
+        return self
+
+    async def __aexit__(self, *_exc):
+        self.patches.close()
+        await self.client.aclose()
+
+    async def request(self, method, path, user, **kwargs):
+        return await self.client.request(method, path, headers={'x-test-user': user} if user else {}, **kwargs)
+
+    async def mode(self, value):
+        response = await self.request('POST', '/configs/wilo/requests', 'admin', json={'mode': value})
+        assert response.status_code == 200 and response.json() == {'mode': value}, response.text
+
+    async def check(self, at=None):
+        """Run the scheduler's check at this moment for everyone who is due. Returns whose tasks were read."""
+        if at:
+            self.clock.set(at)
+        self.erp.calls.clear()
+        await self.work.check_due_requests(self.app)
+        assert self.erp.open_clients == 0
+        return {user_id for user_id, _ in self.erp.calls}
+
+    async def activity(self, user='alice'):
+        response = await self.request('GET', '/chats/wilo/activity', user)
+        assert response.status_code == 200, response.text
+        assert response.headers['cache-control'] == 'no-store'
+        return response.json()['requests']
+
+    async def titles(self, user='alice'):
+        return [item['title'] for item in (await self.activity(user))['open']]
+
+    async def line(self):
+        return await self.work.brief_requests(SimpleNamespace(id='alice'), self.grants['alice'], self.clock.now)
+
+    async def items(self, user='alice'):
+        from open_webui.models.wilo import WiloItem
+        from sqlalchemy import select
+
+        async with self.db() as db:
+            rows = await db.scalars(select(WiloItem).where(WiloItem.user_id == user))
+            return {item.source_key.removeprefix('v3_task:'): item for item in rows}
+
+    async def statuses(self, user='alice'):
+        return {number: item.status for number, item in (await self.items(user)).items()}
+
+    async def employee(self, user='alice'):
+        from open_webui.models.wilo import WiloEmployee
+
+        async with self.db() as db:
+            return await db.get(WiloEmployee, user)
+
+    async def sign_in(self, user='alice', token=None):
+        """Replace the saved ERP sign-in. An empty one is what a refused refresh leaves behind."""
+        from open_webui.models.oauth_sessions import OAuthSessions
+
+        session = await OAuthSessions.get_session_by_provider_and_user_id('mcp:erp', user)
+        await OAuthSessions.update_session_by_id(session.id, token or {})
+
+
+SIGNED_IN = {'access_token': 'fixture'}
 
 
 def _migration_check():
@@ -148,322 +304,319 @@ def _migration_check():
     engine.dispose()
 
 
-async def _check():
-    import httpx
-    from fastapi import FastAPI, HTTPException, Request
-    from open_webui.internal.db import Base, async_engine, get_async_db
-    from open_webui.models.chats import Chat, Chats, _wilo_chat_id
-    from open_webui.models.config import Config
-    from open_webui.models.users import User, Users
-    from open_webui.models.wilo import WiloEmployee, WiloItem
-    from open_webui.routers import chats, configs
-    from open_webui.socket.main import sio
-    from open_webui.utils import tools, wilo, wilo_work
-    from open_webui.utils.auth import get_current_user, get_verified_user
-    from sqlalchemy import select
-
-    async with async_engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    async with get_async_db() as db:
-        for uid in ('alice', 'bob', 'carol', 'admin'):
-            db.add(User(id=uid, name=uid, email=f'{uid}@example.test', role='admin' if uid == 'admin' else 'user',
-                        last_active_at=1, created_at=1, updated_at=1))
-        await db.commit()
-
-    erp = Erp()
-    clock = Clock(START)
-    app = FastAPI()
-    app.state.redis = None
-    app.state.oauth_client_manager = SimpleNamespace(get_oauth_token=AsyncMock(return_value={
-        'access_token': 'fixture', 'scope': 'openid email https://www.googleapis.com/auth/gmail.readonly',
-    }))
-
-    def authenticated(request: Request):
-        user_id = request.headers.get('x-test-user')
-        if not user_id:
-            raise HTTPException(status_code=401)
-        return SimpleNamespace(id=user_id, role='admin' if user_id == 'admin' else 'user', name=user_id,
-                               email=f'{user_id}@example.test')
-
-    app.dependency_overrides[get_verified_user] = authenticated
-    app.dependency_overrides[get_current_user] = authenticated
-    app.include_router(chats.router, prefix='/chats')
-    app.include_router(configs.router, prefix='/configs')
-    grants = {'alice': MODEL, 'bob': MODEL, 'carol': MODEL}
-
-    async def owner_model(_request, owner):
-        model = grants.get(owner)
-        return (await Users.get_user_by_id(owner), model) if model else (None, None)
-
-    async def eligible(user, _model, toolkits=wilo.GOOGLE_TOOLS):
-        return {'erp': CONNECTION} if 'erp' in toolkits else {}
-
-    async def items(user_id):
-        async with get_async_db() as db:
-            return {
-                item.source_key.removeprefix('v3_task:'): item
-                for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id))
-            }
-
-    async def employee(user_id):
-        async with get_async_db() as db:
-            return await db.get(WiloEmployee, user_id)
-
-    async def check(at=None):
-        """Run the scheduler's check, at this moment, for everyone who is due."""
-        if at:
-            clock.set(at)
-        erp.calls.clear()
-        await wilo_work.check_due_requests(app)
-        assert erp.open_clients == 0
-        return {user_id for user_id, _ in erp.calls}
-
-    with ExitStack() as stack:
-        for target, name, value in (
-            (tools, 'connect_mcp_server', erp.connect), (wilo_work, '_eligible_servers', eligible),
-            (wilo_work, '_owner_model', owner_model), (wilo, '_eligible_servers', eligible),
-            (wilo, '_owner_model', owner_model), (wilo_work, 'time', clock.time),
-            (wilo_work, 'datetime', clock.datetime()), (wilo, 'time_ns', clock.time_ns),
-        ):
-            stack.enter_context(patch.object(target, name, value))
-        stack.enter_context(patch.object(chats, 'time', wraps=chats.time, time_ns=clock.time_ns))
-        stack.enter_context(patch.object(
-            chats, 'get_available_wilo_model', AsyncMock(side_effect=lambda _request, user: grants.get(user.id))
-        ))
-        stack.enter_context(patch.object(sio, 'emit', new_callable=AsyncMock))
-        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://webui.test')
-
-        async def request(method, path, user, **kwargs):
-            return await client.request(method, path, headers={'x-test-user': user} if user else {}, **kwargs)
-
-        async def mode(value):
-            response = await request('POST', '/configs/wilo/requests', 'admin', json={'mode': value})
-            assert response.status_code == 200 and response.json() == {'mode': value}, response.text
-
-        async def activity(user):
-            response = await request('GET', '/chats/wilo/activity', user)
-            assert response.status_code == 200, response.text
-            assert response.headers['cache-control'] == 'no-store'
-            return response.json()['requests']
-
-        # Only admins see or change the setting. It starts off, and off reads nothing.
-        assert (await request('GET', '/configs/wilo/requests', 'admin')).json() == {'mode': 'off'}
+async def _check_setting():
+    """Off, test and on. Everyone sees only the requests they received themselves."""
+    async with World(mode=None) as w:
+        assert (await w.request('GET', '/configs/wilo/requests', 'admin')).json() == {'mode': 'off'}
         for user in ('alice', None):
-            assert (await request('GET', '/configs/wilo/requests', user)).status_code == 401
-            assert (await request('POST', '/configs/wilo/requests', user, json={'mode': 'on'})).status_code == 401
-        assert (await request('POST', '/configs/wilo/requests', 'admin', json={'mode': 'all'})).status_code == 422
-        for user in ('alice', 'bob', 'carol'):
-            assert (await request('POST', '/chats/wilo', user)).status_code == 200
-        for user in ('alice', 'bob'):
-            assert (await request('POST', '/chats/wilo/start', user)).status_code == 200
-        erp.assign(1, '101', START - timedelta(days=8), 'Sudah lama')
-        erp.assign(2, '101', START - timedelta(days=3), 'Revisi invoice ukur ulang JKT')
-        erp.assign(3, '101', START - timedelta(days=1), 'Klaim barang hilang', creator='Budi')
-        erp.assign(4, '101', START - timedelta(days=2), 'Sudah ditutup')
-        erp.close(4, START - timedelta(days=1))
-        erp.assign(5, '102', START - timedelta(hours=1), 'Milik Bob')
-        assert await check() == set() and not await items('alice') and await activity('alice') is None
+            assert (await w.request('GET', '/configs/wilo/requests', user)).status_code == 401
+            assert (await w.request('POST', '/configs/wilo/requests', user, json={'mode': 'on'})).status_code == 401
+        assert (await w.request('POST', '/configs/wilo/requests', 'admin', json={'mode': 'all'})).status_code == 422
+        w.erp.assign(1, '101', START - 8 * DAY, 'Sudah lama')
+        w.erp.assign(2, '101', START - 3 * DAY, 'Revisi invoice ukur ulang JKT')
+        w.erp.assign(3, '101', START - DAY, 'Klaim barang hilang', creator='Budi')
+        w.erp.assign(4, '101', START - 2 * DAY, 'Sudah ditutup')
+        w.erp.close(4, START - DAY)
+        w.erp.assign(5, '102', START - HOUR, 'Milik Bob')
+        w.erp.assign(6, '102', START - 2 * HOUR, 'Dibuat Alice untuk Bob', creator='alice', maker='101')
+        assert await w.check() == set() and not await w.items() and await w.activity() is None
 
         # The test mode saves the list and shows it to nobody. Carol never started Wilo, so nothing reads for her.
-        await mode('shadow')
-        assert await check() == {'alice', 'bob'}
-        assert {number: item.status for number, item in (await items('alice')).items()} == {
-            '2': 'open', '3': 'open', '4': 'done',
-        }
-        assert set(await items('bob')) == {'5'} and await employee('carol') is None
-        assert await activity('alice') is None
-        assert await wilo_work.brief_requests('alice', clock.now) is None
+        await w.mode('shadow')
+        assert await w.check() == {'alice', 'bob'}
+        assert await w.statuses() == {'2': 'open', '3': 'open', '4': 'done'}
+        assert set(await w.items('bob')) == {'5', '6'} and await w.employee('carol') is None
+        assert await w.activity() is None and await w.line() is None
 
-        await mode('on')
-        shown = await activity('alice')
+        await w.mode('on')
+        shown = await w.activity()
         assert [(item['title'], item['from'], item['url']) for item in shown['open']] == [
             ('Revisi invoice ukur ulang JKT', 'Sari', 'https://work.wilopocargo.com/task/2/detail'),
             ('Klaim barang hilang', 'Budi', 'https://work.wilopocargo.com/task/3/detail'),
         ]
         assert shown['done_this_week'] == 1 and shown['checked_at'] == int(START.timestamp())
-        assert [item['title'] for item in (await activity('bob'))['open']] == ['Milik Bob']
+        assert shown['since'] == int((START - 7 * DAY).timestamp())
+        assert await w.titles('bob') == ['Dibuat Alice untuk Bob', 'Milik Bob']
         # Nobody can ask for someone else's list, and an admin without Wilo has none.
-        assert (await request('GET', '/chats/wilo/activity', 'admin')).status_code == 404
-        assert (await request('GET', '/chats/wilo/activity', None)).status_code == 401
+        assert (await w.request('GET', '/chats/wilo/activity', 'admin')).status_code == 404
+        assert (await w.request('GET', '/chats/wilo/activity', None)).status_code == 401
+        # Last week's closed requests do not count as this week's.
+        await w.check(datetime(2027, 1, 11, 9, 0, tzinfo=WIB))
+        assert (await w.activity())['done_this_week'] == 0
 
-        # Nothing is due again within half an hour. Two workers cannot both take the same employee.
-        assert await check(START + timedelta(minutes=20)) == set()
-        later = START + timedelta(minutes=31)
-        clock.set(later)
-        assert sorted(await asyncio.gather(*(
-            wilo_work._claim('alice', int(later.timestamp())) for _ in range(2)
-        ))) == [False, True]
-        await _due_now('alice', 'bob')
 
+async def _check_changes():
+    """What V3 closes, reopens, moves or deletes between two checks."""
+    async with World() as w:
+        w.erp.assign(1, '101', START - 3 * DAY)
+        w.erp.assign(2, '101', START - DAY)
+        await w.check()
+        later = START + NEXT
         # Closed by anyone counts as done, with V3's time. Reopening keeps the first start time.
-        erp.close(2, START + timedelta(minutes=10))
-        erp.assign(6, '101', START + timedelta(minutes=5), 'Buka dan tutup di antara dua pemeriksaan')
-        erp.close(6, START + timedelta(minutes=15))
-        assert await check(later) == {'alice', 'bob'}
-        saved = await items('alice')
-        assert (saved['2'].status, saved['2'].done_at) == ('done', int((START + timedelta(minutes=10)).timestamp()))
-        assert saved['6'].status == 'done'
-        first = saved['2'].started_at
-        erp.reopen(2, later + timedelta(minutes=5))
-        await check(later + timedelta(minutes=31))
-        saved = await items('alice')
-        assert (saved['2'].status, saved['2'].done_at, saved['2'].started_at) == ('open', None, first)
+        w.erp.close(1, START + timedelta(minutes=10))
+        w.erp.assign(3, '101', START + timedelta(minutes=5), 'Buka dan tutup di antara dua pemeriksaan')
+        w.erp.close(3, START + timedelta(minutes=15))
+        assert await w.check(later) == {'alice', 'bob'}
+        saved = await w.items()
+        assert (saved['1'].status, saved['1'].done_at) == ('done', int((START + timedelta(minutes=10)).timestamp()))
+        assert saved['3'].status == 'done'
+        # A change made while the last check ran is read again.
+        [closed] = [args for user, args in w.erp.calls if user == 'alice' and args['status'] == 'resolved']
+        assert datetime.fromisoformat(closed['changed_since']) == START - HOUR
+        first = saved['1'].started_at
+        w.erp.reopen(1, later + timedelta(minutes=5))
+        await w.check(later + NEXT)
+        saved = await w.items()
+        assert (saved['1'].status, saved['1'].done_at, saved['1'].started_at) == ('open', None, first)
+
+        # Closed between the two reads of one check: V3 lists it as open and as closed. Closed is the newer answer.
+        w.erp.between = lambda: w.erp.close(1, w.clock.now)
+        await _due_now(w, 'alice')
+        await w.check()
+        w.erp.between = None
+        assert (await w.statuses())['1'] == 'done'
+        w.erp.reopen(1, w.clock.now)
+        await w.check(w.clock.now + NEXT)
 
         # Deleted in V3, or given to a colleague: it leaves this list, and the colleague gets it.
-        del erp.tasks['3']
-        moved_at = later + timedelta(minutes=40)
-        erp.tasks['2'].update(owner='102', assigned_at=moved_at, updated_at=moved_at)
-        await check(later + timedelta(minutes=62))
-        assert {number: item.status for number, item in (await items('alice')).items()} == {
-            '2': 'removed', '3': 'removed', '4': 'done', '6': 'done',
-        }
-        assert (await items('bob'))['2'].started_at == int(moved_at.timestamp())
+        del w.erp.tasks['2']
+        moved_at = w.clock.now + timedelta(minutes=10)
+        w.erp.tasks['1'].update(owner='102', assigned_at=moved_at, updated_at=moved_at)
+        await w.check(w.clock.now + 2 * NEXT)
+        assert await w.statuses() == {'1': 'removed', '2': 'removed', '3': 'done'}
+        assert (await w.items('bob'))['1'].started_at == int(moved_at.timestamp())
 
-        # Every page is read. An answer that is refused, broken, incomplete or from an older ERP changes nothing.
-        erp.page_size = 2
-        now = later + timedelta(minutes=93)
+        # Every page is read.
+        w.erp.page_size = 2
         for number in range(20, 25):
-            erp.assign(number, '101', now - timedelta(minutes=number), f'Permintaan {number}')
-        await check(now)
-        assert sum(item.status == 'open' for item in (await items('alice')).values()) == 5
-        before = {number: item.status for number, item in (await items('alice')).items()}
-        checked_at = (await employee('alice')).checked_at
-        good = {'employee_id': '101', 'items': [], 'pagination': {'has_next': False}}
-        for broken in (
-            {'isError': True, 'content': []},
-            {'structuredContent': None},
-            {'structuredContent': {key: value for key, value in good.items() if key != 'employee_id'}},
-            {'structuredContent': {**good, 'pagination': {'has_next': True}}},
-            {'structuredContent': {**good, 'pagination': {'has_next': True, 'next_cursor': 'again'}}},
-            {'structuredContent': {**good, 'items': [{'id': '9', 'name': 'x', 'status': 'created'}]}},
-        ):
-            erp.answer = lambda _args, result=broken: result
-            now += timedelta(minutes=31)
-            await check(now)
-            assert {number: item.status for number, item in (await items('alice')).items()} == before
-            assert (await employee('alice')).checked_at == checked_at
-        erp.answer = None
+            w.erp.assign(number, '101', w.clock.now - timedelta(minutes=number))
+        await w.check(w.clock.now + NEXT)
+        assert len(await w.titles()) == 5
 
-        # An expired sign-in changes nothing either. Reconnecting reads again within a minute, not every few seconds.
-        erp.disconnected.add('alice')
-        now += timedelta(minutes=31)
-        assert await check(now) == {'bob'} and (await employee('alice')).checked_at == checked_at
-        erp.disconnected.clear()
-        clock.set(now + timedelta(seconds=30))
-        await wilo_work.check_soon('alice')
-        assert await check() == set()
-        clock.set(now + timedelta(seconds=90))
-        await wilo_work.check_soon('alice')
-        assert await check() == {'alice'} and (await employee('alice')).checked_at == int(clock.now.timestamp())
-        await wilo_work.check_soon('alice')
-        assert await check(clock.now + timedelta(seconds=90)) == set()
+
+async def _check_bad_answers():
+    """An answer that is broken, incomplete or from an older ERP changes nothing, and no title reaches the log."""
+    async with World() as w:
+        w.erp.assign(1, '101', START - DAY)
+        await w.check()
+        before, checked_at = await w.statuses(), (await w.employee()).checked_at
+        secret = 'Rahasia'  # Short, because the error cuts off long values.
+        task = w.erp.item(9, {**w.erp.tasks['1'], 'name': secret}, 'created', '101')
+        good = {'employee_id': '101', 'items': [], 'pagination': {'has_next': False}}
+        log, records = logging.getLogger(w.work.__name__), []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(logging.Formatter().format(record))
+        log.addHandler(handler)
+        for broken in (
+            lambda _args: {'isError': True, 'content': []},
+            lambda _args: {'isError': True, 'content': [{'type': 'text', 'text': 'invalid parameters'}]},
+            lambda _args: {'structuredContent': None},
+            lambda _args: {'structuredContent': {key: value for key, value in good.items() if key != 'employee_id'}},
+            lambda _args: {'structuredContent': {**good, 'pagination': {'has_next': True}}},
+            lambda _args: {'structuredContent': {**good, 'pagination': {'has_next': True, 'next_cursor': 'again'}}},
+            # Without the new fields, with another status than asked for, and for another employee in the second read.
+            lambda _args: {'structuredContent': {**good, 'items': [{'name': secret}]}},
+            lambda _args: {'structuredContent': {**good, 'items': [{**task, 'status': 'deleted'}]}},
+            lambda args: {'structuredContent': {**good, 'items': [{**task, 'status': 'created'}] * (args['status'] == 'resolved')}},
+            lambda args: {'structuredContent': {**good, 'employee_id': '101' if args['status'] == 'created' else '102'}},
+        ):
+            w.erp.answer = broken
+            await _due_now(w, 'alice')
+            assert await w.check() == {'alice'}
+            assert await w.statuses() == before and (await w.employee()).checked_at == checked_at
+        log.removeHandler(handler)
+        assert len(records) == 10 and not any(secret in record or 'Traceback' in record for record in records), records
+
+
+async def _check_access():
+    """Saved titles stay visible only while V3 still lets this employee read them."""
+    from open_webui.utils.mcp.client import MCPConnectionHTTPError
+
+    async with World() as w:
+        w.erp.assign(1, '101', START - 2 * DAY)
+        w.erp.assign(2, '101', START - DAY)
+        await w.check()
+        titles = await w.titles()
+        assert len(titles) == 2 and (await w.line()).startswith('Ada 2 permintaan')
+
+        # ERP refusing the sign-in empties the session. Signing in again brings the same list back.
+        await w.sign_in(token={})
+        shown = await w.activity()
+        assert (shown['signed_in'], shown['open'], shown['done_this_week']) == (False, [], 0)
+        assert (await w.line()).startswith('Sambungan ERP kamu sudah berakhir.')
+        await w.sign_in(token=SIGNED_IN)
+        assert await w.titles() == titles
+
+        # The preset no longer offers this employee ERP.
+        w.grants['alice'] = {'id': 'wilo', 'info': {'meta': {'toolIds': []}}}
+        assert await w.activity() is None and await w.line() is None
+        w.grants['alice'] = MODEL
+
+        def answer(text):
+            return lambda _args: {'isError': True, 'content': [{'type': 'text', 'text': text}]}
+
+        # Each way V3 can refuse hides the list at once. An outage does not.
+        for change, hidden in (
+            ({'refused': MCPConnectionHTTPError(403)}, True), ({'tools': [{'name': 'task_get'}]}, True),
+            ({'answer': answer('not permitted')}, True), ({'answer': answer('unavailable')}, False),
+            ({'refused': TimeoutError()}, False), ({'down': True}, False),
+        ):
+            with patch.multiple(w.erp, **change):
+                await _due_now(w, 'alice')
+                await w.check()
+            assert await w.titles() == ([] if hidden else titles), change
+            assert ((await w.line()) is None) == hidden, change
+            await _due_now(w, 'alice')
+            assert await w.check() == {'alice'} and await w.titles() == titles
+
+
+async def _check_schedule():
+    """When V3 is read, and that it is never read twice at once."""
+    from open_webui.utils import automations, wilo
+
+    async with World() as w:
+        assert await w.check() == {'alice', 'bob'}
+        # Nothing is due again within half an hour. Two workers cannot both take the same employee.
+        assert await w.check(START + timedelta(minutes=29)) == set()
+        w.clock.set(START + NEXT)
+        now = int(w.clock.time())
+        assert sorted(await asyncio.gather(*(w.work._claim('alice', now) for _ in range(2)))) == [False, True]
+        await _due_now(w, 'alice', 'bob')
+        async with w.work._checking:
+            assert await asyncio.wait_for(w.check(), timeout=5) == set()
+
+        # An outage is tried again in five minutes, so it does not cost anyone the morning list.
+        w.erp.down = True
+        assert await w.check() == set()
+        w.erp.down = False
+        assert await w.check(w.clock.now + timedelta(minutes=4)) == set()
+        assert await w.check(w.clock.now + timedelta(minutes=1)) == {'alice', 'bob'}
+
+        # Switching the setting off stops a run that is already busy.
+        await _due_now(w, 'alice', 'bob')
+        with patch.object(w.work, 'requests_mode', AsyncMock(side_effect=['on', 'off'])):
+            assert len(await w.check()) == 1
+        await w.check()
+
+        # An ended sign-in waits for the employee. Connecting again reads V3 a minute later, however often they look.
+        await w.sign_in(token={})
+        assert await w.check(w.clock.now + NEXT) == {'bob'}
+        assert await w.check(w.clock.now + timedelta(minutes=6)) == set()
+        await w.sign_in(token=SIGNED_IN)
+        await w.check(w.clock.now + 4 * NEXT)
+        await _due_now(w, 'alice')
+        await w.sign_in(token={})
+        await w.check()
+        await _unchecked(w, 'alice')
+        connected = {'erp': {'client_id': 'mcp:erp'}}
+        await w.sign_in(token=SIGNED_IN)
+        for seconds in (10, 40):
+            w.clock.set(w.clock.now + timedelta(seconds=seconds))
+            with patch.object(wilo, 'wilo_connections', return_value=connected):
+                assert (await w.request('GET', '/chats/wilo/connections', 'alice')).json()['actions'] == []
+            assert await w.check() == set()
+        assert await w.check(w.clock.now + timedelta(seconds=20)) == {'alice'}
+        with patch.object(wilo, 'wilo_connections', return_value=connected):
+            await w.request('GET', '/chats/wilo/connections', 'alice')
+        assert await w.check(w.clock.now + timedelta(seconds=90)) == set()
 
         # A paused employee, a lost preset, Sundays and nights are left alone.
-        assert (await request('POST', '/chats/wilo/brief', 'bob', json={'enabled': False})).status_code == 200
-        now = datetime(2027, 1, 9, 9, 0, tzinfo=WIB)
-        assert await check(now) == {'alice'}
-        assert (await request('POST', '/chats/wilo/brief', 'bob', json={'enabled': True})).status_code == 200
-        grants['alice'] = None
-        assert await check(now + timedelta(minutes=31)) == {'bob'}
-        grants['alice'] = MODEL
-        assert await check(datetime(2027, 1, 10, 9, 0, tzinfo=WIB)) == set()
-        assert await check(datetime(2027, 1, 11, 6, 59, tzinfo=WIB)) == set()
-        assert await check(datetime(2027, 1, 11, 18, 0, tzinfo=WIB)) == set()
+        assert (await w.request('POST', '/chats/wilo/brief', 'bob', json={'enabled': False})).status_code == 200
+        saturday = datetime(2027, 1, 9, 9, 0, tzinfo=WIB)
+        assert await w.check(saturday) == {'alice'}
+        assert (await w.request('POST', '/chats/wilo/brief', 'bob', json={'enabled': True})).status_code == 200
+        w.grants['alice'] = None
+        assert await w.check(saturday + NEXT) == {'bob'}
+        w.grants['alice'] = MODEL
+        for day, hour in ((10, 9), (11, 6), (11, 18)):
+            assert await w.check(datetime(2027, 1, day, hour, 0, tzinfo=WIB)) == set()
 
-        # One V3 login serves one account. Signing in as someone else drops the first person's requests.
-        erp.employees['bob'] = '101'
-        kept = set(await items('bob'))
-        await check(datetime(2027, 1, 12, 9, 0, tzinfo=WIB))
-        assert set(await items('bob')) == kept and (await employee('bob')).erp_employee_id == '102'
-        erp.employees.update(alice='777', bob='102')
-        erp.assign(70, '777', datetime(2027, 1, 12, 8, 0, tzinfo=WIB), 'Milik akun lain')
-        now = datetime(2027, 1, 12, 9, 31, tzinfo=WIB)
-        await check(now)
-        assert not await items('alice') and (await employee('alice')).checked_at is None
-        await check(now + timedelta(seconds=10))
-        assert set(await items('alice')) == {'70'} and (await employee('alice')).erp_employee_id == '777'
+        # The background scheduler runs it.
+        ran = asyncio.Event()
+        with (
+            patch.object(w.work, 'check_due_requests', AsyncMock(side_effect=lambda _app: ran.set())),
+            patch.object(wilo, 'claim_due_wilo_briefs', AsyncMock(return_value=[])),
+        ):
+            scheduler = asyncio.create_task(automations.scheduler_worker_loop(w.app))
+            try:
+                await asyncio.wait_for(ran.wait(), timeout=5)
+            finally:
+                scheduler.cancel()
+                await asyncio.gather(scheduler, return_exceptions=True)
 
-        await _check_brief(app, erp, clock, check, activity, grants)
 
-        # Closed requests go after 30 days. Deleting the account removes the rest.
-        assert await items('bob')
-        for number in [number for number, task in erp.tasks.items() if task['owner'] == '102']:
-            erp.close(number, clock.now)
-        await check(clock.now + timedelta(minutes=31))
-        assert all(item.status == 'done' for item in (await items('bob')).values())
-        await check(clock.now + timedelta(days=33))
-        assert not await items('bob')
+async def _check_accounts():
+    """Whose requests are saved, and when they are deleted."""
+    from open_webui.models.chats import Chat, _wilo_chat_id
+    from open_webui.models.users import Users
+    from sqlalchemy import delete
+
+    async with World() as w:
+        w.erp.assign(1, '101', START - DAY, 'Milik Alice')
+        w.erp.assign(2, '102', START - DAY, 'Milik Bob')
+        # Each signed in to V3 as the other. Signing in correctly later must not leave the wrong titles behind.
+        w.erp.employees.update(alice='102', bob='101')
+        await w.check()
+        assert (await w.titles('alice'), await w.titles('bob')) == (['Milik Bob'], ['Milik Alice'])
+        w.erp.employees.update(alice='101', bob='102')
+        await w.check(START + NEXT)
+        assert not await w.items('alice') and not await w.items('bob')
+        for _ in range(2):
+            await _due_now(w, 'alice', 'bob')
+            await w.check()
+        assert (await w.titles('alice'), await w.titles('bob')) == (['Milik Alice'], ['Milik Bob'])
+
+        # One V3 login serves one account. An account nobody uses any more gives it up after a week.
+        w.erp.employees['bob'] = '101'
+        for _ in range(2):
+            await _due_now(w, 'bob')
+            await w.check()
+        assert not await w.items('bob') and await w.titles() == ['Milik Alice']
+        assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
+        await w.check(START + 6 * DAY)
+        assert not await w.items('bob') and await w.titles() == ['Milik Alice']
+        w.erp.assign(1, '101', START + 5 * DAY, 'Milik Alice')
+        await w.check(START + 10 * DAY)
+        assert not await w.items('alice') and await w.titles('bob') == ['Milik Alice']
+
+    async with World() as w:
+        for user, employee in (('alice', '101'), ('bob', '102')):
+            w.erp.assign(f'1{employee}', employee, START - DAY, f'Terbuka {user}')
+            w.erp.assign(f'2{employee}', employee, START - DAY, f'Selesai {user}')
+            w.erp.close(f'2{employee}', START - HOUR)
+        await w.check()
+        # Closed requests go after 30 days, also while Wilo is paused or switched off, and at night.
+        for user in ('alice', 'bob'):
+            assert (await w.request('POST', '/chats/wilo/brief', user, json={'enabled': False})).status_code == 200
+        await w.mode('off')
+        await w.check(START + 29 * DAY)
+        assert set(await w.items()) == {'1101', '2101'}
+        await w.check(START + 31 * DAY + 12 * HOUR)
+        assert not await w.items() and not await w.items('bob')
+
+    async with World() as w:
+        for number, employee in ((1, '101'), (2, '102')):
+            w.erp.assign(number, employee, START - DAY)
+        await w.check()
         await Users.delete_user_by_id('alice')
-        assert not await items('alice') and await employee('alice') is None
-        async with get_async_db() as db:
+        assert not await w.items('alice') and await w.employee('alice') is None
+        assert set(await w.items('bob')) == {'2'} and await w.employee('bob')
+        async with w.db() as db:
             assert not await db.get(Chat, _wilo_chat_id('alice'))
-        await client.aclose()
-    await async_engine.dispose()
+            await db.execute(delete(Chat).where(Chat.id == _wilo_chat_id('bob')))
+            await db.commit()
+        # Deleting Wilo's chat deletes what was saved for it, within the hour.
+        await w.check(START + 2 * HOUR)
+        assert not await w.items('bob') and await w.employee('bob') is None
 
 
-async def _due_now(*user_ids):
-    from open_webui.internal.db import get_async_db
-    from open_webui.models.wilo import WiloEmployee
-    from sqlalchemy import update
-
-    async with get_async_db() as db:
-        await db.execute(update(WiloEmployee).where(WiloEmployee.user_id.in_(user_ids)).values(next_check_at=0))
-        await db.commit()
-
-
-async def _check_brief(app, erp, clock, check, activity, grants):
-    """The list reaches someone who connected only ERP, and survives a failing Google or model."""
-    from open_webui.internal.db import get_async_db
+async def _check_brief():
+    """The list opens the morning brief, reaches people who connected only ERP, and survives a failing Google or model."""
     from open_webui.models.chat_messages import ChatMessages
     from open_webui.models.chats import Chat, _wilo_chat_id
     from open_webui.utils import wilo, wilo_summary
 
     chat_id = _wilo_chat_id('alice')
-
-    async def brief(day, *, summary=None, google=None):
-        """Deliver that morning's brief and return the new message, if any."""
-        at = datetime(2027, 1, day, 7, 30, 5, tzinfo=WIB)
-        clock.set(at)
-        async with get_async_db() as db:
-            row = await db.get(Chat, chat_id)
-            row.wilo_next_brief_at = clock.time_ns() - NS
-            await db.commit()
-        before = set(await ChatMessages.get_messages_map_by_chat_id(chat_id) or {})
-        claims = dict(await wilo.claim_due_wilo_briefs(clock.time_ns()))
-        with (
-            patch.object(wilo, 'wilo_connections', return_value=google or {}),
-            patch.object(wilo_summary, 'summarize', side_effect=summary or AssertionError('No Google source')),
-        ):
-            await wilo.execute_wilo_brief(app, chat_id, claims[chat_id])
-        messages = await ChatMessages.get_messages_map_by_chat_id(chat_id) or {}
-        new = [message['content'] for key, message in messages.items() if key not in before]
-        assert len(new) <= 1
-        async with get_async_db() as db:
-            row = await db.get(Chat, chat_id)
-            return new[0] if new else None, row.meta
-
-    # Titles are written by colleagues. They must show as typed and never become links, HTML or formatting.
-    for number, name in enumerate((
-        '1. [klik](https://jahat.test) <b>x</b>', 'www.jahat.test *tebal* _miring_', 'Ubah marking 102/WC-CONTOH',
-        'Biasa', 'Biasa juga', 'Keenam',
-    ), 71):
-        erp.assign(number, '777', datetime(2027, 1, 12, 10, number - 70, tzinfo=WIB), name, creator='Sari @ops')
-    await check(datetime(2027, 1, 13, 7, 0, tzinfo=WIB))
-    content, meta = await brief(13)
-    lines = content.split('\n')
-    assert lines[0] == 'Ada 7 permintaan yang belum selesai di V3:' and lines[-1] == '- 2 lainnya di Aktivitas'
-    assert len(lines) == 7
-    assert lines[1] == '- [Milik akun lain](https://work.wilopocargo.com/task/70/detail), dari Sari, sejak kemarin'
-    assert lines[4] == (
-        '- [Ubah marking 102/WC-CONTOH](https://work.wilopocargo.com/task/73/detail), dari Sari \\@ops, sejak kemarin'
-    )
-    assert content.count('[') == content.count('](https://work.wilopocargo.com/task/') == 5
-    active = re.sub(r'\\.', '', content.replace('https://work.wilopocargo.com/task/', ''))
-    assert not re.search(r'[\\`*_{}<>#$&@^|~!=+]|://|www\.', active), active
-    # A list alone must not use up the first brief that connecting Gmail later starts.
-    assert meta['wilo_activity']['result'] == 'posted' and meta.get('wilo_first_brief_pending') is True
-
-    # With Google connected, the list comes first and the summary follows. A failed summary keeps the list.
     google = {'gmail': {'access_token': 'fixture', 'client_id': 'mcp:gmail'}}
 
     async def summarized(*_args, activity, **_kwargs):
@@ -473,33 +626,138 @@ async def _check_brief(app, erp, clock, check, activity, grants):
     async def failed(*_args, activity, **_kwargs):
         activity['result'] = 'unavailable'
 
-    await check(datetime(2027, 1, 14, 7, 0, tzinfo=WIB))
-    content, meta = await brief(14, summary=failed, google=google)
-    assert content.startswith('Ada 7 permintaan') and meta['wilo_activity']['result'] == 'partial'
-    assert 'sudah 2 hari' in content and meta.get('wilo_first_brief_pending') is True
-    await check(datetime(2027, 1, 15, 7, 0, tzinfo=WIB))
-    content, meta = await brief(15, summary=summarized, google=google)
-    assert content.startswith('Ada 7 permintaan') and content.endswith('\n\nBalas email vendor.')
-    assert meta['wilo_activity']['result'] == 'posted' and 'wilo_first_brief_pending' not in meta
+    async with World() as w:
+        async def deliver(summary=None, sources=None):
+            """Run the brief that is due now. Returns the new message, if any, and the chat's data."""
+            before = set(await ChatMessages.get_messages_map_by_chat_id(chat_id) or {})
+            claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
+            with (
+                patch.object(wilo, 'wilo_connections', return_value=sources or {}),
+                patch.object(wilo_summary, 'summarize', side_effect=summary or AssertionError('No Google source')),
+            ):
+                await wilo.execute_wilo_brief(w.app, chat_id, claims[chat_id])
+            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id) or {}
+            new = [message['content'] for key, message in messages.items() if key not in before]
+            assert len(new) <= 1
+            async with w.db() as db:
+                return new[0] if new else None, (await db.get(Chat, chat_id)).meta
 
-    # An old list is never presented as today's. After a week without V3, the brief stops mentioning it.
-    content, _ = await brief(16)
-    assert content.startswith('Saya belum bisa cek permintaan di V3 hari ini.') and 'Ubah marking' not in content
-    assert (await brief(25))[0] is None
-    assert len((await activity('alice'))['open']) == 7
+        async def brief(day, *, hour=7, minute=30, check=True, **kwargs):
+            """That day's brief, after the check at 07.00."""
+            if check:
+                await w.check(datetime(2027, 1, day, 7, 0, tzinfo=WIB))
+            w.clock.set(datetime(2027, 1, day, hour, minute, 5, tzinfo=WIB))
+            async with w.db() as db:
+                (await db.get(Chat, chat_id)).wilo_next_brief_at = w.clock.time_ns() - NS
+                await db.commit()
+            return await deliver(**kwargs)
 
-    # Losing access to Wilo stops the list. So does having nothing open.
-    await check(datetime(2027, 1, 26, 7, 0, tzinfo=WIB))
-    grants['alice'] = None
-    assert (await brief(26))[0] is None
-    grants['alice'] = {'id': 'wilo', 'info': {'meta': {'toolIds': ['server:mcp:erp']}}}
-    for number in range(70, 77):
-        erp.close(number, datetime(2027, 1, 26, 8, 0, tzinfo=WIB))
-    await check(datetime(2027, 1, 27, 7, 0, tzinfo=WIB))
-    assert (await brief(27))[0] is None
-    assert (await activity('alice')) == {
-        'checked_at': int(datetime(2027, 1, 27, 7, 0, tzinfo=WIB).timestamp()), 'open': [], 'done_this_week': 7,
-    }
+        async def first_brief(at, **kwargs):
+            """Open the chat with Google connected and the first summary still due."""
+            w.clock.set(at)
+            with patch.object(wilo, 'wilo_connections', return_value=google):
+                assert (await w.request('GET', '/chats/wilo/connections', 'alice')).status_code == 200
+            w.clock.set(at + timedelta(seconds=10))
+            return await deliver(sources=google, **kwargs)
+
+        # Titles are written by colleagues. They must show as typed and never become links, HTML or formatting.
+        for number, name in enumerate((
+            'Paling lama', '1. [klik](https://jahat.test) <b>x</b>', 'www.jahat.test *tebal* _miring_', '102, 2',
+            'Ubah marking 102/WC-CONTOH', 'Keenam', 'Ketujuh',
+        ), 1):
+            w.erp.assign(number, '101', START - 2 * DAY + number * HOUR, name, creator='Sari @ops')
+        await w.check()
+
+        # A first summary that fails runs again each time the chat opens. It must not repeat the list each time.
+        for minutes in (5, 10):
+            assert (await first_brief(START + timedelta(minutes=minutes), summary=failed))[0] is None
+
+        content, meta = await brief(9)
+        lines = content.split('\n')
+        assert lines[0] == 'Ada 7 permintaan yang masuk sejak 1 Jan dan belum selesai di V3:'
+        assert len(lines) == 7 and lines[-1] == '- 2 lainnya di Aktivitas'
+        assert lines[1] == '- [Paling lama](https://work.wilopocargo.com/task/1/detail), dari Sari \\@ops, sudah 3 hari'
+        # The chat would read [102, 2] as a citation.
+        assert lines[4].startswith('- [Permintaan 102, 2](https://work.wilopocargo.com/task/4/detail)')
+        assert lines[5].startswith('- [Ubah marking 102/WC-CONTOH](https://work.wilopocargo.com/task/5/detail)')
+        assert content.count('[') == content.count('](https://work.wilopocargo.com/task/') == 5
+        active = re.sub(r'\\.', '', content.replace('https://work.wilopocargo.com/task/', ''))
+        assert not re.search(r'[\\`*_{}<>#$&@^|~!=+]|://|www\.', active), active
+        # A list alone must not use up the first brief that connecting Gmail later starts.
+        assert meta['wilo_activity']['result'] == 'posted' and meta.get('wilo_first_brief_pending') is True
+
+        # On Sunday nothing is checked, so the first summary neither shows an old list nor blames V3 for it.
+        assert (await first_brief(datetime(2027, 1, 10, 10, 0, tzinfo=WIB), summary=failed))[0] is None
+        content, meta = await brief(11, sources=google, summary=failed)
+        assert content.startswith('Ada 7 permintaan') and meta['wilo_activity']['result'] == 'partial'
+        content, meta = await brief(12, sources={'gmail': {'client_id': 'mcp:gmail', 'action': 'reconnect'}})
+        assert content.startswith('Ada 7 permintaan') and meta['wilo_activity']['result'] == 'partial'
+        content, meta = await brief(16, sources={'gmail': {'client_id': 'mcp:gmail', 'action': 'connect'}})
+        assert meta['wilo_activity']['result'] == 'posted' and meta.get('wilo_first_brief_pending') is True
+        content, _ = await first_brief(datetime(2027, 1, 17, 10, 0, tzinfo=WIB), summary=summarized)
+        assert content == 'Balas email vendor.'
+
+        # With Google connected, the list comes first and the summary follows. Checks in the daytime have no list.
+        content, meta = await brief(18, sources=google, summary=summarized)
+        assert content.startswith('Ada 7 permintaan') and content.endswith('\n\nBalas email vendor.')
+        assert meta['wilo_activity']['result'] == 'posted' and 'wilo_first_brief_pending' not in meta
+        assert (await w.request('POST', '/chats/wilo/activity', 'alice', json={'daytime': True})).status_code == 200
+        assert (await brief(18, hour=12, minute=0, check=False, sources=google, summary=summarized))[0] == 'Balas email vendor.'
+
+        # Access can end while the summary is being written. No title may be posted after that.
+        async def signed_out(*args, **kwargs):
+            await w.sign_in(token={})
+            return await summarized(*args, **kwargs)
+
+        async def removed(*args, **kwargs):
+            w.grants['alice'] = None
+            return await summarized(*args, **kwargs)
+
+        content, _ = await brief(19, sources=google, summary=signed_out)
+        assert content.startswith('Sambungan ERP kamu sudah berakhir.') and content.endswith('\n\nBalas email vendor.')
+        assert 'Paling lama' not in content
+        await w.sign_in(token=SIGNED_IN)
+        assert (await brief(20, sources=google, summary=removed))[0] is None
+        w.grants['alice'] = {**MODEL}
+
+        # An old list is never presented as today's. After a week without V3, the brief stops mentioning it.
+        content, _ = await brief(21, check=False)
+        assert content == 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
+        assert (await brief(29, check=False))[0] is None and len(await w.titles()) == 7
+
+        # With nothing open there is nothing to say.
+        for number in range(1, 8):
+            w.erp.close(number, datetime(2027, 1, 29, 8, 0, tzinfo=WIB))
+        assert (await brief(30))[0] is None
+        shown = await w.activity()
+        assert (shown['signed_in'], shown['open'], shown['done_this_week']) == (True, [], 7)
+
+
+async def _due_now(w, *user_ids):
+    await _set_employee(w, user_ids, next_check_at=0)
+
+
+async def _unchecked(w, *user_ids):
+    await _set_employee(w, user_ids, checked_at=None)
+
+
+async def _set_employee(w, user_ids, **values):
+    from open_webui.models.wilo import WiloEmployee
+    from sqlalchemy import update
+
+    async with w.db() as db:
+        await db.execute(update(WiloEmployee).where(WiloEmployee.user_id.in_(user_ids)).values(**values))
+        await db.commit()
+
+
+async def _check():
+    from open_webui.internal.db import async_engine
+
+    for check in (
+        _check_setting, _check_changes, _check_bad_answers, _check_access, _check_schedule, _check_accounts, _check_brief,
+    ):
+        await check()
+    await async_engine.dispose()
 
 
 if __name__ == '__main__':

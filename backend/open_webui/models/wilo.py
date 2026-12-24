@@ -32,5 +32,6 @@ class WiloItem(Base):
 
 
 async def delete_wilo_work(user_id, db):
-    await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
+    # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
+    await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
