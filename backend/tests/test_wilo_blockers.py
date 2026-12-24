@@ -599,7 +599,8 @@ async def _check_divisions():
             assert refused(await ask(user, team_id, 'Tolong cek'), 'Kamu tidak bisa meminta', 409), (user, team_id)
         assert refused(await ask('gita', 'ops', 'Kurang Rp 500.000'), 'nominal uang')
         assert refused(await ask('gita', 'ops', 'Form lama', 'Semua orang membacanya.'), 'Yang akan membacanya berubah', 409)
-        assert (await w.request('POST', '/chats/wilo/blockers', 'gita', json={'text': 'Tanpa tujuan', 'audience': ''})).status_code == 409
+        aimless = {'text': 'Tanpa tujuan', 'audience': (await w.blockers.blockers_view('gita'))['audience']}
+        assert refused(await w.request('POST', '/chats/wilo/blockers', 'gita', json=aimless), 'sudah tidak ada', 409)
         assert not await w.saved()
 
         [row] = (await w.blockers.blockers_view('gita'))['divisions']
@@ -676,6 +677,16 @@ async def _check_divisions():
         ):
             result, card = await w.call(user, **{'text': 'Tidak terkirim', **values})
             assert card is None and error in result['error'], values
+        # The head of a third division reads it after a working day, but it is not theirs to answer.
+        async with w.db() as db:
+            db.add(Team(id='wh', parent_id='co', user_id='admin', name='Warehouse', is_private=True, created_at=1, updated_at=1))
+            await db.commit()
+        await w.join('wh', 'bob', 'owner')
+        assert await w.readers('Tolong cek stok') == {'gita', 'fitri'}
+        w.clock.set(MONDAY)
+        assert await w.readers('Tolong cek stok') == {'gita', 'fitri', 'eka', 'bob'}
+        assert await w.answerers('Tolong cek stok') == {'fitri', 'eka'}
+        assert (await w.answer('bob', 'Tolong cek stok', 'confirmed')).status_code == 404
         result, card = await w.call('gita', division='operations', text='Tidak jadi', answer={'status': 'dismissed'})
         assert card and not result['shared'] and set(await w.saved()) == {'Tolong cek stok'}
 
