@@ -472,7 +472,8 @@ async def week_note(request, user, chat_id, facts: dict) -> str | None:
     text = ' '.join(re.sub(r'[*_#~|]', ' ', completion[0] or '').split())
     # The numbers above it come from code. A note with its own numbers could contradict them. Names may have digits.
     unnamed = text
-    for name in ('V3', *(team['team'] for team in facts['teams'])):
+    asked = (row['reason'].removeprefix('Permintaan ke ') for row in facts['blockers'])
+    for name in ('V3', *(team['team'] for team in facts['teams']), *asked):
         unnamed = unnamed.replace(name, '')
     return literal_text(text) if text and len(text) <= 700 and not re.search(r'\d', unnamed) else None
 

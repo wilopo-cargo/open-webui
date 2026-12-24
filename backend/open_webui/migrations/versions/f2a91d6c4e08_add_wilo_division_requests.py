@@ -18,4 +18,6 @@ def upgrade():
 
 
 def downgrade():
+    # Without this column they would look like blockers for the author's own leader.
+    op.execute('DELETE FROM wilo_blocker WHERE to_team IS NOT NULL')
     op.drop_column('wilo_blocker', 'to_team')

@@ -844,7 +844,7 @@
 		{#if row.may_answer && row.status === 'shared' && writing === row.id}
 			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-blocker-reject" on:submit|preventDefault={() => reject(row)}>
 				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
-					{row.asked ? `${row.author} dan` : `${row.author}, pimpinan di atasnya dan`} semua kepala divisi bisa membaca alasan ini.
+					{row.author}, {row.asked ? 'pimpinan perusahaan' : 'pimpinan di atasnya'} dan semua kepala divisi bisa membaca alasan ini.
 				</div>
 				{@render sentence(row.asked ? 'Kenapa tidak bisa?' : 'Kenapa ini bukan hambatan?', 'Kirim')}
 			</form>

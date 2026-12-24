@@ -99,7 +99,10 @@ def _askable(company: Company, user_id: str) -> list[str]:
     """The other divisions that this person may ask for help. Only heads can, and never their own division."""
     if user_id not in company.heads():
         return []
-    return [id for id in company.order() if len(company.chain(id)) == 2 and company.roles[user_id].get(id) != 'owner']
+    return [
+        id for id in company.order()
+        if len(company.chain(id)) == 2 and company.roles[user_id].get(id) != 'owner' and _first_readers(company, user_id, id)
+    ]
 
 
 def _unanswered(company: Company, row: WiloBlocker, now: datetime) -> bool:
@@ -137,13 +140,15 @@ def _audience(company: Company, user_id: str, names: dict, now: datetime, to_tea
     first = _first_readers(company, user_id, to_team)
     if not first:
         return None
-    if not (company.owners(to_team) if to_team else company.supervisors(user_id)):
+    others = 'pimpinan perusahaan dan semua kepala divisi' if to_team else 'pimpinan di atasnya dan semua kepala divisi'
+    if to_team and not company.owners(to_team):
+        return f'P{others[1:]} akan membacanya.'
+    if not to_team and not company.supervisors(user_id):
         return 'Semua kepala divisi akan membacanya.'
     until = day_text(company.after(company.counts_from(now), 1), now.date())
     return (
         f'{_listed(sorted(names[id] for id in first if id in names))} membacanya dulu. '
-        f'Setelah dijawab, atau kalau belum dijawab sampai {until}, '
-        f'{"" if to_team else "pimpinan di atasnya dan "}semua kepala divisi juga bisa membacanya.'
+        f'Setelah dijawab, atau kalau belum dijawab sampai {until}, {others} juga bisa membacanya.'
     )
 
 
@@ -193,9 +198,10 @@ async def blockers_view(user_id: str) -> dict | None:
             'status': row.status,
             'open': row.ended_at is None,
             'late': waiting and _unanswered(company, row, now),
-            'waits_for': _listed(
-                sorted(names[id] for id in _first_readers(company, row.author_id, row.to_team) if id in names)
-            ),
+            'waits_for': _listed(sorted(
+                names[id] for id in _first_readers(company, row.author_id, row.to_team)
+                if id in names and _may_answer(company, row, id, now)
+            )),
             'answered_by': names.get(row.answered_by),
             'why': row.why,
             'may_answer': row.ended_at is None and _may_answer(company, row, user_id, now),
@@ -265,9 +271,9 @@ async def share_blocker(
             recipients={id: 'system.announcement' for id in readers},
             event_key=f'wilo.blocker:{row.id}',
             data={'message': (
-                f'{author} minta bantuan {company.teams[to_team].name}.' if to_team
-                else f'Hambatan dari {author}: {REASONS[reason]}.'
-            ) + ' Jawab di Aktivitas Wilo.'},
+                f'{author} minta bantuan {company.teams[to_team].name}. Lihat di Aktivitas Wilo.' if to_team
+                else f'Hambatan dari {author}: {REASONS[reason]}. Jawab di Aktivitas Wilo.'
+            )},
             db=db,
         )
         await db.commit()
@@ -458,10 +464,13 @@ async def _ask_division(view: dict, name: str, text: str, user_id: str, ask) -> 
     text = shareable(text, 'Tulis dulu apa yang kamu minta.')
     if not view['divisions']:
         return {'shared': False, 'error': 'Only the head of a division can ask another division. Suggest asking their own head.'}
-    chosen = next((row for row in view['divisions'] if row['name'].casefold() == name), None)
-    if not chosen:
+    found = [row for row in view['divisions'] if row['name'].casefold() == name]
+    if len(found) > 1:
+        return {'shared': False, 'error': 'Two divisions have this name. They can choose the right one in Aktivitas.'}
+    if not found:
         names = ', '.join(row['name'] for row in view['divisions'])
         return {'shared': False, 'error': f'Ask which division they mean: {names}.'}
+    [chosen] = found
     if ask is None:
         return {'shared': False, 'error': 'Sharing this needs the chat to be open in a browser.'}
     if refusal := await _confirm(ask, f'Minta bantuan {chosen["name"]}', f'“{text}” {chosen["audience"]}'):
