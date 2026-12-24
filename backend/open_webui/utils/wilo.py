@@ -594,7 +594,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         try:
             # Read it last, so a sign-in that just ended does not post old titles.
             if await still_allowed() and (
-                requests := await brief_requests(user, model, datetime.fromtimestamp(time_ns() // NS, WIB))
+                requests := await brief_requests(user, model, datetime.fromtimestamp(time_ns() // NS, WIB), activity)
             ):
                 content = f'{requests}\n\n{content}' if content else requests
                 if activity['result'] == 'unavailable':

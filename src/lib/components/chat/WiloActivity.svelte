@@ -5,7 +5,8 @@
 		updateWiloActivity,
 		type WiloActivity,
 		type WiloActivityUpdate,
-		type WiloFollowUp
+		type WiloFollowUp,
+		type WiloRequest
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
 
@@ -201,34 +202,40 @@
 						{:else}
 							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Selesai minggu ini: {activity.requests.done_this_week}.
 							{#if activity.requests.since !== null}
-								Wilo hanya membaca permintaanmu sendiri, yang masuk sejak {day.format(activity.requests.since * 1000)}. Yang lebih lama hanya ada di V3.
+								Wilo hanya membaca permintaanmu sendiri sejak {day.format(activity.requests.since * 1000)}. Yang lebih lama hanya ada di V3.
 							{/if}
 						{/if}
 					</p>
 					{#if activity.requests.open.length}
 						<ul class="max-h-72 space-y-1 overflow-y-auto">
 							{#each activity.requests.open as item (item.id)}
-								<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
-									<div class="min-w-0 flex-1">
-										<div class="break-words" id="wilo-request-{item.id}">{item.title}</div>
-										<div class="text-xs text-base-600 dark:text-base-300">
-											{item.from ? `Dari ${item.from}, masuk` : 'Masuk'} {@render time(item.since, '')}
-										</div>
-									</div>
-									<a
-										class="{buttonClass} shrink-0"
-										href={item.url}
-										target="_blank"
-										rel="noopener noreferrer"
-										aria-describedby="wilo-request-{item.id}"
-									>Buka di V3</a>
-								</li>
+								{@render request(item, item.person ? `Dari ${item.person}, masuk` : 'Masuk', item.since)}
 							{/each}
 						</ul>
 					{:else if listed}
 						<p class="text-xs text-base-600 dark:text-base-300">Tidak ada yang belum selesai.</p>
 					{/if}
 				</div>
+
+				{#if activity.requests.made.length}
+					<div class="space-y-2" data-testid="wilo-made">
+						<h3 class="font-medium">
+							Permintaan yang kamu buat ({activity.requests.made.filter((item) => item.done_at === null).length})
+						</h3>
+						<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+							Yang belum selesai di atas, lalu yang selesai dalam 7 hari terakhir.
+						</p>
+						<ul class="max-h-72 space-y-1 overflow-y-auto">
+							{#each activity.requests.made as item (item.id)}
+								{#if item.done_at === null}
+									{@render request(item, `${item.person ? `Di ${item.person}` : 'Belum ada penerima'}, dibuat`, item.since)}
+								{:else}
+									{@render request(item, 'Selesai', item.done_at)}
+								{/if}
+							{/each}
+						</ul>
+					</div>
+				{/if}
 			{/if}
 
 			<div class={activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}>
@@ -314,6 +321,22 @@
 		{@const date = new Date(seconds * 1000)}
 		<time datetime={date.toISOString()}>{dateTime.format(date)} WIB</time>
 	{/if}
+{/snippet}
+
+{#snippet request(item: WiloRequest, note: string, at: number)}
+	<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
+		<div class="min-w-0 flex-1">
+			<div class="break-words" id="wilo-request-{item.id}">{item.title}</div>
+			<div class="text-xs text-base-600 dark:text-base-300">{note} {@render time(at, '')}</div>
+		</div>
+		<a
+			class="{buttonClass} shrink-0"
+			href={item.url}
+			target="_blank"
+			rel="noopener noreferrer"
+			aria-describedby="wilo-request-{item.id}"
+		>Buka di V3</a>
+	</li>
 {/snippet}
 
 {#snippet followUp(item: WiloFollowUp)}
