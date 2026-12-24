@@ -77,7 +77,7 @@ from open_webui.utils.wilo import (
     reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
 from open_webui.utils.wilo_blockers import (
-    Answer, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
+    Answer, BlockerChanged, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
 )
 from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_work import requests_view
@@ -1084,11 +1084,16 @@ class WiloBlockerForm(BaseModel):
     item_id: str
     reason: Reason
     text: str
+    audience: str  # Who will read it, as the employee was told.
 
 
 class WiloBlockerAnswerForm(BaseModel):
     answer: Answer
     why: str = ''
+
+
+def _blocker_error(error: BlockerError):
+    return _wilo_error(409 if isinstance(error, BlockerChanged) else 400, detail=str(error))
 
 
 @router.post('/wilo/blockers')
@@ -1100,9 +1105,9 @@ async def share_wilo_blocker(
     if not lists or not any(row['id'] == form_data.item_id for row in lists['open']):
         raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
     try:
-        await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id)
+        await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id, form_data.audience)
     except BlockerError as error:
-        raise _wilo_error(400, detail=str(error)) from None
+        raise _blocker_error(error) from None
     return await blockers_view(user.id)
 
 
@@ -1119,7 +1124,7 @@ async def answer_wilo_blocker(
         if not await answer_blocker(user.id, blocker_id, form_data.answer, form_data.why):
             raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
     except BlockerError as error:
-        raise _wilo_error(400, detail=str(error)) from None
+        raise _blocker_error(error) from None
     return await blockers_view(user.id)
 
 
@@ -1135,7 +1140,7 @@ async def exclude_wilo_case(
     try:
         why = None if form_data.why is None else shareable(form_data.why, 'Tulis alasannya dulu.')
     except BlockerError as error:
-        raise _wilo_error(400, detail=str(error)) from None
+        raise _blocker_error(error) from None
     if not await exclude_case(user.id, item_id, why):
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
     return await teams_view(user.id)

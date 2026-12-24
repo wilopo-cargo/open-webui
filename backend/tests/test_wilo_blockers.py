@@ -49,19 +49,39 @@ class Floor(Office):
     async def answerers(self, text):
         return {user for user in EVERYONE if (await self.rows(user)).get(text, {}).get('may_answer')}
 
-    async def share(self, user, number, text, reason='waiting_team'):
-        item = (await self.items(user))[str(number)]
-        return await self.request(
-            'POST', '/chats/wilo/blockers', user, json={'item_id': item.id, 'reason': reason, 'text': text}
-        )
+    async def share(self, user, number, text, reason='waiting_team', audience=None):
+        """Share as the dialog does, with the readers it showed. Pass others to act on an old dialog."""
+        item, view = (await self.items(user))[str(number)], await self.blockers.blockers_view(user)
+        return await self.request('POST', '/chats/wilo/blockers', user, json={
+            'item_id': item.id, 'reason': reason, 'text': text, 'audience': audience or (view or {}).get('audience') or '',
+        })
 
-    async def answer(self, user, text, answer, why=''):
+    async def saved(self):
+        """Every blocker in the database, by text."""
         from open_webui.models.wilo import WiloBlocker
         from sqlalchemy import select
 
         async with self.db() as db:
-            id = await db.scalar(select(WiloBlocker.id).where(WiloBlocker.text == text))
+            return {row.text: row for row in await db.scalars(select(WiloBlocker))}
+
+    async def answer(self, user, text, answer, why=''):
+        id = (await self.saved())[text].id
         return await self.request('POST', f'/chats/wilo/blockers/{id}', user, json={'answer': answer, 'why': why})
+
+    async def join(self, team_id, user, role='member'):
+        from open_webui.models.teams import TeamMember
+
+        async with self.db() as db:
+            db.add(TeamMember(id=f'new-{team_id}-{user}', team_id=team_id, user_id=user, role=role, created_at=1, updated_at=1))
+            await db.commit()
+
+    async def leave(self, user, *team_ids):
+        from open_webui.models.teams import TeamMember
+        from sqlalchemy import delete
+
+        async with self.db() as db:
+            await db.execute(delete(TeamMember).where(TeamMember.user_id == user, TeamMember.team_id.in_(team_ids)))
+            await db.commit()
 
     async def call(self, user, method='share', *, answer=YES, ask=True, **values):
         """Call the tool as Wilo's chat does. Returns its answer and the card the person saw."""
@@ -70,7 +90,7 @@ class Floor(Office):
         async def tap(event):
             assert event['type'] == 'request:user_input'
             cards.extend(event['data']['questions'])
-            return answer
+            return await answer() if callable(answer) else answer
 
         with patch('open_webui.utils.models.get_available_wilo_model', AsyncMock(return_value=self.grants[user])):
             result = await self.blockers.manage_blocker(
@@ -79,8 +99,9 @@ class Floor(Office):
         return json.loads(result), cards[0] if cards else None
 
 
-def refused(response, text):
-    return response.status_code == 400 and text in response.json()['detail']
+def refused(response, text, status=400):
+    """400 asks to change the text. 409 says that something changed, so look again."""
+    return response.status_code == status and text in response.json()['detail']
 
 
 def _migration_check():
@@ -106,6 +127,10 @@ def _check_words():
         'Transfer Rp 5.000.000 belum masuk', 'Butuh rp500 ribu', 'Kurang 12 juta', 'Sisa 350rb', 'Tagihan 1.250.000',
         'Biaya USD 300', 'Kurang 300 usd', 'Bayar $45', 'Selisih ¥ 90', 'Hubungi 0812-3456-7890', 'WA +62 812 3456 7890',
         'Telepon 6281234567890', 'Rekening 1234567890', 'Norek 123-456-7890', 'VA 8808 1234567890123',
+        'Kurang 500.000', 'Kurang 750.000,-', 'Tagihan 12500000', 'Kurang bayar 350k', 'Rp: 500.000', '12 jutaan', 'lima juta',
+        'dua ratus ribu', '300 dollar', '300$', '￥300', 'Rekening 1234 5678 90', 'BCA 123 456 7890', 'BCA1234567890',
+        'BCA 12345678', '4111 1111 1111 1111', '(0812) 3456 7890', '812 3456 7890', 'WA08123456789', '021 5551234',
+        '(021) 555-1234', '+86 138 1234 5678',
     ):
         try:
             shareable(text, '')
@@ -116,6 +141,10 @@ def _check_words():
         'Marking 102/WC-CONTOH belum diubah sejak 25-12-2026', 'Kontainer TEMU1234567 tertahan, izin belum keluar',
         'Task 29208 dan 29209 menunggu data 12 koli', 'Resi WC2612250001 tidak muncul di V3', 'ERP 3 kali error jam 10.30',
         'Butuh 2 dokumen: PIB dan SPPB', 'Berat 1.250 kg, volume 3,5 m3', 'Invoice INV/2026/12/000123 belum direvisi',
+        'AWB 160-12345675 belum release', 'B/L 912345678 belum terbit', 'Nomor aju 000000-123456-20261225-000001 ditolak',
+        'PO 2026120001 belum diapprove', 'Resi 78512345678901 tidak ketemu', 'Task 29208-29212 menunggu data',
+        'HS code 8471.30.10.00 ditolak', 'Invoice INV-2026-12-000123', 'Butuh 2 ribu pcs lagi', 'Stok 1.250.000 pcs',
+        'Volume 0.85 - 1.20 cbm', 'Supplier tutup libur CNY 2027', 'Rapat 2026-12-25 10:30, lanjut 26-12-2026',
     ):
         assert shareable(f'  {text}\n', '') == text
     assert (_listed([]), _listed(['A']), _listed(['A', 'B', 'C'])) == ('', 'A', 'A, B dan C')
@@ -141,6 +170,8 @@ async def _check_leaders():
         company.roles['bob']['imp'] = 'owner'
         assert sorted(company.supervisors('alice')) == ['bob', 'dina']
         assert company.supervisors('bob') == company.supervisors('dina') == ['fitri']
+        # They never supervise each other.
+        assert company.leaders('bob') == company.leaders('dina') == {'fitri', 'eka'}
         # A team without a leader falls to the one above it.
         del company.roles['dina']['imp'], company.roles['bob']['imp']
         assert company.supervisors('alice') == ['fitri']
@@ -165,11 +196,14 @@ async def _check_sharing():
 
         mine = await w.items('alice')
         for item_id in ((await w.items('bob'))['2'].id, mine['3'].id, mine['v3_made:4'].id, 'tidak-ada'):
-            body = {'item_id': item_id, 'reason': 'other', 'text': 'Bukan permintaanku'}
+            body = {'item_id': item_id, 'reason': 'other', 'text': 'Bukan permintaanku', 'audience': view['audience']}
             assert (await w.request('POST', '/chats/wilo/blockers', 'alice', json=body)).status_code == 409
         assert (await w.share('alice', 1, 'Izin belum keluar', reason='malas')).status_code == 422
         assert refused(await w.share('alice', 1, 'Kurang Rp 500.000'), 'nominal uang')
         assert refused(await w.share('alice', 1, '  '), 'Tulis dulu')
+        # The dialog was open since yesterday, so it promised another day.
+        old = view['audience'].replace('9 Jan', '8 Jan')
+        assert refused(await w.share('alice', 1, 'Dialog lama', audience=old), 'Yang akan membacanya berubah', 409)
         assert not await w.readers('Izin belum keluar') and await w.inbox('dina') == []
 
         response = await w.share('alice', 1, 'Izin belum keluar')
@@ -182,7 +216,11 @@ async def _check_sharing():
         # The message stays in the inbox after the blocker is gone, so it holds neither the text nor the request.
         assert await w.inbox('dina') == ['Hambatan dari alice: Menunggu tim lain. Jawab di Aktivitas Wilo.']
         assert [await w.inbox(user) for user in ('alice', 'bob', 'fitri', 'eka', 'gita')] == [[]] * 5
-        assert refused(await w.share('alice', 1, 'Sekali lagi'), 'sudah kamu bagikan')
+        assert refused(await w.share('alice', 1, 'Sekali lagi'), 'sudah kamu bagikan', 409)
+        # Someone who lost access to Wilo can neither read nor answer.
+        w.grants['dina'] = None
+        assert (await w.answer('dina', 'Izin belum keluar', 'confirmed')).status_code == 404
+        w.grants['dina'] = w.grants['alice']
 
         # Without a current ERP sign-in the list is hidden, so its titles cannot be shared either.
         w.erp.assign(5, '101', START, 'Permintaan baru')
@@ -194,7 +232,7 @@ async def _check_sharing():
             saved = await w.request('POST', '/configs/wilo/targets', 'admin', json=form)
             assert saved.json()['blockers'] is form.get('blockers', False)
             assert await w.blockers.blockers_view('dina') is None
-            assert refused(await w.share('bob', 2, 'Tidak jadi'), 'Belum ada pimpinan')
+            assert refused(await w.share('bob', 2, 'Tidak jadi'), 'Belum ada pimpinan', 409)
             assert (await w.answer('dina', 'Izin belum keluar', 'confirmed')).status_code == 404
 
 
@@ -235,26 +273,42 @@ async def _check_moving_up():
         assert await w.readers('Butuh keputusan bersama') == {'eka', 'fitri', 'gita'}
         assert await w.answerers('Butuh keputusan bersama') == {'fitri', 'gita'}
 
-        # Alice moves to Finance. Her old leader loses it at once, and her new one gets it.
-        from open_webui.models.teams import TeamMember
-        from sqlalchemy import delete
+        # Leaders cannot answer their own blocker, and neither can someone who leads the same team.
+        await w.leave('bob', 'imp')
+        await w.join('imp', 'bob', 'owner')
+        assert (await w.call('dina', reason='other', text='Milik Dina'))[0]['shared']
+        w.clock.set(MONDAY + 2 * DAY)
+        assert await w.readers('Milik Dina') == {'dina', 'fitri', 'eka', 'gita'}
+        assert await w.answerers('Milik Dina') == {'fitri', 'eka'}
+        assert await w.answerers('Butuh keputusan bersama') == {'fitri', 'gita'}
+        for user in ('dina', 'bob'):
+            assert (await w.answer(user, 'Milik Dina', 'rejected', 'Alasan')).status_code == 404
 
-        await w.check(MONDAY)
+        # Alice moves to Finance. Her old leader loses it at once, and her new one gets it.
+        await w.check(MONDAY + 2 * DAY)
         assert (await w.share('alice', 3, 'Sebelum pindah')).status_code == 200
-        async with w.db() as db:
-            await db.execute(delete(TeamMember).where(TeamMember.user_id == 'alice', TeamMember.team_id.in_(('ops', 'imp'))))
-            db.add(TeamMember(id='new', team_id='fin', user_id='alice', role='member', created_at=1, updated_at=1))
-            await db.commit()
+        await w.leave('alice', 'ops', 'imp')
+        await w.join('fin', 'alice')
         assert await w.readers('Sebelum pindah') == {'alice', 'gita'}
         assert (await w.answer('dina', 'Sebelum pindah', 'confirmed')).status_code == 404
+        # Taken back before anyone answered. It goes no further, also when she has no single leader any more.
+        assert (await w.answer('alice', 'Sebelum pindah', 'resolved')).status_code == 200
+        await w.join('imp', 'alice')
+        w.clock.set(MONDAY + 5 * DAY)
+        assert await w.readers('Sebelum pindah') == {'alice'}
+        # With nobody above or beside them, there is nothing to share and no card to tap.
+        company = await w.company()
+        for user in ('fitri', 'gita'):
+            company.roles[user] = {}
+        with patch.object(w.blockers, 'load_company', AsyncMock(return_value=company)):
+            result, card = await w.call('eka', reason='other', text='Tidak ada yang baca')
+            assert card is None and 'Nobody above' in result['error']
+            assert (await w.blockers.blockers_view('eka'))['audience'] is None
 
 
 async def _check_answers():
     """Who may answer, that the first answer counts, and who reads the result."""
     async with Floor() as w:
-        from open_webui.models.wilo import WiloBlocker
-        from sqlalchemy import select
-
         for number in range(1, 6):
             w.erp.assign(number, '101', START - DAY, f'Permintaan {number}')
         await w.check()
@@ -276,17 +330,16 @@ async def _check_answers():
         assert await w.readers('Diurus') == {'alice', *LATER} and await w.readers('Ditolak') == {'alice', 'dina'}
         assert await w.answerers('Diurus') == {'dina', 'fitri', 'eka'}
         assert (await w.answer('gita', 'Diurus', 'resolved')).status_code == 404
-        assert refused(await w.answer('fitri', 'Diurus', 'rejected', 'Terlambat'), 'sudah dijawab')
+        assert refused(await w.answer('fitri', 'Diurus', 'rejected', 'Terlambat'), 'sudah dijawab', 409)
         w.clock.set(START + 2 * HOUR)
-        assert (await w.answer('fitri', 'Diurus', 'resolved')).status_code == 200
-        async with w.db() as db:
-            row = await db.scalar(select(WiloBlocker).where(WiloBlocker.text == 'Diurus'))
-            # The first answer stays, so the pilot can measure how fast leaders answer.
-            assert (row.answered_by, row.answered_at, row.ended_at) == (
-                'fitri', int((START + HOUR).timestamp()), int((START + 2 * HOUR).timestamp()),
-            )
+        assert (await w.answer('fitri', 'Diurus', 'resolved', 'Bukan alasan')).status_code == 200
+        row = (await w.saved())['Diurus']
+        # The first answer's time stays, so the pilot can measure how fast leaders answer.
+        assert (row.answered_by, row.answered_at, row.ended_at, row.why) == (
+            'fitri', int((START + HOUR).timestamp()), int((START + 2 * HOUR).timestamp()), None,
+        )
         for user, answer in (('dina', 'resolved'), ('alice', 'resolved'), ('dina', 'confirmed')):
-            assert (await w.answer(user, 'Diurus', answer)).status_code in (400, 404), (user, answer)
+            assert refused(await w.answer(user, 'Diurus', answer), 'sudah dijawab', 409), (user, answer)
 
         assert refused(await w.answer('dina', 'Ditolak', 'rejected', ' '), 'Tulis alasannya')
         assert refused(await w.answer('dina', 'Ditolak', 'rejected', 'Hubungi 081234567890'), 'nomor HP')
@@ -309,7 +362,7 @@ async def _check_answers():
         responses = await asyncio.gather(
             w.answer('dina', 'Bersamaan', 'confirmed'), w.answer('fitri', 'Bersamaan', 'rejected', 'Bukan')
         )
-        assert sorted(response.status_code for response in responses) == [200, 400]
+        assert sorted(response.status_code for response in responses) == [200, 409]
         assert len(await w.inbox('alice')) == 4
         assert (await w.answer('dina', 'Selesai langsung', 'resolved')).status_code == 200
 
@@ -324,7 +377,7 @@ async def _check_answers():
         w.erp.assign(9, '101', w.clock.now, 'Dua ketukan')
         await w.check()
         responses = await asyncio.gather(w.share('alice', 9, 'Ketukan satu'), w.share('alice', 9, 'Ketukan dua'))
-        assert sorted(response.status_code for response in responses) == [200, 400]
+        assert sorted(response.status_code for response in responses) == [200, 409]
 
 
 async def _check_end():
@@ -332,25 +385,23 @@ async def _check_end():
     async with Floor() as w:
         from open_webui.models.chats import Chat, _wilo_chat_id
         from open_webui.models.users import Users
-        from open_webui.models.wilo import WiloBlocker
-        from sqlalchemy import delete, select
+        from sqlalchemy import delete
 
-        async def saved():
-            async with w.db() as db:
-                return {row.text: row for row in await db.scalars(select(WiloBlocker))}
-
-        for number, text in ((1, 'Ditutup di V3'), (2, 'Pindah ke Bob'), (3, 'Login lain')):
+        saved = w.saved
+        for number in range(1, 5):
             w.erp.assign(number, '101', START - DAY, f'Permintaan {number}')
         await w.check()
-        for number, text in ((1, 'Ditutup di V3'), (2, 'Pindah ke Bob'), (3, 'Login lain')):
+        for number, text in ((1, 'Ditutup di V3'), (2, 'Pindah ke Bob'), (3, 'Login lain'), (4, 'Ditolak')):
             assert (await w.share('alice', number, text)).status_code == 200
         assert (await w.call('alice', reason='system', text='V3 lambat sekali'))[0]['shared']
+        assert (await w.answer('dina', 'Ditolak', 'rejected', 'Bukan hambatan')).status_code == 200
         w.erp.close(1, START + HOUR)
+        w.erp.close(4, START + HOUR)
         w.erp.tasks['2']['owner'] = '102'
         await w.check(START + 2 * HOUR)
         ended = {text: row.status for text, row in (await saved()).items() if row.ended_at}
-        assert ended == {'Ditutup di V3': 'resolved', 'Pindah ke Bob': 'resolved'}
-        assert (await w.inbox('alice'), await w.answerers('Ditutup di V3')) == ([], set())
+        assert ended == {'Ditutup di V3': 'resolved', 'Pindah ke Bob': 'resolved', 'Ditolak': 'rejected'}
+        assert (len(await w.inbox('alice')), await w.answerers('Ditutup di V3')) == (1, set())
 
         # Another V3 login: the old login's requests are gone, and so is what blocked them. The rest stays.
         w.erp.employees['alice'] = '999'
@@ -375,6 +426,17 @@ async def _check_end():
         w.work._forget_at = 0
         await w.check()
         assert set(await saved()) == {'Milik Eka'}
+
+    async with Floor() as w:
+        # Bob takes over the V3 login that Alice has not used for a week. Her requests go, and so do their blockers.
+        w.erp.assign(1, '101', START - DAY, 'Milik Alice')
+        await w.check()
+        assert (await w.share('alice', 1, 'Login pindah')).status_code == 200
+        assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
+        w.erp.employees['bob'] = '101'
+        for days in (8, 8.05):
+            await w.check(START + days * DAY)
+        assert not await w.items('alice') and (await w.saved())['Login pindah'].status == 'resolved'
 
 
 async def _check_brief():
@@ -429,7 +491,9 @@ async def _check_tool():
         assert set(properties) == {'method', 'reason', 'text', 'request'} and properties['method']['enum'] == ['view', 'share']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
             assert await w.offered('manage_blocker', 'alice', chat_id) is None
-        await Config.upsert({'wilo.blockers': False})
+        await Config.upsert({'wilo.team': ''})
+        assert await w.offered('manage_blocker', 'alice', _wilo_chat_id('alice')) is None
+        await Config.upsert({'wilo.team': 'co', 'wilo.blockers': False})
         assert await w.offered('manage_blocker', 'alice', _wilo_chat_id('alice')) is None
         assert (await w.call('alice', 'view'))[0] == {'error': 'Blockers are switched off.'}
         await Config.upsert({'wilo.blockers': True})
@@ -462,9 +526,34 @@ async def _check_tool():
         ):
             result, card = await w.call('alice', **values)
             assert card is None and error in result['error'] and not await w.rows('alice'), values
+        # The card stays open for minutes. What changed meanwhile stops the sharing, also after the tap.
+        async def closed():
+            w.erp.close(33, w.clock.now)
+            await w.check(w.clock.now + NEXT)
+            return YES
+
+        async def moved():
+            await w.join('fin', 'alice')
+            return YES
+
+        async def signed_out():
+            await w.sign_in(token={})
+            return YES
+
+        for happens, request, error in (
+            (closed, '33', 'sudah tidak ada di daftarmu'), (moved, '31', 'Yang akan membacanya berubah'),
+            (signed_out, '31', 'sudah tidak ada di daftarmu'),
+        ):
+            result, card = await w.call('alice', **text, request=request, answer=happens)
+            assert card and error in result['error'] and not await w.rows('alice'), request
+            await w.leave('alice', 'fin')
+        await w.sign_in(token=SIGNED_IN)
+        w.erp.reopen(33, w.clock.now)
+        await w.check(w.clock.now + NEXT)
+
         # Bob's requests are not hers to share.
         w.erp.assign(40, '102', START - DAY, 'Milik Bob')
-        await w.check(START + NEXT)
+        await w.check(w.clock.now + NEXT)
         assert (await w.call('alice', **text, request='40'))[0]['found'] == []
 
         assert (await w.call('alice', **text, request='klaim'))[0]['shared']

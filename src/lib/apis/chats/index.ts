@@ -133,10 +133,10 @@ export type WiloBlocker = {
 };
 export type WiloBlockers = {
 	reasons: Record<string, string>;
-	audience: string; // Who will read what this person shares.
+	audience: string | null; // Who will read what this person shares. Null when nobody can.
 	rows: WiloBlocker[];
 };
-type WiloBlockerShare = { item_id: string; reason: string; text: string };
+type WiloBlockerShare = { item_id: string; reason: string; text: string; audience: string };
 type WiloBlockerAnswer = { answer: 'confirmed' | 'rejected' | 'resolved'; why?: string };
 export type WiloActivity = {
 	requests: {

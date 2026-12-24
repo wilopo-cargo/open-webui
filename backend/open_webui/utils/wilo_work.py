@@ -290,6 +290,23 @@ async def _start_over(db, employee: WiloEmployee) -> None:
     employee.erp_employee_id = employee.started_at = employee.checked_at = employee.refused_at = None
     await db.flush()  # The employee first, in the same order as deleting an account.
     await db.execute(delete(WiloItem).where(WiloItem.user_id == employee.user_id))
+    await _end_blockers(db, employee.user_id)
+
+
+async def _end_blockers(db, user_id: str) -> None:
+    """A blocker ends with its request: closed, given to a colleague, or gone."""
+    await db.flush()
+    still_open = select(WiloItem.id).where(WiloItem.user_id == user_id, WiloItem.status == 'open')
+    await db.execute(
+        update(WiloBlocker)
+        .where(
+            WiloBlocker.author_id == user_id,
+            WiloBlocker.ended_at.is_(None),
+            WiloBlocker.item_id.is_not(None),
+            WiloBlocker.item_id.not_in(still_open),
+        )
+        .values(status='resolved', ended_at=int(time()))
+    )
 
 
 async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: int, now: int) -> None:
@@ -345,20 +362,7 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         employee.started_at = started_at
         employee.checked_at = now
         employee.refused_at = None
-        # A blocker ends with its request. The session does not flush by itself.
-        await db.flush()
-        await db.execute(
-            update(WiloBlocker)
-            .where(
-                WiloBlocker.author_id == user_id,
-                WiloBlocker.ended_at.is_(None),
-                WiloBlocker.item_id.is_not(None),
-                WiloBlocker.item_id.not_in(
-                    select(WiloItem.id).where(WiloItem.user_id == user_id, WiloItem.status == 'open')
-                ),
-            )
-            .values(status='resolved', ended_at=now)
-        )
+        await _end_blockers(db, user_id)
         await db.commit()
 
 

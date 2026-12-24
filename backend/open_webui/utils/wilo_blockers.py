@@ -35,22 +35,38 @@ REASONS: dict[Reason, str] = {
 }
 _TEXT_LIMIT = 300
 _BRIEF_LINES = 5
+_VIEW_ROWS = 30  # Enough for the model to answer about one company.
 _SHOWN_AFTER_END = timedelta(days=7)
 
-# Amounts, phone numbers and long numbers such as bank accounts. They stay in V3, where access is checked.
-# ponytail: common ways to write them, not all. Add a pattern when something slips through.
+# Money, phone numbers and long numbers such as bank accounts stay in V3, where access is checked.
+# ponytail: the common ways to write them, not all. Add a pattern when something slips through.
+_AMOUNT = r'(?!\s*(?:pcs|koli|kg|ton|unit|ctn|karton|dus|box|roll|set|lembar|sak|cbm|m3)\b)'  # 2 ribu pcs is no money.
 _PRIVATE = re.compile(
-    r'(?:\b(?:rp|idr|usd|rmb|cny)|\$|¥)\s*\.?\s*\d'
-    r'|\d\s*(?:rupiah|dolar|yuan|idr|usd|rmb|cny|juta|jt|ribu|rb|miliar|milyar)\b'
-    r'|\b\d{1,3}(?:[.,]\d{3}){2,}\b'
-    r'|(?<!\w)(?:\+?62|0)[ .-]?8\d[\d .-]{6,}'
-    r'|(?<![\w/])\d(?:[.-]?\d){8,}',
+    rf'''(?:\b(?:rp|idr|usd|sgd|hkd|eur|rmb|yuan|doll?ar)|\bcny(?!\s*20\d\d\b)|[$€¥￥])[\s.:=]*\d  # Rp 500, not CNY 2027
+    |\d\s*(?:(?:rupiah|idr|usd|sgd|hkd|eur|rmb|cny|yuan|doll?ar)\b|[$€¥￥])
+    |\d\s*(?:juta|jt)|\b(?:se)?(?:juta|miliar|milyar|triliun)(?:an)?\b|\b(?:ratus|seratus|puluh|sepuluh|belas)\s+ribu\b
+    |\d\s*(?:ribu|rb|k)(?:an)?\b{_AMOUNT}
+    |\b\d{{1,3}}(?:[.,]\d{{3}}){{2,}}\b{_AMOUNT}|\b\d{{2,3}}[.,]000\b{_AMOUNT}|\b[1-9]\d{{3,}}000\b{_AMOUNT}
+    |(?<!\d)\(?(?:\+?62|0)\)?[\s–-]?8\d\d\)?[\s.–-]?\d{{3,4}}[\s.–-]?\d{{2,}}  # 0812-3456-7890
+    |\+\d(?:[\s().–-]*\d){{8,}}|\(?\b0\d{{2,3}}\)?[\s–-]\d{{3}}[\s–-]?\d{{3,5}}\b  # +86 138 1234 5678, (021) 555-1234
+    |\b(?:rek|rekening|norek|bca|bni|bri|bsi|cimb|mandiri|va)\W*\d{{6,}}''',
+    re.IGNORECASE | re.VERBOSE,
+)
+_LONG_NUMBER = re.compile(r'(?<![\w/-])(?:\d(?:[.–-]?\d){8,}|\d{3,4}(?:\s\d{2,4}){2,})(?!\w)')
+# Blockers are often about a document, so its number may follow its name.
+_DOCUMENT = re.compile(
+    r'\b(?:awb|b/?l|hbl|mbl|pib|peb|aju|resi|inv|invoice|faktur|po|so|do|sj|surat jalan|task|hs|sppb|nopen|npwp|tiket'
+    r'|kontainer|container|marking|tracking|kurir|dokumen)\b\D{0,15}$',
     re.IGNORECASE,
 )
 
 
 class BlockerError(ValueError):
-    """Something the person can fix. They see this text."""
+    """Something in their text that the person can change. They see this message."""
+
+
+class BlockerChanged(BlockerError):
+    """Something changed meanwhile, so they have to look again."""
 
 
 def shareable(text: str, missing: str) -> str:
@@ -60,7 +76,7 @@ def shareable(text: str, missing: str) -> str:
         raise BlockerError(missing)
     if len(text) > _TEXT_LIMIT:
         raise BlockerError(f'Tulis paling banyak {_TEXT_LIMIT} karakter.')
-    if _PRIVATE.search(text):
+    if _PRIVATE.search(text) or any(not _DOCUMENT.search(text[: at.start()]) for at in _LONG_NUMBER.finditer(text)):
         raise BlockerError('Jangan tulis nominal uang, nomor rekening atau nomor HP. Cukup sebut datanya di V3.')
     return text
 
@@ -76,13 +92,14 @@ def _first_readers(company: Company, user_id: str) -> list[str]:
 
 
 def _unanswered(company: Company, row: WiloBlocker, now: datetime) -> bool:
-    """Whether one working day passed before a leader answered."""
-    until = datetime.fromtimestamp(row.answered_at or row.ended_at or now.timestamp(), WIB)
-    return until.date() > company.after(company.counts_from(datetime.fromtimestamp(row.shared_at, WIB)), 1)
+    """Whether a blocker nobody answered has waited longer than one working day."""
+    return now.date() > company.after(company.counts_from(datetime.fromtimestamp(row.shared_at, WIB)), 1)
 
 
 def _readers(company: Company, row: WiloBlocker, now: datetime) -> set[str]:
     """Who may read it besides its author. Looked up each time, so someone who changes team loses it at once."""
+    if row.answered_at is None and row.ended_at is not None:
+        return set(company.supervisors(row.author_id))  # Taken back, or its request closed. It goes no further.
     first = set(_first_readers(company, row.author_id))
     if row.answered_at is None and not _unanswered(company, row, now):
         return first
@@ -99,8 +116,10 @@ def _listed(names: list[str]) -> str:
     return ' dan '.join(filter(None, (', '.join(names[:-1]), names[-1]))) if names else ''
 
 
-def _audience(company: Company, user_id: str, names: dict, now: datetime) -> str:
-    """Who will read what this person shares. They see this before they tap Bagikan."""
+def _audience(company: Company, user_id: str, names: dict, now: datetime) -> str | None:
+    """Who will read what this person shares, as they see it before they tap Bagikan. None when nobody can."""
+    if not _first_readers(company, user_id):
+        return None
     if not company.supervisors(user_id):
         return 'Semua kepala divisi akan membacanya.'
     until = day_text(company.after(company.counts_from(now), 1), now.date())
@@ -162,8 +181,8 @@ async def blockers_view(user_id: str) -> dict | None:
     return {'reasons': REASONS, 'audience': _audience(company, user_id, names, now), 'rows': shown}
 
 
-async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | None) -> None:
-    """Save what this person just confirmed, and tell whoever reads it first."""
+async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None) -> None:
+    """Save what this person just confirmed, and tell whoever reads it first. audience is what they were told."""
     from open_webui.models.notifications import emit_changes, insert_notifications
 
     text = shareable(text, 'Tulis dulu apa yang macet.')
@@ -175,13 +194,16 @@ async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | 
         company = await _load(db)
         readers = _first_readers(company, user_id) if company else []
         if not readers:
-            raise BlockerError('Belum ada pimpinan yang bisa membacanya.')
+            raise BlockerChanged('Belum ada pimpinan yang bisa membacanya.')
+        names = await names_of(db, {user_id, *readers})
+        if audience != _audience(company, user_id, names, datetime.now(WIB)):
+            raise BlockerChanged('Yang akan membacanya berubah. Periksa lagi sebelum membagikan.')
         db.add(row)
         try:
             await db.flush()
         except IntegrityError:
-            raise BlockerError('Hambatan di permintaan ini sudah kamu bagikan.') from None
-        author = (await names_of(db, [user_id])).get(user_id, 'Karyawan')
+            raise BlockerChanged('Hambatan di permintaan ini sudah kamu bagikan.') from None
+        author = names.get(user_id, 'Karyawan')
         # Without the text: a message stays in the inbox after the blocker is gone.
         told = await insert_notifications(
             recipients={id: 'system.announcement' for id in readers},
@@ -217,7 +239,7 @@ async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str
         still = WiloBlocker.ended_at.is_(None) if answer == 'resolved' else WiloBlocker.status == 'shared'
         changed = await db.execute(update(WiloBlocker).where(WiloBlocker.id == blocker_id, still).values(**values))
         if not changed.rowcount:
-            raise BlockerError('Hambatan ini sudah dijawab.')
+            raise BlockerChanged('Hambatan ini sudah dijawab.')
         if not mine:
             leader = (await names_of(db, [user_id])).get(user_id, 'Pimpinan')
             told = await insert_notifications(
@@ -301,17 +323,20 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
                     )},
                     'since': datetime.fromtimestamp(row['shared_at'], WIB).date().isoformat(),
                 }
-                for row in view['rows']
+                for row in view['rows'][:_VIEW_ROWS]
             ],
         }
     if method != 'share' or reason not in REASONS:
         return {'error': f'Use view, or share with one of these reasons: {", ".join(REASONS)}.'}
 
-    text, item = shareable(text, 'Tulis dulu apa yang macet.'), None
-    if words := request.strip().removeprefix('#').casefold():
+    async def open_requests() -> list[dict]:
         user = await Users.get_user_by_id(user_id)
         lists = await requests_view(user, await get_available_wilo_model(http_request, user))
-        opened = lists['open'] if lists else []
+        return lists['open'] if lists else []
+
+    text, item = shareable(text, 'Tulis dulu apa yang macet.'), None
+    if words := request.strip().removeprefix('#').casefold():
+        opened = await open_requests()
         found = [row for row in opened if row['url'] == TASK_URL.format(words)]
         found = found or [row for row in opened if words in row['title'].casefold()]
         if len(found) != 1:
@@ -324,6 +349,8 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
         [item] = found
     if ask is None:
         return {'shared': False, 'error': 'Sharing a blocker needs the chat to be open in a browser.'}
+    if not view['audience']:
+        return {'shared': False, 'error': 'Nobody above this person can read it yet. An admin has to add a leader.'}
     about = f'Permintaan: “{item["title"]}”, judulnya ikut terlihat. ' if item else ''
     # The card cuts off the text next to a button, so who will read it is part of the question.
     if not await tapped(ask, confirm_card(
@@ -333,5 +360,8 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
         'Tidak ada yang dibagikan.',
     )):
         return {'shared': False, 'reason': 'They did not tap Bagikan. Nothing was shared.'}
-    await share_blocker(user_id, reason, text, item['id'] if item else None)
+    # The card can stay open for minutes. The request may be closed by now, or their ERP sign-in over.
+    if item and not any(row['id'] == item['id'] for row in await open_requests()):
+        raise BlockerChanged('Permintaan ini sudah tidak ada di daftarmu.')
+    await share_blocker(user_id, reason, text, item['id'] if item else None, view['audience'])
     return {'shared': True, 'readers': view['audience']}
