@@ -11,6 +11,7 @@ from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.access_grants import AccessGrant, AccessGrants
@@ -20,7 +21,7 @@ from open_webui.models.wilo import WiloBlocker, WiloTip
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_blockers import (
-    REASONS, BlockerChanged, BlockerError, Reason, _listed, share_blocker, shareable,
+    REASONS, BlockerChanged, BlockerError, Reason, _listed, shareable,
 )
 from open_webui.utils.wilo_targets import DAY, Company, confirm_card, load_company, names_of, tapped
 
@@ -34,7 +35,7 @@ _MAX_DRAFTS = 20
 _ASK_FOR = timedelta(days=7)
 _GONE = 'Mantan karyawan'
 _TOOL_ROWS = 10
-_VIEW_ROWS = 100  # The newest. Wilo finds older ones in the chat.
+_VIEW_ROWS = 100  # The newest. They can search for older ones.
 _ALIKE = 0.32  # From labelled examples: found 14 of 15 matching tips and showed no wrong one.
 _COMMON = frozenset(
     'yang dan atau dari untuk dengan pada kalau tidak bisa sudah belum karena setelah sebelum lewat juga akan harus minta '
@@ -52,7 +53,7 @@ SORTING = """Sort what you learn from this person like this:
 MEMORY_RULE = f"""Save, change or remove what you remember about how this person likes you to work.
 
 {SORTING}
-Save tips and blockers with team_tips, never here. Only the type "user" is accepted.
+Never save tips and blockers here. Use team_tips for those, if you have that tool. Only the type "user" is accepted.
 
 Operation shapes:
 - {{"action": "add", "content": "...", "type": "user", "path": "..."}}
@@ -143,8 +144,8 @@ async def _solved(db, user_id: str, since: float) -> list[WiloBlocker]:
     ))
 
 
-async def tips_view(user_id: str) -> dict | None:
-    """This person's drafts, and the tips they may read. None while switched off."""
+async def tips_view(user_id: str, find: str = '') -> dict | None:
+    """This person's drafts, and the tips they may read, or only those with these words. None while switched off."""
     now = datetime.now(WIB)
     async with get_async_db() as db:
         shelf = await _load(db)
@@ -153,7 +154,9 @@ async def tips_view(user_id: str) -> dict | None:
         drafts = await db.scalars(
             select(WiloTip).where(WiloTip.author_id == user_id, WiloTip.team_id.is_(None)).order_by(WiloTip.created_at)
         )
-        rows = await _shared(db, shelf, user_id)
+        readable = await _shared(db, shelf, user_id)
+        words = find.casefold().split()
+        rows = [row for row in readable if all(word in row.text.casefold() for word in words)][:_VIEW_ROWS]
         solved = await _solved(db, user_id, (now - _ASK_FOR).timestamp())
         names = await names_of(db, {id for row in rows for id in (row.author_id, row.checked_by, row.wrong_by)})
     company = shelf.company
@@ -163,6 +166,7 @@ async def tips_view(user_id: str) -> dict | None:
             {'id': row.id, 'text': row.text, 'reason': row.reason, 'created_at': row.created_at} for row in drafts
         ],
         'solved': [row.id for row in solved],
+        'total': len(readable),
         'tips': [
             {
                 'id': row.id,
@@ -177,7 +181,7 @@ async def tips_view(user_id: str) -> dict | None:
                 'may_check': shelf.corrects(user_id, row) and row.author_id != user_id,
                 'may_change': shelf.corrects(user_id, row) or row.author_id == user_id,
             }
-            for row in rows[:_VIEW_ROWS]
+            for row in rows
         ],
         # For the leaders of a division: which other teams read its tips too.
         'open_to': [
@@ -200,16 +204,16 @@ def _others(company: Company, team_id: str) -> list[str]:
     return [id for id in company.order() if company.teams[id].parent_id in company.teams and team_id not in company.chain(id)]
 
 
-async def set_tip_readers(user_id: str, team_id: str, readers: list[str]) -> bool:
-    """Which other teams read a division's tips. False when this is not theirs to decide."""
+async def set_tip_reader(user_id: str, team_id: str, reader: str, reads: bool) -> bool:
+    """Whether one other team reads a division's tips. False when this is not theirs to decide."""
     async with get_async_db() as db:
         shelf = await _load(db)
         if not shelf or len(shelf.company.chain(team_id)) != 2 or not shelf.company.leads(user_id, team_id):
             return False
-        allowed = [id for id in _others(shelf.company, team_id) if id in readers]
-        await AccessGrants.set_access_grants(
-            READERS, team_id, [{'principal_type': 'team', 'principal_id': id, 'permission': 'read'} for id in allowed], db=db
-        )
+        if reader not in _others(shelf.company, team_id):
+            return False
+        change = AccessGrants.grant_access if reads else AccessGrants.revoke_access
+        await change(READERS, team_id, 'team', reader, 'read', db=db)
     return True
 
 
@@ -252,22 +256,19 @@ async def share_tip(
             )
             if not taken.rowcount:
                 raise BlockerChanged('Draf ini sudah tidak ada.')
+        # They can also share in the chat what Wilo had kept as a draft.
+        await db.execute(delete(WiloTip).where(
+            WiloTip.author_id == user_id, WiloTip.team_id.is_(None), WiloTip.reason.is_(None), WiloTip.text == text
+        ))
         team_id = shelf.company.division(user_id)
         db.add(WiloTip(
             id=str(uuid4()), author_id=user_id, team_id=team_id, text=text, blocker_id=blocker_id,
             created_at=now, shared_at=now, checked_by=user_id if shelf.company.leads(user_id, team_id) else None,
         ))
-        await db.commit()
-
-
-async def share_drafted_blocker(user_id: str, draft_id: str, reason: Reason, text: str, audience: str) -> None:
-    """A draft that turned out to be a blocker goes to their leader, by the rules for blockers."""
-    async with get_async_db() as db:
-        draft = await db.get(WiloTip, draft_id)
-    if not draft or draft.author_id != user_id or draft.team_id is not None or draft.reason is None:
-        raise BlockerChanged('Draf ini sudah tidak ada.')
-    await share_blocker(user_id, reason, text, None, audience)
-    await drop_draft(user_id, draft_id)
+        try:
+            await db.commit()
+        except IntegrityError:
+            raise BlockerChanged('Tips untuk hambatan ini sudah kamu bagikan.') from None
 
 
 async def drop_draft(user_id: str, draft_id: str) -> bool:
@@ -279,10 +280,13 @@ async def drop_draft(user_id: str, draft_id: str) -> bool:
     return bool(dropped.rowcount)
 
 
-async def change_tip(user_id: str, tip_id: str, change: Change, seen: str, text: str = '') -> bool:
+async def change_tip(
+    user_id: str, tip_id: str, change: Change, seen: str, seen_why: str | None = None, text: str = ''
+) -> bool:
     """Say that a shared tip is right or wrong, correct it, or remove it. False when that is not theirs to do.
 
-    seen is the text this person read. When it was changed meanwhile, they have to read it again first.
+    seen is the text this person read, and seen_why what was said to be wrong with it. When either changed meanwhile,
+    they have to read it again first.
     """
     from open_webui.models.notifications import emit_changes, insert_notifications
 
@@ -300,6 +304,8 @@ async def change_tip(user_id: str, tip_id: str, change: Change, seen: str, text:
         elif change == 'right' and leads and not mine:
             values = {'wrong_by': None, 'wrong_why': None, 'checked_by': user_id}
         elif change == 'edit' and (mine or leads):
+            if text == row.text:
+                raise BlockerError('Belum ada yang diubah.')
             # Whoever wrote the words is their author, so nobody is quoted with someone else's.
             values = {
                 'text': text, 'author_id': user_id, 'shared_at': int(time()), 'wrong_by': None, 'wrong_why': None,
@@ -309,7 +315,11 @@ async def change_tip(user_id: str, tip_id: str, change: Change, seen: str, text:
             values = None
         else:
             return False
-        unchanged = [WiloTip.id == tip_id, WiloTip.text == seen] + [WiloTip.wrong_by.is_(None)] * (change == 'wrong')
+        # Only the first one who calls it wrong is heard, until it is corrected.
+        unchanged = (
+            WiloTip.id == tip_id, WiloTip.text == seen,
+            WiloTip.wrong_why.is_not_distinct_from(None if change == 'wrong' else seen_why),
+        )
         changed = await db.execute(
             delete(WiloTip).where(*unchanged) if values is None else update(WiloTip).where(*unchanged).values(**values)
         )
@@ -437,8 +447,9 @@ search: use it before you explain how something is done at the company, and when
 date of a tip you use. When a tip disagrees with V3 or an official document, follow those and say so.
 save: use it as soon as they mention a tip or a blocker, also when they did not ask. It keeps a private draft that only they
 see. Tell them in one short sentence that the draft is in Aktivitas in Wilo's chat, and carry on. Do not ask first.
-share: use it only when they ask to share a tip with their team. They see a card with the exact text and who will read it,
-and nothing is shared until they tap Bagikan there. So do not ask for confirmation yourself.
+share: use it only when they ask to share a tip with their team. Use the exact words of the draft if you saved one. They see
+a card with the text and who will read it, and nothing is shared until they tap Bagikan there. So do not ask for
+confirmation yourself.
 Write a tip so that a colleague understands it without this chat, in one to three sentences, in their language. Use only
 facts they told you. Leave out money, bank accounts, phone numbers and names of people.
 

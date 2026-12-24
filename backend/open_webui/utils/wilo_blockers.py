@@ -8,13 +8,13 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
 from open_webui.models.users import Users
-from open_webui.models.wilo import WiloBlocker, WiloItem
+from open_webui.models.wilo import WiloBlocker, WiloItem, WiloTip
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_targets import (
@@ -181,8 +181,13 @@ async def blockers_view(user_id: str) -> dict | None:
     return {'reasons': REASONS, 'audience': _audience(company, user_id, names, now), 'rows': shown}
 
 
-async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None) -> None:
-    """Save what this person just confirmed, and tell whoever reads it first. audience is what they were told."""
+async def share_blocker(
+    user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None, draft_id: str | None = None
+) -> None:
+    """Save what this person just confirmed, and tell whoever reads it first.
+
+    audience is what they were told. draft_id is what Wilo had kept for them, which ends with this.
+    """
     from open_webui.models.notifications import emit_changes, insert_notifications
 
     text = shareable(text, 'Tulis dulu apa yang macet.')
@@ -198,6 +203,14 @@ async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | 
         names = await names_of(db, {user_id, *readers})
         if audience != _audience(company, user_id, names, datetime.now(WIB)):
             raise BlockerChanged('Yang akan membacanya berubah. Periksa lagi sebelum membagikan.')
+        if draft_id is not None:
+            # Two taps can arrive together. Only one of them still finds the draft.
+            taken = await db.execute(delete(WiloTip).where(
+                WiloTip.id == draft_id, WiloTip.author_id == user_id, WiloTip.team_id.is_(None),
+                WiloTip.reason.is_not(None),
+            ))
+            if not taken.rowcount:
+                raise BlockerChanged('Draf ini sudah tidak ada.')
         db.add(row)
         try:
             await db.flush()

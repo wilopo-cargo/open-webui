@@ -21,7 +21,7 @@ def upgrade():
         sa.Column('team_id', sa.Text(), nullable=True),
         sa.Column('text', sa.Text(), nullable=False),
         sa.Column('reason', sa.Text(), nullable=True),
-        sa.Column('blocker_id', sa.Text(), nullable=True),
+        sa.Column('blocker_id', sa.Text(), nullable=True, unique=True),
         sa.Column('chat_id', sa.Text(), nullable=True),
         sa.Column('created_at', sa.BigInteger(), nullable=False),
         sa.Column('shared_at', sa.BigInteger(), nullable=True),

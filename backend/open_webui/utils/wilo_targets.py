@@ -131,13 +131,13 @@ class Company:
     def division(self, user_id: str) -> str | None:
         """The team right below the company that someone works in, or the company itself for its leaders.
 
-        None for someone in two divisions.
+        None for someone in two divisions, or in none.
         """
         roles = self.roles.get(user_id, {})
         chains = {id: self.chain(id) for id in roles}
         divisions = {chain[-2] for chain in chains.values() if len(chain) > 1}
         if company := next((id for id, chain in chains.items() if len(chain) == 1), None):
-            if not divisions or roles[company] == 'owner':
+            if roles[company] == 'owner':
                 return company
         return divisions.pop() if len(divisions) == 1 else None
 
