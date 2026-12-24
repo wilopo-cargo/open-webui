@@ -425,17 +425,14 @@ async def target_news(db, company: Company, user_id: str, since: float, today: d
     return [announcement(company, row, names.get(row.confirmed_by, 'Pimpinan tim'), today) for row in news]
 
 
-def confirm_card(header: str, question: str, yes: tuple[str, str], otherwise: str) -> dict:
+def confirm_card(header: str, question: str, *options: tuple[str, str]) -> dict:
     """A card with one question. Nothing happens unless the person taps its first button."""
     return {
         'questions': [{
             'id': 'confirm',
             'header': header,
             'question': question,
-            'options': [
-                {'label': yes[0], 'description': yes[1]},
-                {'label': 'Jangan', 'description': otherwise},
-            ],
+            'options': [{'label': label, 'description': description} for label, description in options],
             'allow_other': False,
             'recommended': False,  # The person decides. Wilo only shows what would happen.
         }],
@@ -444,12 +441,14 @@ def confirm_card(header: str, question: str, yes: tuple[str, str], otherwise: st
     }
 
 
-async def tapped(ask, card: dict) -> bool:
-    """Show the card and wait. Only a tapped button has an index, so typed text never counts as a yes."""
+async def tapped(ask, card: dict) -> str | None:
+    """Show the card and wait. The label of the tapped button, or None: typed text never counts as a tap."""
     answer = await ask({'type': 'request:user_input', 'data': card})
     answers = answer.get('answers') if isinstance(answer, dict) and answer.get('status') == 'answered' else None
     choice = (answers or {}).get('confirm')
-    return isinstance(choice, dict) and choice.get('option_index') == 0
+    index = choice.get('option_index') if isinstance(choice, dict) else None
+    labels = [option['label'] for option in card['questions'][0]['options']]
+    return labels[index] if type(index) is int and 0 <= index < len(labels) else None
 
 
 async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
@@ -484,7 +483,7 @@ async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
         f'Berlaku untuk {others} orang lain. Wilo memberi tahu mereka.' if others
         else 'Belum ada orang lain yang ikut target ini.'
     )
-    return confirm_card(f'Target tim {team}', ' '.join(parts), ('Simpan', told), 'Tidak ada yang berubah.')
+    return confirm_card(f'Target tim {team}', ' '.join(parts), ('Simpan', told), ('Jangan', 'Tidak ada yang berubah.'))
 
 
 async def _save_target(user_id: str, row: WiloTarget) -> set[str] | None:
@@ -611,7 +610,7 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
     if ask is None:
         return {'error': 'Changing a target needs the chat to be open in a browser.'}
 
-    if not await tapped(ask, card):
+    if await tapped(ask, card) != 'Simpan':
         return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
     if (told := await _save_target(user_id, row)) is None:
         return {'saved': False, 'reason': 'Something changed while the card was open. Look at the target again first.'}

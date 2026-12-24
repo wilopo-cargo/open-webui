@@ -353,12 +353,16 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
         return {'shared': False, 'error': 'Nobody above this person can read it yet. An admin has to add a leader.'}
     about = f'Permintaan: “{item["title"]}”, judulnya ikut terlihat. ' if item else ''
     # The card cuts off the text next to a button, so who will read it is part of the question.
-    if not await tapped(ask, confirm_card(
+    choice = await tapped(ask, confirm_card(
         'Bagikan hambatan',
         f'{REASONS[reason]}: “{text}” {about}{view["audience"]}',
         ('Bagikan', 'Langsung dikirim.'),
-        'Tidak ada yang dibagikan.',
-    )):
+        ('Ubah', 'Tulis apa yang perlu diubah.'),
+        ('Jangan', 'Tidak ada yang dibagikan.'),
+    ))
+    if choice == 'Ubah':
+        return {'shared': False, 'next': 'They want other words. Ask what to change, then use share again.'}
+    if choice != 'Bagikan':
         return {'shared': False, 'reason': 'They did not tap Bagikan. Nothing was shared.'}
     # The card can stay open for minutes. The request may be closed by now, or their ERP sign-in over.
     if item and not any(row['id'] == item['id'] for row in await open_requests()):

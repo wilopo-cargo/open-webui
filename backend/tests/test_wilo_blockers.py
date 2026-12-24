@@ -501,11 +501,18 @@ async def _check_tool():
             w.erp.assign(number, '101', START - DAY, title)
         await w.check()
         text = {'reason': 'waiting_team', 'text': 'Izin belum keluar, butuh surat dari Finance'}
-        no = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 1, 'label': 'Jangan'}}}
+        def tap(index, label):
+            return {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': index, 'label': label}}}
+
         typed = {'status': 'answered', 'answers': {'confirm': {'type': 'other', 'text': 'Bagikan'}}}
-        for answer in (no, typed, {'status': 'dismissed'}, {'error': 'Client disconnected'}, None):
+        # The place of the button decides, whatever label the browser sends along.
+        for answer in (
+            tap(2, 'Jangan'), tap(1, 'Bagikan'), tap(3, 'Bagikan'), tap(-3, 'Bagikan'), typed, {'status': 'dismissed'},
+            {'error': 'Client disconnected'}, None,
+        ):
             result, card = await w.call('alice', **text, request='#31', answer=answer)
             assert card and not result['shared'] and not await w.rows('alice'), answer
+            assert ('next' in result) is (answer == tap(1, 'Bagikan')), answer
         # The card holds exactly what will be shared, about which request, and who reads it.
         assert (card['header'], card['question']) == (
             'Bagikan hambatan',
@@ -514,7 +521,7 @@ async def _check_tool():
             'Dina membacanya dulu. Setelah dijawab, atau kalau belum dijawab sampai 9 Jan, pimpinan di atasnya dan semua '
             'kepala divisi juga bisa membacanya.',
         )
-        assert [option['label'] for option in card['options']] == ['Bagikan', 'Jangan']
+        assert [option['label'] for option in card['options']] == ['Bagikan', 'Ubah', 'Jangan']
 
         # Two requests match, none match, a forbidden text, an unknown reason, no browser: no card at all.
         for values, error in (
