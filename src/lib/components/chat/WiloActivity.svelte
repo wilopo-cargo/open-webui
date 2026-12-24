@@ -108,7 +108,7 @@
 		try {
 			const latest = await updateWiloActivity(token, update, AbortSignal.timeout(10000));
 			if (destroyed) return;
-			activity = latest;
+			activity = { ...activity, ...latest };
 			loadError = '';
 			if ('text' in update) text = '';
 		} catch (error) {
@@ -180,7 +180,44 @@
 				</dl>
 			</div>
 
-			<div>
+			{#if activity.requests}
+				<div class="space-y-2" data-testid="wilo-requests">
+					<h3 class="font-medium">Permintaan di V3 ({activity.requests.open.length})</h3>
+					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+						{#if activity.requests.checked_at === null}
+							Wilo belum bisa membaca V3. Sambungkan ERP di chat Wilo.
+						{:else}
+							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Permintaan yang ditutup di V3 hilang sendiri dari daftar ini.
+							Selesai minggu ini: {activity.requests.done_this_week}.
+						{/if}
+					</p>
+					{#if activity.requests.open.length}
+						<ul class="max-h-72 space-y-1 overflow-y-auto">
+							{#each activity.requests.open as item (item.id)}
+								<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
+									<div class="min-w-0 flex-1">
+										<div class="break-words" id="wilo-request-{item.id}">{item.title}</div>
+										<div class="text-xs text-base-600 dark:text-base-300">
+											{item.from ? `Dari ${item.from}, masuk` : 'Masuk'} {@render time(item.since, '')}
+										</div>
+									</div>
+									<a
+										class="{buttonClass} shrink-0"
+										href={item.url}
+										target="_blank"
+										rel="noopener noreferrer"
+										aria-describedby="wilo-request-{item.id}"
+									>Buka di V3</a>
+								</li>
+							{/each}
+						</ul>
+					{:else if activity.requests.checked_at !== null}
+						<p class="text-xs text-base-600 dark:text-base-300">Tidak ada permintaan yang belum selesai.</p>
+					{/if}
+				</div>
+			{/if}
+
+			<div class={activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}>
 				<div class="flex items-center justify-between gap-2">
 					<h3 class="font-medium">Cek tambahan siang dan sore</h3>
 					<button
@@ -201,7 +238,7 @@
 					12.00 dan 16.00 WIB. Wilo hanya memberi kabar jika ada perubahan penting.
 				</p>
 				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
-					Wilo hanya membaca cuplikan email masuk dan jadwal hari ini dari akun kerja yang terhubung.
+					Wilo hanya membaca cuplikan email masuk, jadwal hari ini, dan permintaanmu sendiri di V3 dari akun kerja yang terhubung.
 					Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
 				</p>
 			</div>

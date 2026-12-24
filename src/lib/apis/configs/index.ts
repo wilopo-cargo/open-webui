@@ -18,17 +18,33 @@ export const setInterfaceVisibility = async (
 	return (await res.json()).visibility;
 };
 
-const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
-	const res = await fetch(`${WEBUI_API_BASE_URL}/configs/wilo/brief-guidance`, {
-		method: guidance === undefined ? 'GET' : 'POST',
+const requestWiloConfig = async (token: string, path: string, body?: object) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/configs/wilo/${path}`, {
+		method: body ? 'POST' : 'GET',
 		headers: {
 			'Content-Type': 'application/json',
 			Authorization: `Bearer ${token}`
 		},
-		body: guidance === undefined ? undefined : JSON.stringify({ guidance })
+		body: body && JSON.stringify(body)
 	});
-	if (!res.ok) throw new Error('Wilo Morning Brief guidance request failed.');
-	const result = await res.json();
+	if (!res.ok) throw new Error('Wilo settings request failed.');
+	return res.json();
+};
+
+export type WiloRequestsMode = 'off' | 'shadow' | 'on';
+
+export const getWiloRequestsMode = async (token: string): Promise<WiloRequestsMode> =>
+	(await requestWiloConfig(token, 'requests')).mode;
+
+export const setWiloRequestsMode = async (token: string, mode: WiloRequestsMode) =>
+	(await requestWiloConfig(token, 'requests', { mode })).mode as WiloRequestsMode;
+
+const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
+	const result = await requestWiloConfig(
+		token,
+		'brief-guidance',
+		guidance === undefined ? undefined : { guidance }
+	);
 	if (typeof result?.guidance !== 'string') {
 		throw new Error('Invalid Wilo Morning Brief guidance response.');
 	}

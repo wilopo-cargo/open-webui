@@ -35,7 +35,14 @@
 	import { getTools } from '$lib/apis/tools';
 	import { getSkills } from '$lib/apis/skills';
 	import { getFunctions } from '$lib/apis/functions';
-	import { getModelsDefaults, getWiloBriefGuidance, setWiloBriefGuidance } from '$lib/apis/configs';
+	import {
+		getModelsDefaults,
+		getWiloBriefGuidance,
+		getWiloRequestsMode,
+		setWiloBriefGuidance,
+		setWiloRequestsMode,
+		type WiloRequestsMode
+	} from '$lib/apis/configs';
 	import { getLanguages } from '$lib/i18n';
 	import {
 		getBaseModelTags,
@@ -49,6 +56,7 @@
 
 	import AdvancedParams from '$lib/components/chat/Settings/Advanced/AdvancedParams.svelte';
 	import ReasoningEffortSelect from '$lib/components/common/ReasoningEffortSelect.svelte';
+	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 	import ModelControls from '$lib/components/admin/Settings/Models/ModelControls.svelte';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import Tags from '$lib/components/common/Tags.svelte';
@@ -198,6 +206,35 @@
 			wiloBriefGuidanceStatus = 'ready';
 		} catch {
 			wiloBriefGuidanceStatus = 'load-error';
+		}
+	};
+
+	let savedWiloRequests: WiloRequestsMode | null = null;
+	let wiloRequests: WiloRequestsMode = 'off';
+	let wiloRequestsStatus: 'idle' | 'busy' | 'ready' | 'load-error' | 'save-error' | 'saved' = 'idle';
+
+	$: if (showWiloBriefGuidance && wiloRequestsStatus === 'idle') {
+		void loadWiloRequests();
+	}
+
+	const loadWiloRequests = async () => {
+		wiloRequestsStatus = 'busy';
+		try {
+			savedWiloRequests = wiloRequests = await getWiloRequestsMode(localStorage.token);
+			wiloRequestsStatus = 'ready';
+		} catch {
+			wiloRequestsStatus = 'load-error';
+		}
+	};
+
+	const saveWiloRequests = async () => {
+		wiloRequestsStatus = 'busy';
+		try {
+			savedWiloRequests = wiloRequests = await setWiloRequestsMode(localStorage.token, wiloRequests);
+			wiloRequestsStatus = 'saved';
+		} catch {
+			wiloRequests = savedWiloRequests ?? 'off';
+			wiloRequestsStatus = 'save-error';
 		}
 	};
 
@@ -1851,6 +1888,57 @@
 														? $i18n.t('Saving guidance...')
 														: ''}
 											</p>
+										</div>
+									{/if}
+								</div>
+								<div class="my-4 space-y-2 px-1">
+									<label
+										for={`${formId}-wilo-requests`}
+										class="block text-xs font-medium text-base-900 dark:text-base-100"
+									>
+										{$i18n.t('V3 requests')}
+									</label>
+									<p
+										id={`${formId}-wilo-requests-description`}
+										class="text-xs text-base-600 dark:text-base-400"
+									>
+										{$i18n.t(
+											"Every 30 minutes in working hours, Wilo reads each employee's own requests from V3. Test saves them without showing them to anyone."
+										)}
+									</p>
+									{#if wiloRequestsStatus === 'load-error'}
+										<p class="text-xs text-red-600 dark:text-red-400" role="alert">
+											{$i18n.t('Could not load this setting.')}
+										</p>
+										<button
+											type="button"
+											class="rounded-md px-2 py-1 text-xs text-base-600 hover:text-base-900 dark:text-base-400 dark:hover:text-base-100"
+											on:click={loadWiloRequests}
+										>
+											{$i18n.t('Retry')}
+										</button>
+									{:else}
+										<div class="flex flex-wrap items-center gap-2">
+											<SettingsSelect
+												id={`${formId}-wilo-requests`}
+												aria-describedby={`${formId}-wilo-requests-description`}
+												bind:value={wiloRequests}
+												disabled={wiloRequestsStatus === 'busy' || savedWiloRequests === null}
+												on:change={saveWiloRequests}
+											>
+												<option value="off">{$i18n.t('Off')}</option>
+												<option value="shadow">{$i18n.t('Test')}</option>
+												<option value="on">{$i18n.t('On')}</option>
+											</SettingsSelect>
+											{#if wiloRequestsStatus === 'save-error'}
+												<p class="text-xs text-red-600 dark:text-red-400" role="alert">
+													{$i18n.t('Could not save this setting. Try again.')}
+												</p>
+											{:else}
+												<p class="text-xs text-base-600 dark:text-base-400" role="status">
+													{wiloRequestsStatus === 'saved' ? $i18n.t('Saved.') : ''}
+												</p>
+											{/if}
 										</div>
 									{/if}
 								</div>

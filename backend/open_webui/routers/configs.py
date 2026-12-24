@@ -58,6 +58,7 @@ from open_webui.utils.wilo_summary import (
     DEFAULT_BRIEF_GUIDANCE,
     get_brief_guidance,
 )
+from open_webui.utils.wilo_work import REQUESTS_KEY, RequestsMode, requests_mode
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -227,6 +228,29 @@ async def set_wilo_brief_guidance(
         data={'keys': [BRIEF_GUIDANCE_KEY]},
     )
     return WiloBriefGuidanceForm(guidance=form_data.guidance or DEFAULT_BRIEF_GUIDANCE)
+
+
+class WiloRequestsForm(BaseModel):
+    mode: RequestsMode
+
+
+@router.get('/wilo/requests', response_model=WiloRequestsForm)
+async def get_wilo_requests(user=Depends(get_admin_user)):
+    return WiloRequestsForm(mode=await requests_mode())
+
+
+@router.post('/wilo/requests', response_model=WiloRequestsForm)
+async def set_wilo_requests(request: Request, form_data: WiloRequestsForm, user=Depends(get_admin_user)):
+    await Config.upsert({REQUESTS_KEY: form_data.mode})
+    await publish_event(
+        request,
+        EVENTS.CONFIG_UPDATED,
+        actor=user,
+        subject_id='wilo',
+        subject_type='config',
+        data={'keys': [REQUESTS_KEY]},
+    )
+    return form_data
 
 
 # Connections Config
