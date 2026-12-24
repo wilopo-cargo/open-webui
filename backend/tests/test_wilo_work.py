@@ -112,7 +112,8 @@ class Erp:
         return {
             'id': str(number), 'code': f'T-{number}', 'name': task['name'], 'status': status, 'priority': None,
             'created_at': task['assigned_at'].isoformat(), 'due_at': None, 'creator_name': task['creator_name'],
-            'assignee_name': task['owner'], 'kind': task['kind'], 'assigned_to_me': task['owner'] == employee,
+            'assignee_name': {'101': 'Alice', '102': 'Bob'}.get(task['owner'], ''), 'kind': task['kind'],
+            'assigned_to_me': task['owner'] == employee,
             'assigned_at': task['assigned_at'].isoformat(),
             'resolved_at': task['resolved_at'] and task['resolved_at'].isoformat(),
         }
@@ -324,13 +325,13 @@ async def _check_setting():
         # The test mode saves the list and shows it to nobody. Carol never started Wilo, so nothing reads for her.
         await w.mode('shadow')
         assert await w.check() == {'alice', 'bob'}
-        assert await w.statuses() == {'2': 'open', '3': 'open', '4': 'done'}
+        assert await w.statuses() == {'2': 'open', '3': 'open', '4': 'done', 'v3_made:6': 'open'}
         assert set(await w.items('bob')) == {'5', '6'} and await w.employee('carol') is None
         assert await w.activity() is None and await w.line() is None
 
         await w.mode('on')
         shown = await w.activity()
-        assert [(item['title'], item['from'], item['url']) for item in shown['open']] == [
+        assert [(item['title'], item['person'], item['url']) for item in shown['open']] == [
             ('Revisi invoice ukur ulang JKT', 'Sari', 'https://work.wilopocargo.com/task/2/detail'),
             ('Klaim barang hilang', 'Budi', 'https://work.wilopocargo.com/task/3/detail'),
         ]
@@ -392,6 +393,50 @@ async def _check_changes():
             w.erp.assign(number, '101', w.clock.now - timedelta(minutes=number))
         await w.check(w.clock.now + NEXT)
         assert len(await w.titles()) == 5
+
+
+async def _check_made():
+    """Requests an employee gave to someone else: who has them, how long, and when they are finished."""
+    async with World() as w:
+        w.erp.assign(1, '102', START - 2 * DAY, 'Ubah marking 102/WC-CONTOH', maker='101')
+        w.erp.assign(2, None, START - DAY, 'Belum dibagi', maker='101')
+        w.erp.assign(3, '102', START - 8 * DAY, 'Terlalu lama', maker='101')
+        w.erp.assign(4, '101', START - DAY, 'Untuk diri sendiri', maker='101')
+        w.erp.assign(5, '102', START - 3 * DAY, 'Revisi invoice', maker='101')
+        w.erp.close(5, START - HOUR)
+        w.erp.assign(6, '102', START - 6 * DAY, 'Selesai lebih dulu', maker='101')
+        w.erp.close(6, START - 2 * DAY)
+        await w.check()
+        shown = await w.activity()
+        assert [item['title'] for item in shown['open']] == ['Untuk diri sendiri'] and shown['done_this_week'] == 0
+        assert [(item['title'], item['person'], item['done_at'] is None) for item in shown['made']] == [
+            ('Ubah marking 102/WC-CONTOH', 'Bob', True), ('Belum dibagi', '', True),
+            ('Revisi invoice', 'Bob', False), ('Selesai lebih dulu', 'Bob', False),
+        ]
+        assert shown['made'][0]['url'] == 'https://work.wilopocargo.com/task/1/detail'
+        # Bob received them, so they are his work and not in his own list of requests.
+        assert [item['title'] for item in (await w.activity('bob'))['made']] == []
+
+        # The brief says what was finished since the brief before, then what still waits.
+        assert (await w.line()).split('\n\n')[1].split('\n') == [
+            'Dari permintaan yang kamu buat di V3, 1 baru selesai dan 2 belum selesai:',
+            '- [Revisi invoice](https://work.wilopocargo.com/task/5/detail), sudah selesai',
+            '- [Ubah marking 102/WC-CONTOH](https://work.wilopocargo.com/task/1/detail), di Bob, sudah 2 hari',
+            '- [Belum dibagi](https://work.wilopocargo.com/task/2/detail), belum ada penerima, sejak kemarin',
+        ]
+        w.erp.close(4, START)
+        w.erp.close(2, datetime(2027, 1, 9, 8, 0, tzinfo=WIB))
+        await w.check(datetime(2027, 1, 11, 7, 0, tzinfo=WIB))
+        w.clock.set(datetime(2027, 1, 11, 7, 30, tzinfo=WIB))
+        assert (await w.line()).split('\n')[:2] == [  # Finished on Saturday, after that day's brief.
+            'Dari permintaan yang kamu buat di V3, 1 baru selesai dan 1 belum selesai:',
+            '- [Belum dibagi](https://work.wilopocargo.com/task/2/detail), sudah selesai',
+        ]
+        # Taking a request back makes it their own work. Finished ones leave the list after a week.
+        w.erp.tasks['1'].update(owner='101', assigned_at=w.clock.now, updated_at=w.clock.now)
+        await w.check(datetime(2027, 1, 18, 9, 0, tzinfo=WIB))
+        shown = await w.activity()
+        assert [item['title'] for item in shown['open']] == ['Ubah marking 102/WC-CONTOH'] and shown['made'] == []
 
 
 async def _check_bad_answers():
@@ -788,7 +833,7 @@ async def _check():
     from open_webui.internal.db import async_engine
 
     for check in (
-        _check_setting, _check_changes, _check_bad_answers, _check_access, _check_absence, _check_schedule,
+        _check_setting, _check_changes, _check_made, _check_bad_answers, _check_access, _check_absence, _check_schedule,
         _check_accounts, _check_brief,
     ):
         await check()

@@ -22,11 +22,11 @@ class WiloItem(Base):
 
     id = Column(Text, primary_key=True)
     user_id = Column(Text, nullable=False)
-    source_key = Column(Text, nullable=False)  # For example v3_task:29124.
+    source_key = Column(Text, nullable=False)  # v3_task:29124 was given to them. v3_made:29124 is one they gave away.
     title = Column(Text, nullable=False)
-    data = Column(JSON, nullable=False)  # Who asked, and V3's kind of task.
+    data = Column(JSON, nullable=False)  # Who asked or who has it, and V3's kind of task.
     status = Column(Text, nullable=False)  # open, done or removed
-    started_at = Column(BigInteger, nullable=False)  # When V3 assigned it.
+    started_at = Column(BigInteger, nullable=False)  # When V3 assigned it, or when they made it.
     done_at = Column(BigInteger, nullable=True)  # When V3 closed it.
     first_seen_at = Column(BigInteger, nullable=False)
     last_seen_at = Column(BigInteger, nullable=False)

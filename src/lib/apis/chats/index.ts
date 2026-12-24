@@ -72,7 +72,14 @@ export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect'
 export type WiloBrief = 'new' | 'enabled' | 'paused';
 type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };
 export type WiloFollowUp = { id: string; text: string; done: boolean };
-export type WiloRequest = { id: string; title: string; from: string; since: number; url: string };
+export type WiloRequest = {
+	id: string;
+	title: string;
+	person: string;
+	since: number;
+	done_at: number | null;
+	url: string;
+};
 export type WiloActivity = {
 	requests: {
 		signed_in: boolean;
@@ -80,6 +87,7 @@ export type WiloActivity = {
 		since: number | null;
 		open: WiloRequest[];
 		done_this_week: number;
+		made: WiloRequest[];
 	} | null;
 	daytime: boolean;
 	items: WiloFollowUp[];

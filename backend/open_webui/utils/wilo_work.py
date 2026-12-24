@@ -44,7 +44,9 @@ class _Task(BaseModel):
     status: Literal['created', 'resolved']
     kind: str
     creator_name: str
+    assignee_name: str
     assigned_to_me: bool
+    created_at: AwareDatetime | None
     assigned_at: AwareDatetime | None
     resolved_at: AwareDatetime | None
 
@@ -297,22 +299,25 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         saved = {item.source_key: item for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id))}
         seen = set()
         for task in tasks:
-            if not task.assigned_to_me or task.assigned_at is None:
-                continue
-            if (assigned_at := int(task.assigned_at.timestamp())) < started_at:
+            # A request they gave to someone else waits from the moment they made it.
+            source, person, since = (
+                ('v3_task', task.creator_name, task.assigned_at) if task.assigned_to_me
+                else ('v3_made', task.assignee_name, task.created_at)
+            )
+            if since is None or since.timestamp() < started_at:
                 continue
             done_at = int(task.resolved_at.timestamp()) if task.resolved_at else now
             if task.status == 'resolved' and done_at < now - KEEP_CLOSED_SECONDS:
                 continue
-            key = f'v3_task:{task.id}'
+            key = f'{source}:{task.id}'
             seen.add(key)
             if key not in saved:
                 saved[key] = WiloItem(id=str(uuid4()), user_id=user_id, source_key=key, first_seen_at=now)
                 db.add(saved[key])
             item = saved[key]
             item.title = ' '.join(task.name.split()) or 'Permintaan tanpa judul'
-            item.data = {'from': ' '.join(task.creator_name.split()), 'kind': task.kind}
-            item.started_at = assigned_at
+            item.data = {'person': ' '.join(person.split()), 'kind': task.kind}
+            item.started_at = int(since.timestamp())
             item.last_seen_at = now
             item.status, item.done_at = ('done', done_at) if task.status == 'resolved' else ('open', None)
         for key, item in saved.items():
@@ -325,19 +330,30 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         await db.commit()
 
 
+def _row(item: WiloItem) -> dict:
+    return {
+        'id': item.id,
+        'title': item.title,
+        'person': item.data['person'],
+        'since': item.started_at,
+        'done_at': item.done_at,
+        'url': _TASK_URL.format(item.source_key.partition(':')[2]),
+    }
+
+
 async def requests_view(user, model) -> dict | None:
-    """The employee's own list. None while it is off or in test, or when they are not offered ERP."""
+    """What the employee received and made. None while it is off or in test, or when they are not offered ERP."""
     if await requests_mode() != 'on' or (signed_in := await _erp_sign_in(user, model)) is None:
         return None
-    today = datetime.now(WIB).replace(hour=0, minute=0, second=0, microsecond=0)
-    monday = int((today - timedelta(days=today.weekday())).timestamp())
+    now = datetime.now(WIB)
+    monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     async with get_async_db() as db:
         employee = await db.get(WiloEmployee, user.id)
         # After ERP refused, the saved titles are no longer theirs to see.
         checked_at = employee.checked_at if employee and employee.refused_at is None else None
         view = {
             'signed_in': signed_in, 'checked_at': checked_at, 'since': employee.started_at if employee else None,
-            'open': [], 'done_this_week': 0,
+            'open': [], 'done_this_week': 0, 'made': [],
         }
         if not signed_in or checked_at is None:
             return view
@@ -346,26 +362,36 @@ async def requests_view(user, model) -> dict | None:
                 select(WiloItem)
                 .where(
                     WiloItem.user_id == user.id,
-                    or_(WiloItem.status == 'open', (WiloItem.status == 'done') & (WiloItem.done_at >= monday)),
+                    or_(
+                        WiloItem.status == 'open',
+                        (WiloItem.status == 'done') & (WiloItem.done_at >= int(now.timestamp()) - 7 * 86400),
+                    ),
                 )
                 .order_by(WiloItem.started_at, WiloItem.source_key)
             )
         )
+    received = [item for item in items if item.source_key.startswith('v3_task:')]
+    made = [item for item in items if item.source_key.startswith('v3_made:')]
+    # What is still waiting, oldest first. Then what was finished in the last seven days, newest first.
+    made.sort(key=lambda item: (item.status == 'done', -(item.done_at or 0)))
     return {
         **view,
-        'open': [
-            {
-                'id': item.id,
-                'title': item.title,
-                'from': item.data['from'],
-                'since': item.started_at,
-                'url': _TASK_URL.format(item.source_key.removeprefix('v3_task:')),
-            }
-            for item in items
-            if item.status == 'open'
-        ],
-        'done_this_week': sum(item.status == 'done' for item in items),
+        'open': [_row(item) for item in received if item.status == 'open'],
+        'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
+        'made': [_row(item) for item in made],
     }
+
+
+def _brief_list(heading: str, rows: list[tuple[dict, str]]) -> str:
+    """A heading and up to five requests, each with a short note."""
+    lines = [heading]
+    for item, note in rows[:_BRIEF_LINES]:
+        # The chat reads [102] as a citation, not as a link.
+        title = item['title'] if any(map(str.isalpha, item['title'])) else f'Permintaan {item["title"]}'
+        lines.append(f'- [{literal_text(title)}]({item["url"]}), {note}')
+    if len(rows) > _BRIEF_LINES:
+        lines.append(f'- {len(rows) - _BRIEF_LINES} lainnya di Aktivitas')
+    return '\n'.join(lines)
 
 
 async def brief_requests(user, model, now: datetime) -> str | None:
@@ -383,18 +409,32 @@ async def brief_requests(user, model, now: datetime) -> str | None:
         if now.weekday() == 6 or not 7.5 <= now.hour + now.minute / 60 < 18:
             return None
         return 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
-    if not (opened := view['open']):
-        return None
-    since = datetime.fromtimestamp(view['since'], WIB)
-    since = f'{since.day} {_MONTHS[since.month - 1]}{"" if since.year == now.year else f" {since.year}"}'
-    lines = [f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3:']
-    for item in opened[:_BRIEF_LINES]:
+
+    def note(item, person: str) -> str:
         days = (now.date() - datetime.fromtimestamp(item['since'], WIB).date()).days
-        age = 'masuk hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
-        sender = item['from'] and f', dari {literal_text(item["from"])}'
-        # The chat reads [102] as a citation, not as a link.
-        title = item['title'] if any(map(str.isalpha, item['title'])) else f'Permintaan {item["title"]}'
-        lines.append(f'- [{literal_text(title)}]({item["url"]}){sender}, {age}')
-    if len(opened) > _BRIEF_LINES:
-        lines.append(f'- {len(opened) - _BRIEF_LINES} lainnya di Aktivitas')
-    return '\n'.join(lines)
+        age = 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
+        return f'{person}, {age}' if person else age
+
+    parts = []
+    if opened := view['open']:
+        since = datetime.fromtimestamp(view['since'], WIB)
+        since = f'{since.day} {_MONTHS[since.month - 1]}{"" if since.year == now.year else f" {since.year}"}'
+        parts.append(_brief_list(
+            f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3:',
+            [(item, note(item, item['person'] and f'dari {literal_text(item["person"])}')) for item in opened],
+        ))
+    # Closed since the check before the previous brief. There is none on Sunday.
+    previous = (now - timedelta(days=2 if now.weekday() == 0 else 1)).replace(hour=7, minute=0, second=0)
+    waiting = [item for item in view['made'] if not item['done_at']]
+    finished = [item for item in view['made'] if item['done_at'] and item['done_at'] >= previous.timestamp()]
+    if waiting or finished:
+        counts = [f'{len(finished)} baru selesai'] * bool(finished) + [f'{len(waiting)} belum selesai'] * bool(waiting)
+        parts.append(_brief_list(
+            f'Dari permintaan yang kamu buat di V3, {" dan ".join(counts)}:',
+            [(item, 'sudah selesai') for item in finished]
+            + [
+                (item, note(item, f'di {literal_text(item["person"])}' if item['person'] else 'belum ada penerima'))
+                for item in waiting
+            ],
+        ))
+    return '\n\n'.join(parts) or None
