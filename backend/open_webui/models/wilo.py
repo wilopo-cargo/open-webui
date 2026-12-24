@@ -89,7 +89,7 @@ class WiloTip(Base):
     team_id = Column(Text, nullable=True)  # The division that reads it, from the tap on Bagikan on.
     text = Column(Text, nullable=False)
     reason = Column(Text, nullable=True)  # Only for a draft that is no tip but a blocker: why they are stuck.
-    blocker_id = Column(Text, nullable=True)  # The blocker it solved.
+    blocker_id = Column(Text, nullable=True, unique=True)  # The blocker it solved.
     chat_id = Column(Text, nullable=True)  # Where Wilo heard it. Emptied when it is shared.
     created_at = Column(BigInteger, nullable=False)
     shared_at = Column(BigInteger, nullable=True)

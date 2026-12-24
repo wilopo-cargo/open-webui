@@ -1128,8 +1128,8 @@ async def get_builtin_tools(
     from open_webui.utils.wilo_tips import MEMORY_RULE, offers_tips, team_tips
 
     background = getattr(request.state, 'internal', False) is True or getattr(request.state, 'subagent', False) is True
-    tips = is_saved_chat_id(metadata.get('chat_id')) and not background and await offers_tips(user.get('id', ''))
-    if tips:
+    tips = await offers_tips(user.get('id', ''))
+    if tips and is_saved_chat_id(metadata.get('chat_id')) and not background:
         builtin_functions.append(team_tips)
 
     if background:

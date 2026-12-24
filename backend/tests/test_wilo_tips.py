@@ -59,9 +59,10 @@ class Library(Floor):
         audience = about.pop('audience', None) or (await self.view(user))['audience'] or ''
         return await self.request('POST', '/chats/wilo/tips', user, json={'text': text, 'audience': audience, **about})
 
-    async def change(self, user, text, change, new='', seen=None):
+    async def change(self, user, text, change, new='', seen=None, why=None):
+        """Change a tip as the dialog does. seen and why are what an old dialog still shows."""
         id = (await self.stored())[text].id
-        body = {'change': change, 'seen': text if seen is None else seen, 'text': new}
+        body = {'change': change, 'seen': text if seen is None else seen, 'seen_why': why, 'text': new}
         return await self.request('POST', f'/chats/wilo/tips/{id}', user, json=body)
 
     async def stored(self):
@@ -89,14 +90,14 @@ class Library(Floor):
         return json.loads(result), cards[0] if cards else None
 
     async def chat(self, user, *messages, id=None, quiet=20, meta=None):
-        """A saved chat of (minutes ago, role, text), last touched quiet minutes ago."""
+        """A saved chat of (minutes ago, role, text, and whatever else a message holds), last touched quiet minutes ago."""
         from open_webui.models.chats import Chat
 
         history = {}
-        for number, (ago, role, text) in enumerate(messages):
+        for number, (ago, role, text, *more) in enumerate(messages):
             history[f'm{number}'] = {
                 'id': f'm{number}', 'parentId': f'm{number - 1}' if number else None, 'role': role, 'content': text,
-                'timestamp': int((self.clock.now - ago * MINUTE).timestamp()),
+                'timestamp': int((self.clock.now - ago * MINUTE).timestamp()), **(more[0] if more else {}),
             }
         values = {
             'chat': {'history': {'messages': history, 'currentId': f'm{len(messages) - 1}'}},
@@ -208,6 +209,10 @@ async def _check_readers():
         assert (await w.view('eka'))['audience'] == 'Semua orang di Contoh Group bisa membacanya.'
         assert (await w.tip('eka', 'Libur bersama dicatat di V3')).status_code == 200
         assert await w.readers_of('Libur bersama dicatat di V3') == set(EVERYONE) - {'admin'}
+        # Someone who is in the company team only, without leading it, has no division to share with.
+        await w.join('co', 'admin')
+        assert (await w.view('admin'))['audience'] is None and await w.readers_of('Libur bersama dicatat di V3') == set(EVERYONE)
+        await w.leave('admin', 'co')
         # Also while they lead a division themselves.
         await w.join('fin', 'eka', 'owner')
         assert (await w.view('eka'))['audience'] == 'Semua orang di Contoh Group bisa membacanya.'
@@ -217,8 +222,8 @@ async def _check_readers():
         assert (await w.tip('admin', 'Halo')).status_code == 404 and await w.tips.known_tips('admin', TIP) == []
 
         # The leader of Finance lets Import Ops read its tips. Only leaders of that division can.
-        async def allow(user, team_id, *readers):
-            body = {'team_id': team_id, 'readers': readers}
+        async def allow(user, team_id, reader, reads=True):
+            body = {'team_id': team_id, 'reader': reader, 'reads': reads}
             return (await w.request('POST', '/chats/wilo/tips/readers', user, json=body)).status_code
 
         old = (await w.view('carol'))['audience']
@@ -228,7 +233,9 @@ async def _check_readers():
         for user in ('carol', 'alice', 'dina', 'fitri', 'admin'):
             assert await allow(user, 'fin', 'imp') == 404, user
         assert await allow('gita', 'co', 'imp') == await allow('gita', 'club', 'imp') == await allow('fitri', 'imp', 'fin') == 404
-        assert await allow('gita', 'fin', 'imp', 'fin', 'co', 'club', 'nope') == 200
+        for reader in ('fin', 'co', 'club', 'nope'):
+            assert await allow('gita', 'fin', reader) == 404, reader
+        assert await allow('gita', 'fin', 'imp') == await allow('gita', 'fin', 'imp') == 200
         [finance] = (await w.view('gita'))['open_to']
         assert [team['name'] for team in finance['teams'] if team['reads']] == ['Import Ops']
         assert [team['id'] for team in finance['teams']] == ['ops', 'imp']
@@ -239,7 +246,10 @@ async def _check_readers():
         # Carol's open dialog named fewer readers than there are now.
         assert refused(await w.tip('carol', 'Baru', audience=old), 'Yang akan membacanya berubah', 409)
         assert (await w.view('carol'))['audience'].startswith('Semua orang di Finance dan Import Ops, serta semua')
-        assert await allow('gita', 'fin') == 200
+        # Eka's dialog still shows Import Ops as a reader. What she taps changes one team and leaves the rest as it is now.
+        assert await allow('gita', 'fin', 'imp', False) == await allow('eka', 'fin', 'ops') == 200
+        assert (await w.view('carol'))['audience'].startswith('Semua orang di Finance dan Operations, serta semua')
+        assert await allow('gita', 'fin', 'ops', False) == 200
         assert await w.readers_of('Faktur pajak dicek dulu') == {'carol'} | HEADS
 
         # Alice moves to Finance. She loses the old division at once, and her tip stays there.
@@ -297,9 +307,21 @@ async def _check_corrections():
         assert (await w.ask('carol'))[0] == (await w.ask('bob'))[0] == {'tips': []}
         assert await w.tips.known_tips('bob', TIP) == []
         assert refused(await w.change('gita', TIP, 'wrong', 'Setuju'), 'baru saja berubah', 409)
+        why = 'Gudang tidak pegang fotonya'
+        assert refused(await w.change('gita', TIP, 'wrong', 'Setuju', why=why), 'baru saja berubah', 409)
+        # Dina's screen is from before Bob's objection, so she cannot approve or correct what she did not read.
+        for change in ('right', 'edit'):
+            assert refused(await w.change('dina', TIP, change, 'Kata lain'), 'baru saja berubah', 409), change
+        # Saving the same words again does not take the objection away.
+        assert refused(await w.change('alice', TIP, 'edit', f' {TIP} ', why=why), 'Belum ada yang diubah')
+        assert (await w.seen('bob'))[TIP]['wrong_why'] == why
+        # Someone who read the objection can still say that the tip is right.
+        assert (await w.change('fitri', TIP, 'right', why=why)).status_code == 200
+        assert (await w.seen('bob'))[TIP]['checked_by'] == 'Fitri'
+        assert (await w.change('bob', TIP, 'wrong', why)).status_code == 200
 
         # Alice corrects her own tip, so it needs a new check. An old screen cannot approve words nobody saw there.
-        assert (await w.change('alice', TIP, 'edit', 'Minta foto ke gudang Guangzhou')).status_code == 200
+        assert (await w.change('alice', TIP, 'edit', 'Minta foto ke gudang Guangzhou', why=why)).status_code == 200
         row = (await w.seen('bob'))['Minta foto ke gudang Guangzhou']
         assert (row['author'], row['wrong_by'], row['checked_by']) == ('alice', None, None)
         assert refused(await w.change('dina', 'Minta foto ke gudang Guangzhou', 'right', seen=TIP), 'baru saja berubah', 409)
@@ -318,6 +340,25 @@ async def _check_corrections():
             w.change('bob', TIP, 'wrong', 'Salah'), w.change('gita', TIP, 'wrong', 'Salah juga'),
         )
         assert sorted(answer.status_code for answer in answers) == [200, 409]
+
+    async with Library() as w:
+        # The list holds the newest, and they can find every older one.
+        from open_webui.models.wilo import WiloTip
+
+        async with w.db() as db:
+            db.add_all(
+                WiloTip(id=f't{number}', author_id='alice', team_id='ops', text=f'Vendor nomor {number} tutup Sabtu',
+                        created_at=number, shared_at=number) for number in range(120)
+            )
+            await db.commit()
+        view = await w.view('dina')
+        assert (view['total'], len(view['tips']), view['tips'][0]['text']) == (120, 100, 'Vendor nomor 119 tutup Sabtu')
+        response = await w.request('GET', '/chats/wilo/tips?find=TUTUP%20nomor%203%20', 'dina')
+        assert response.headers['cache-control'] == 'no-store' and response.json()['total'] == 120
+        assert 'Vendor nomor 3 tutup Sabtu' in {row['text'] for row in response.json()['tips']}
+        assert (await w.request('GET', '/chats/wilo/tips?find=gudang', 'dina')).json()['tips'] == []
+        assert (await w.request('GET', '/chats/wilo/tips?find=vendor', 'carol')).json()['tips'] == []
+        assert (await w.request('GET', '/chats/wilo/tips', 'admin')).status_code == 404
 
 
 async def _check_drafts():
@@ -363,6 +404,36 @@ async def _check_drafts():
         assert (await w.request('POST', '/chats/wilo/tips', 'alice', json=body)).status_code == 200
         assert await w.readers('Izin impor belum keluar') == {'alice', 'dina'}
         assert (await w.view('alice'))['drafts'] == [] and 'Izin impor belum keluar' not in await w.stored()
+        # Two taps on that one arrive together too. Her leader hears about it once.
+        assert await w.ask('alice', 'save', 'V3 lambat', blocked_by='system') == ({'done': True}, None)
+        [draft] = (await w.view('alice'))['drafts']
+        heard = len(await w.inbox('dina'))
+        body = {'text': 'V3 lambat', 'audience': audience, 'draft_id': draft['id'], 'reason': 'system'}
+        answers = await asyncio.gather(*(w.request('POST', '/chats/wilo/tips', 'alice', json=body) for _ in range(2)))
+        assert sorted(answer.status_code for answer in answers) == [200, 409]
+        assert len(await w.inbox('dina')) == heard + 1 and (await w.view('alice'))['drafts'] == []
+        # A share that is refused leaves the draft where it was.
+        assert await w.ask('alice', 'save', 'Gudang tutup', blocked_by='other') == ({'done': True}, None)
+        [draft] = (await w.view('alice'))['drafts']
+        body = {**body, 'text': 'Kurang Rp 500.000', 'draft_id': draft['id']}
+        assert refused(await w.request('POST', '/chats/wilo/tips', 'alice', json=body), 'Jangan tulis nominal')
+        body = {**body, 'text': 'Gudang tutup', 'audience': 'Orang lain'}
+        assert refused(await w.request('POST', '/chats/wilo/tips', 'alice', json=body), 'membacanya berubah', 409)
+        assert (await w.change('alice', 'Gudang tutup', 'remove')).status_code == 200
+
+        # Shared in the chat after Wilo had kept it: the draft goes. Someone else's draft with the same words stays.
+        for user in ('alice', 'bob'):
+            assert (await w.ask(user, 'save', 'Nomor kontainer ada di SPB'))[0] == {'done': True}
+        assert (await w.ask('alice', 'share', 'Nomor kontainer ada di SPB'))[0]['done'] is True
+        assert (await w.view('alice'))['drafts'] == [] and len((await w.view('bob'))['drafts']) == 1
+        for user in ('bob', 'alice'):
+            assert (await w.change(user, 'Nomor kontainer ada di SPB', 'remove')).status_code in (200, 404)
+        async with w.db() as db:
+            from open_webui.models.wilo import WiloTip
+            from sqlalchemy import delete
+
+            await db.execute(delete(WiloTip).where(WiloTip.text == 'Nomor kontainer ada di SPB'))
+            await db.commit()
 
         # They throw one away, and a forgotten one goes after 30 days.
         assert await w.ask('alice', 'save', 'Dibuang') == ({'done': True}, None)
@@ -412,8 +483,11 @@ async def _check_solutions():
         id = saved['Pelanggan belum mengirim foto barangnya'].id
         for user, other in (('bob', id), ('alice', saved['Tidak jadi'].id), ('alice', saved['Tunggu Finance'].id)):
             assert refused(await w.tip(user, blocker_id=other), 'sudah kamu bagikan', 409)
-        assert (await w.tip('alice', blocker_id=id)).status_code == 200
-        assert (await w.view('alice'))['solved'] == []
+        answers = await asyncio.gather(w.tip('alice', blocker_id=id), w.tip('alice', 'Dari tab lain', blocker_id=id))
+        assert sorted(answer.status_code for answer in answers) == [200, 409]
+        if TIP not in await w.stored():  # Either tab can be first. The rest of this check is about this text.
+            assert (await w.change('alice', 'Dari tab lain', 'edit', TIP)).status_code == 200
+        assert len(await w.stored()) == 1 and (await w.view('alice'))['solved'] == []
         assert refused(await w.tip('alice', 'Lagi', blocker_id=id), 'sudah kamu bagikan', 409)
         # Dina hears about the new tip in her brief, and not again after she checked it.
         assert await w.tips.brief_tips('dina', w.clock.now, {}) == (
@@ -467,6 +541,8 @@ async def _check_tool():
         await w.with_memory()
         found = await w.offered('update_memory', 'alice', 'an-ordinary-chat', memory=True)
         assert 'team_tips' in found['spec']['description'] and '"context"' not in found['spec']['description']
+        # The same rule in a chat that is not saved, because the memory refuses work facts there too.
+        assert '"context"' not in (await w.offered('update_memory', 'alice', 'local:temporary', memory=True))['spec']['description']
         assert '"context"' in (await w.offered('update_memory', 'admin', 'an-ordinary-chat', memory=True))['spec']['description']
         tool = await w.offered('team_tips', 'alice', 'an-ordinary-chat')
         assert set(tool['spec']['parameters']['properties']) == {'method', 'text', 'blocked_by'}
@@ -494,7 +570,7 @@ async def _check_tool():
 
         # Finance opens its tips to more people while Carol's card is open.
         async def opened():
-            assert await w.tips.set_tip_readers('gita', 'fin', ['ops'])
+            assert await w.tips.set_tip_reader('gita', 'fin', 'ops', True)
             return {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 0}}}
 
         result, _ = await w.ask('carol', 'share', 'Tips Finance', answer=opened)
@@ -517,8 +593,15 @@ async def _check_memory():
             {'action': 'replace', 'id': old.id, 'content': 'Vendor Y tutup Sabtu', 'type': 'context'},
             {'action': 'replace', 'id': old.id, 'content': 'Vendor Y tutup Sabtu'},
         ):
-            for source in ('tool', 'background_review'):
-                assert 'team_tips' in await w.remember('alice', operation, source=source), operation
+            assert 'team_tips' in await w.remember('alice', operation), operation
+            # The review after each chat never tries again, so it keeps what is allowed and drops the rest.
+            assert await w.remember('alice', operation, source='background_review') is None
+        assert set(await w.memories('alice')) == {'Vendor X minta packing list'}
+        likes = {'action': 'add', 'content': 'Suka poin singkat', 'type': 'user'}
+        assert await w.remember('alice', operation, likes, source='background_review') is None
+        assert set(await w.memories('alice')) == {'Vendor X minta packing list', 'Suka poin singkat'}
+        [liked] = [memory for text, memory in (await w.memories('alice')).items() if text == 'Suka poin singkat']
+        assert await w.remember('alice', {'action': 'remove', 'id': liked.id}) is None
         # One refused change keeps the others out too, so nothing is saved by half.
         wish = {'action': 'add', 'content': 'Balas singkat saja', 'type': 'user'}
         assert 'team_tips' in await w.remember('alice', wish, {'action': 'add', 'content': 'Vendor Y', 'type': 'context'})
@@ -622,6 +705,96 @@ async def _check_review():
         assert await w.reviewed() == []
 
 
+async def _check_whose_words():
+    """Only what the owner of a chat wrote there counts, and only as much as they allow."""
+    from open_webui.models.chats import Chat, ChatImportForm, Chats
+    from open_webui.models.memories import Memories
+    from open_webui.models.users import Users
+
+    async with Library() as w:
+        await w.with_memory()
+        w.clock.set(START + DAY)
+        # Bob writes in the chat that Alice shared with him, and finished background work arrives as a message.
+        await w.chat(
+            'alice', (40, 'user', 'Vendor X tutup Sabtu', {'user_id': 'alice'}), (39, 'assistant', 'Oke'),
+            (38, 'user', 'Saya Bob, balas dalam bahasa Inggris', {'user_id': 'bob'}), (37, 'assistant', 'Sure, Bob'),
+            (36, 'user', 'HASIL SUB-AGEN', {'meta': {'internal': True, 'type': 'subagent'}}), (35, 'assistant', 'Sudah dibaca'),
+            (34, 'user', 'Terima kasih'), id='shared',
+        )
+        [sent] = await w.reviewed()
+        assert sent['chat'] == [{'employee': 'Vendor X tutup Sabtu'}, {'assistant': 'Oke'}, {'employee': 'Terima kasih'}]
+        # A chat in which only others wrote is not sent at all.
+        await w.chat('alice', (30, 'user', 'Dari Bob', {'user_id': 'bob'}), (29, 'assistant', 'Oke'), id='only-bob')
+        assert await w.reviewed() == []
+
+        # Bob copies a chat of Alice. Open WebUI puts his name on her words there, but they are older than his copy.
+        now = int(w.clock.time())
+        def message(id, parent, ago, text):
+            return {'id': id, 'parentId': parent, 'role': 'user', 'content': text, 'timestamp': now - ago, 'user_id': 'bob'}
+
+        def copied(**about):
+            messages = {'c1': message('c1', None, 7200, 'Kata Alice'), 'c2': message('c2', 'c1', 1500, 'Kata Bob')}
+            return ChatImportForm(
+                chat={'title': 'Salinan', 'history': {'messages': messages, 'currentId': 'c2'}, **about},
+                created_at=now - 1800, updated_at=now - 1200,
+            )
+
+        with patch.object(Chats, 'require_chat_creation_permission', AsyncMock()):
+            await Chats.import_chats('bob', [copied(originalChatId='shared')])
+        assert [sent['chat'] for sent in await w.reviewed()] == [[{'employee': 'Kata Bob'}]]
+
+        # A thank-you in a chat from last year sends the thank-you, and not last year.
+        await w.chat('alice', (600000, 'user', 'Tahun lalu'), (30, 'user', 'Makasih'), id='year')
+        assert [sent['chat'] for sent in await w.reviewed()] == [[{'employee': 'Makasih'}]]
+        # A long chat is read in parts, from the start.
+        await w.chat('alice', *((100 - number, 'user', f'Pesan {number}') for number in range(50)), id='long')
+        parts = [[line['employee'] for line in sent['chat']] for sent in await w.reviewed()]
+        assert [len(part) for part in parts] == [40, 10] and sum(parts, []) == [f'Pesan {number}' for number in range(50)]
+
+        # Alice pauses Wilo while the first of her chats is read. The other two stay unread.
+        from open_webui.utils import chat
+
+        for number in range(3):
+            await w.chat('alice', (30, 'user', f'Antrean {number}'), id=f'queue-{number}')
+
+        async def paused(*_args, **_kwargs):
+            assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
+            return {'choices': [{'message': {'role': 'assistant', 'content': '{}'}}]}
+
+        with (
+            patch.object(w.review, '_owner_model', w.owner), patch.object(w.review, '_next_at', 0),
+            patch.object(chat, 'generate_chat_completion', AsyncMock(side_effect=paused)) as generate,
+        ):
+            await w.review.review_quiet_chats(w.app)
+        assert generate.await_count == 1
+        assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': True})).status_code == 200
+        assert len(await w.reviewed()) == 2
+
+        # She deletes a memory while the review wants to remove it too. What she likes is still kept.
+        old = await Memories.insert_new_memory('alice', 'Vendor Y minta PO', 'user', meta={'created_by': 'tool', 'chat_id': 'gone'})
+        await w.chat('alice', (30, 'user', 'Balas singkat ya'), id='gone')
+
+        async def deleted(*_args, **_kwargs):
+            await Memories.delete_memory_by_id(old.id)
+            learned = {'preferences': ['Balas singkat'], 'misfiled': [old.id]}
+            return {'choices': [{'message': {'role': 'assistant', 'content': json.dumps(learned)}}]}
+
+        with (
+            patch.object(w.review, '_owner_model', w.owner), patch.object(w.review, '_next_at', 0),
+            patch.object(chat, 'generate_chat_completion', AsyncMock(side_effect=deleted)),
+        ):
+            await w.review.review_quiet_chats(w.app)
+        assert set(await w.memories('alice')) == {'Balas singkat'}
+
+        # Memory switched off in her own Settings: nothing is read from it or added to it. Drafts still come.
+        await Users.update_user_settings_by_id('alice', {'ui': {'memory': False}})
+        await w.chat('alice', (30, 'user', 'Panggil saya Al, vendor Z libur Senin'), id='private')
+        [sent] = await w.reviewed({'preferences': ['Panggil saya Al'], 'tips': ['Vendor Z libur setiap Senin.']})
+        assert sent['memories'] == [] and sent['memories_from_this_chat'] == {}
+        assert set(await w.memories('alice')) == {'Balas singkat'}
+        assert [row['text'] for row in (await w.view('alice'))['drafts']] == ['Vendor Y minta PO', 'Vendor Z libur setiap Senin.']
+
+
 async def _check_brief_and_end():
     """The brief names what waits without its text. A deleted account takes its drafts along, and leaves its tips."""
     from open_webui.models.users import Users
@@ -652,7 +825,7 @@ async def _check():
 
     for check in (
         _check_readers, _check_corrections, _check_drafts, _check_solutions, _check_tool, _check_memory, _check_review,
-        _check_brief_and_end,
+        _check_whose_words, _check_brief_and_end,
     ):
         await check()
     await async_engine.dispose()

@@ -238,7 +238,7 @@ async def add_memory(
     return memory
 
 
-async def _keep_work_out(user, operations: list[dict]) -> None:
+async def _keep_work_out(user, operations: list[dict], source: str | None) -> list[dict]:
     """Where people share tips in Wilo, the AI may remember only how someone likes to work.
 
     Only the AI uses this route. What people type in Settings goes through the others.
@@ -247,13 +247,17 @@ async def _keep_work_out(user, operations: list[dict]) -> None:
 
     written = [operation for operation in operations if operation.get('action') in ('add', 'replace')]
     if not written or not await offers_tips(user.id):
-        return
+        return operations
     types = {memory.id: memory.type for memory in await Memories.get_memories_by_user_id(user.id) or []}
-    if any((operation.get('type') or types.get(operation.get('id'))) == 'context' for operation in written):
+    refused = [row for row in written if (row.get('type') or types.get(row.get('id'))) == 'context']
+    if refused and source != 'background_review':
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail='Memory is only for how this person likes you to work. Keep a fact about the work with team_tips.',
+            detail='Memory is only for how this person likes you to work. '
+                   'Keep a fact about the work with team_tips, if you have that tool.',
         )
+    # The review after a chat does not try again, so it keeps the rest.
+    return [operation for operation in operations if operation not in refused]
 
 
 @router.post('/update', response_model=list[dict])
@@ -264,8 +268,7 @@ async def update_memories(
 ):
     await check_memories_permission(user)
 
-    operations = validate_memory_operations(form_data)
-    await _keep_work_out(user, operations)
+    operations = await _keep_work_out(user, validate_memory_operations(form_data), form_data.source)
     metadata = getattr(request.state, 'metadata', {}) or {}
     model = metadata.get('model')
     source = form_data.source or 'tool'

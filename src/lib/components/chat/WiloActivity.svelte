@@ -4,9 +4,10 @@
 		answerWiloBlocker,
 		changeWiloTip,
 		excludeWiloCase,
+		findWiloTips,
 		getKnownWiloTips,
 		getWiloActivity,
-		setWiloTipReaders,
+		setWiloTipReader,
 		shareWiloBlocker,
 		shareWiloTip,
 		updateWiloActivity,
@@ -105,6 +106,8 @@
 	let division = ''; // Which one is asked for help.
 	let words = '';
 	let known: WiloKnownTip[] | null = null; // Tips that may already solve it. Null until they were looked up.
+	let opened: WiloTip | null = null; // The tip as it was when its form was opened.
+	let query = '';
 	let formError = ''; // What to change in the open form.
 	let notice = '';
 	let opener: HTMLElement | undefined; // The button that opened the form.
@@ -164,7 +167,7 @@
 			text = writing = reason = words = '';
 		}
 		if (!saving) activity = null;
-		loadError = saveError = formError = notice = '';
+		loadError = saveError = formError = notice = query = '';
 		show = true;
 		void refresh();
 		poll = setInterval(refresh, 5000);
@@ -229,6 +232,7 @@
 			const latest = await request();
 			if (destroyed) return;
 			activity = { ...activity, ...latest };
+			if (latest.tips) query = '';
 			notice = 'Tersimpan.';
 			// A form about something else stays open, with its text.
 			if (writing === form) writing = '';
@@ -241,7 +245,8 @@
 				return;
 			}
 			// Someone answered first, the request is closed, or the reply got lost. Read everything again.
-			activity = null;
+			activity = opened = null;
+			query = '';
 			saveError =
 				cause === 409
 					? (error as Error).message
@@ -275,9 +280,27 @@
 		const audience = about.reason ? blockers?.audience : tips?.audience;
 		if (audience) void send(form, () => shareWiloTip(token, { text: words, audience, ...about }));
 	};
-	const changeTip = (row: WiloDraft | WiloTip, change: 'right' | 'wrong' | 'edit' | 'remove', text = '') =>
-		send(`${change}-${row.id}`, () => changeWiloTip(token, row.id, { change, seen: row.text, text }));
-	const setReaders = (id: string, readers: string[]) => send('', () => setWiloTipReaders(token, id, readers));
+	const openTip = (row: WiloTip, change: 'wrong' | 'edit', from: HTMLElement, start = '') => {
+		opened = row;
+		write(`${change}-${row.id}`, from, start);
+	};
+	// The list can be newer than an open form. What counts is the tip they were writing about.
+	const changeTip = (row: WiloDraft | WiloTip, change: 'right' | 'wrong' | 'edit' | 'remove', text = '') => {
+		const seen = (change === 'wrong' || change === 'edit') && opened ? opened : row;
+		const seen_why = 'wrong_why' in seen ? seen.wrong_why : null;
+		return send(`${change}-${row.id}`, () => changeWiloTip(token, row.id, { change, seen: seen.text, seen_why, text }));
+	};
+	const setReader = (id: string, reader: string, reads: boolean) =>
+		send('', () => setWiloTipReader(token, id, reader, reads));
+	async function findTips() {
+		if (saving) return;
+		saving = true;
+		const found = await findWiloTips(token, query).catch(() => null);
+		saving = false;
+		if (destroyed || !activity) return;
+		if (found) activity = { ...activity, tips: found };
+		else saveError = 'Tips belum bisa dicari.';
+	}
 	const exclude = (item: WiloCase, why: string | null) =>
 		send(`team-${item.id}`, async () => ({ teams: await excludeWiloCase(token, item.id, why) }));
 
@@ -461,7 +484,7 @@
 			{#if tips}
 				<div class="space-y-2" data-testid="wilo-tips">
 					<div class="flex items-center justify-between gap-2">
-						<h3 class="font-medium">Tips tim ({tips.tips.length})</h3>
+						<h3 class="font-medium">Tips tim ({tips.total})</h3>
 						{#if tips.audience}
 							<button
 								type="button"
@@ -478,13 +501,29 @@
 							Wilo belum tahu kamu di divisi mana, jadi kamu belum bisa membagikan tips. Hubungi admin.
 						</p>
 					{:else if writing === 'tip'}{@render tipForm('tip', () => shareTip('tip'))}{/if}
+					{#if tips.total > 10}
+						<form class="flex items-center gap-2" data-testid="wilo-tip-find" on:submit|preventDefault={findTips}>
+							<input
+								type="search"
+								class={inputClass}
+								aria-label="Cari tips"
+								placeholder="Cari tips"
+								maxlength="100"
+								bind:value={query}
+								readonly={saving}
+							/>
+							<button type="submit" class="{buttonClass} shrink-0" disabled={saving}>Cari</button>
+						</form>
+					{/if}
 					{#if tips.tips.length}
 						<ul class="max-h-96 space-y-1 overflow-y-auto">
 							{#each tips.tips as row (row.id)}{@render tip(row)}{/each}
 						</ul>
 					{:else}
 						<p class="text-xs text-base-600 dark:text-base-300">
-							Belum ada. Tips berisi cara kerja yang akan membantu temanmu bulan depan juga.
+							{tips.total
+								? 'Tidak ada tips dengan kata itu.'
+								: 'Belum ada. Tips berisi cara kerja yang akan membantu temanmu bulan depan juga.'}
 						</p>
 					{/if}
 					{#each tips.open_to as division (division.id)}
@@ -499,13 +538,7 @@
 												class="accent-blue-500"
 												checked={team.reads}
 												disabled={saving}
-												on:change={(event) =>
-													setReaders(
-														division.id,
-														division.teams
-															.filter((other) => (other.id === team.id ? event.currentTarget.checked : other.reads))
-															.map((other) => other.id)
-													)}
+												on:change={(event) => setReader(division.id, team.id, event.currentTarget.checked)}
 											/>
 											{team.name}
 										</label>
@@ -871,10 +904,10 @@
 		<div class="flex flex-wrap items-center">
 			{#if row.may_check && !row.checked_by}{@render tipButton(`wilo-tip-${row.id}`, 'Benar', () => changeTip(row, 'right'))}{/if}
 			{#if !row.wrong_by}
-				{@render tipButton(`wilo-tip-${row.id}`, 'Salah', (event) => write(`wrong-${row.id}`, event.currentTarget))}
+				{@render tipButton(`wilo-tip-${row.id}`, 'Salah', (event) => openTip(row, 'wrong', event.currentTarget))}
 			{/if}
 			{#if row.may_change}
-				{@render tipButton(`wilo-tip-${row.id}`, 'Ubah', (event) => write(`edit-${row.id}`, event.currentTarget, row.text))}
+				{@render tipButton(`wilo-tip-${row.id}`, 'Ubah', (event) => openTip(row, 'edit', event.currentTarget, row.text))}
 				{@render tipButton(`wilo-tip-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
 			{/if}
 		</div>

@@ -161,6 +161,7 @@ export type WiloTips = {
 	audience: string | null; // Who will read what this person shares. Null when Wilo cannot tell.
 	drafts: WiloDraft[];
 	solved: string[]; // Their ended blockers that have no tip yet.
+	total: number; // How many this person can read. The newest are in the list.
 	tips: WiloTip[];
 	// For the leaders of a division: which other teams read its tips too.
 	open_to: { id: string; name: string; teams: { id: string; name: string; reads: boolean }[] }[];
@@ -173,7 +174,12 @@ type WiloTipShare = {
 	blocker_id?: string;
 	reason?: string;
 };
-type WiloTipChange = { change: 'right' | 'wrong' | 'edit' | 'remove'; seen: string; text?: string };
+type WiloTipChange = {
+	change: 'right' | 'wrong' | 'edit' | 'remove';
+	seen: string;
+	seen_why: string | null;
+	text?: string;
+};
 export type WiloShared = Pick<WiloActivity, 'blockers' | 'tips'>;
 type WiloBlockerShare = { text: string; audience: string } & (
 	| { item_id: string; reason: string }
@@ -221,7 +227,7 @@ async function wiloRequest<T>(
 		| WiloTipShare
 		| WiloTipChange
 		| { text: string }
-		| { team_id: string; readers: string[] },
+		| { team_id: string; reader: string; reads: boolean },
 	signal?: AbortSignal
 ): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
@@ -270,12 +276,20 @@ export const shareWiloTip = (token: string, tip: WiloTipShare) =>
 	wiloRequest<WiloShared>(token, 'tips', 'POST', tip, AbortSignal.timeout(10000));
 export const getKnownWiloTips = (token: string, text: string) =>
 	wiloRequest<WiloKnownTip[]>(token, 'tips/known', 'POST', { text }, AbortSignal.timeout(10000));
-export const setWiloTipReaders = (token: string, team_id: string, readers: string[]) =>
+export const findWiloTips = (token: string, find: string) =>
+	wiloRequest<WiloTips | null>(
+		token,
+		`tips?find=${encodeURIComponent(find)}`,
+		'GET',
+		undefined,
+		AbortSignal.timeout(10000)
+	);
+export const setWiloTipReader = (token: string, team_id: string, reader: string, reads: boolean) =>
 	wiloRequest<WiloShared>(
 		token,
 		'tips/readers',
 		'POST',
-		{ team_id, readers },
+		{ team_id, reader, reads },
 		AbortSignal.timeout(10000)
 	);
 export const changeWiloTip = (token: string, id: string, change: WiloTipChange) =>

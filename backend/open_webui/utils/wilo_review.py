@@ -68,7 +68,10 @@ async def review_quiet_chats(app) -> None:
     try:
         async with _reviewing:
             _next_at = time() + 60
-            for chat_id in await _quiet_chats(int(time())):
+            for _ in range(_PER_RUN):
+                # Looked up one by one, because someone can pause Wilo while an earlier chat is read.
+                if not (chat_id := await _quiet_chat(int(time()))):
+                    break
                 if (since := await _claim(chat_id)) is not None:
                     try:
                         await _review(app, chat_id, since)
@@ -79,14 +82,14 @@ async def review_quiet_chats(app) -> None:
         log.warning('Wilo chat review failed')
 
 
-async def _quiet_chats(now: int) -> list[str]:
-    """Chats of people in the company who use Wilo and did not pause it. No automations and no sub-agents."""
+async def _quiet_chat(now: int) -> str | None:
+    """The next chat of someone in the company who uses Wilo and did not pause it. No automations and no sub-agents."""
     async with get_async_db() as db:
         if not (company := await load_tips_company(db)):
-            return []
+            return None
         active = select(Chat.user_id).where(Chat.wilo_next_brief_at > 0, Chat.user_id.in_(company.roles))
         tried = Chat.meta['wilo_review_tried'].as_integer()
-        return list(await db.scalars(
+        return await db.scalar(
             select(Chat.id)
             .where(
                 Chat.updated_at.between(now - RECENT_SECONDS, now - QUIET_SECONDS),
@@ -96,8 +99,8 @@ async def _quiet_chats(now: int) -> list[str]:
                 or_(tried.is_(None), tried < Chat.updated_at),
             )
             .order_by(Chat.updated_at)
-            .limit(_PER_RUN)
-        ))
+            .limit(1)
+        )
 
 
 async def _claim(chat_id: str) -> int | None:
@@ -110,7 +113,7 @@ async def _claim(chat_id: str) -> int | None:
 
 
 async def _review(app, chat_id: str, since: int) -> None:
-    from open_webui.utils.automations import _build_request
+    from open_webui.utils.automations import _build_request, wants_memory
     from open_webui.utils.chat import generate_chat_completion
 
     async with get_async_db() as db:
@@ -121,20 +124,26 @@ async def _review(app, chat_id: str, since: int) -> None:
         await Chats.get_messages_map_by_chat_id(chat_id) or history.get('messages'),
         chat.current_message_id or history.get('currentId'),
     )
-    new = [message for message in messages if (message.get('timestamp') or 0) > since][-_MESSAGES:]
-    lines, said = [], False
+    # A copy starts with messages from before it existed, and those can be someone else's.
+    copied = chat.created_at if (chat.chat or {}).get('originalChatId') else 0
+    since = max(since, copied - 1, int(time()) - RECENT_SECONDS)
+    unread = [message for message in messages if (message.get('timestamp') or 0) > since]
+    new, lines, theirs = unread[:_MESSAGES], [], False
     for message in new:
+        if asks := message.get('role') == 'user':
+            # Others can write in a shared chat, and finished background work also arrives as a message.
+            theirs = (message.get('user_id') or chat.user_id) == chat.user_id and not (message.get('meta') or {}).get('internal')
         content = get_content_from_message(message)
-        if isinstance(content, str) and content.strip() and message.get('role') in ('user', 'assistant'):
-            mine = message['role'] == 'user'
-            said = said or mine
+        if theirs and isinstance(content, str) and content.strip() and (asks or message.get('role') == 'assistant'):
             # What the assistant wrote is only there to understand the answer to it.
-            lines.append({'employee' if mine else 'assistant': content.strip()[: 1200 if mine else 300]})
-    if said:
+            lines.append({'employee' if asks else 'assistant': content.strip()[: 1200 if asks else 300]})
+    if any('employee' in line for line in lines):
         user, model = await _owner_model(_build_request(app), chat.user_id)
         if not model:
             return
-        memories = [memory for memory in await Memories.get_memories_by_user_id(user.id) or [] if memory.type == 'user']
+        remembers = await wants_memory(user)
+        memories = await Memories.get_memories_by_user_id(user.id) if remembers else []
+        memories = [memory for memory in memories or [] if memory.type == 'user']
         own = {
             memory.id: memory for memory in memories
             if (memory.meta or {}).get('chat_id') == chat_id and (memory.meta or {}).get('created_by') != 'manual'
@@ -160,13 +169,15 @@ async def _review(app, chat_id: str, since: int) -> None:
         text = completion_text(response) or ''
         # Nothing readable is an error, so the next review of this chat starts from the same message.
         learned = _Learned.model_validate(JSONCodec.loads(text[text.index('{') : text.rindex('}') + 1]))
-        await _keep(app, user, chat_id, learned, own)
+        await _keep(app, user, chat_id, learned, own, remembers)
     async with Chats._chat_transaction(chat_id) as (_, chat):
         if chat and new:
-            chat.meta = {**(chat.meta or {}), 'wilo_reviewed_to': new[-1].get('timestamp') or since}
+            chat.meta = {**(chat.meta or {}), 'wilo_reviewed_to': new[-1]['timestamp']}
+            if len(unread) > len(new):
+                chat.meta = {**chat.meta, 'wilo_review_tried': 0}  # The rest is next.
 
 
-async def _keep(app, user, chat_id: str, learned: _Learned, own: dict) -> None:
+async def _keep(app, user, chat_id: str, learned: _Learned, own: dict, remembers: bool) -> None:
     from fastapi import HTTPException
 
     from open_webui.routers.memories import MemoryOperationModel, UpdateMemoriesForm, update_memories
@@ -183,17 +194,18 @@ async def _keep(app, user, chat_id: str, learned: _Learned, own: dict) -> None:
         await draft(tip)
     for blocker in learned.blockers[:2]:
         await draft(blocker.text, blocker.reason)
-    operations = [
-        MemoryOperationModel(action='add', type='user', content=text) for text in learned.preferences[:3] if text.strip()
+    added = [MemoryOperationModel(action='add', type='user', content=text) for text in learned.preferences[:3] if text.strip()]
+    removed = [
+        MemoryOperationModel(action='remove', id=id)
+        for id in set(learned.misfiled) & own.keys() if await draft(own[id].content)
     ]
-    for id in set(learned.misfiled) & own.keys():
-        if await draft(own[id].content):
-            operations.append(MemoryOperationModel(action='remove', id=id))
-    if operations:
-        request = _build_request(app)
-        request.state.metadata = {'chat_id': chat_id}
-        try:
-            await update_memories(request, UpdateMemoriesForm(operations=operations, source='background_review'), user)
-        except HTTPException as error:
-            if error.status_code not in (403, 404):  # They have no memory, so there is nothing to keep it in.
-                raise
+    # Apart, because one memory they removed themselves meanwhile stops everything that is sent along with it.
+    for operations in (added if remembers else [], removed):
+        if operations:
+            request = _build_request(app)
+            request.state.metadata = {'chat_id': chat_id}
+            try:
+                await update_memories(request, UpdateMemoriesForm(operations=operations, source='background_review'), user)
+            except HTTPException as error:
+                if error.status_code not in (403, 404):  # They have no memory, or it is already gone.
+                    raise
