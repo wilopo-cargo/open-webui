@@ -34,6 +34,8 @@ CHECK_SECONDS = 30 * 60
 # A failed check at 07.00 must be repaired before the brief at 07.30.
 RETRY_SECONDS = 5 * 60
 LOOKBACK_SECONDS = 7 * 86400
+# Saved titles are hidden this long after the last check. From Saturday 18.00 to Monday 07.00 there is none.
+SHOWN_SECONDS = 2 * 86400
 # Last month's score needs every request that was due in it, and a deadline can be 30 working days.
 KEEP_CLOSED_SECONDS = 120 * 86400
 # A change made while the last check was running is read again.
@@ -184,14 +186,14 @@ async def check_soon(user_id: str) -> None:
     )
 
 
-async def _erp_sign_in(user, model) -> bool | None:
-    """Whether their ERP sign-in is alive, or None when the preset does not offer them ERP."""
+async def _erp_sign_in(user, model) -> int | None:
+    """When their current ERP sign-in began, 0 without a live one, or None when the preset does not offer them ERP."""
     connection = (await _eligible_servers(user, model, ('erp',))).get('erp')
     if not connection:
         return None
-    # ERP refusing the refresh token empties the session. An outage leaves it as it was.
+    # ERP refusing the refresh token empties the session. An outage leaves it as it was. Signing in makes a new one.
     session = await OAuthSessions.get_session_by_provider_and_user_id(f'mcp:{connection["info"]["id"]}', user.id)
-    return bool(session and session.token)
+    return session.created_at if session and session.token else 0
 
 
 async def check_requests(request, user_id: str) -> None:
@@ -354,20 +356,23 @@ def _row(item: WiloItem, case=None) -> dict:
 
 async def requests_view(user, model) -> dict | None:
     """What the employee received and made. None while it is off or in test, or when they are not offered ERP."""
-    if await requests_mode() != 'on' or (signed_in := await _erp_sign_in(user, model)) is None:
+    if await requests_mode() != 'on' or (signed_in_at := await _erp_sign_in(user, model)) is None:
         return None
     now = datetime.now(WIB)
     monday = (now - now.weekday() * DAY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     week_ago = (now - 7 * DAY).timestamp()
     async with get_async_db() as db:
         employee = await db.get(WiloEmployee, user.id)
-        # After ERP refused, the saved titles are no longer theirs to see.
         checked_at = employee.checked_at if employee and employee.refused_at is None else None
+        # Only a check tells whether V3 still shows them these titles. It must have used this sign-in, which can be
+        # another V3 login than before, and be recent, because none runs while Wilo is paused.
+        listed = bool(signed_in_at) and (checked_at or 0) > max(signed_in_at, now.timestamp() - SHOWN_SECONDS)
         view = {
-            'signed_in': signed_in, 'checked_at': checked_at, 'since': employee.started_at if employee else None,
+            'signed_in': bool(signed_in_at), 'listed': listed, 'checked_at': checked_at,
+            'since': employee.started_at if employee else None,
             'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [],
         }
-        if not signed_in or checked_at is None:
+        if not listed:
             return view
         items = list(
             await db.scalars(
@@ -443,7 +448,11 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
         # Never present an old list as today's. Before 07.30, after 18.00 and on Sunday no check has failed yet.
         if now.weekday() == 6 or not 7.5 <= now.hour + now.minute / 60 < 18:
             return None
-        return 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
+        return 'Saya belum bisa cek permintaan di V3 hari ini.' + (
+            ' Data terakhir ada di Aktivitas.' if view['listed'] else ''
+        )
+    if not view['listed']:
+        return None  # They signed in again after today's check. The next brief with a list tells what was finished.
 
     def note(item, person: str) -> str:
         days = (now.date() - datetime.fromtimestamp(item['since'], WIB).date()).days

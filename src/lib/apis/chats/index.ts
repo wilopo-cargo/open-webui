@@ -105,6 +105,7 @@ export type WiloTeam = {
 export type WiloActivity = {
 	requests: {
 		signed_in: boolean;
+		listed: boolean; // False hides the saved titles until the next check.
 		checked_at: number | null;
 		since: number | null;
 		open: WiloRequest[];

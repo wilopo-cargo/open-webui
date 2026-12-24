@@ -155,6 +155,7 @@ class World:
         import httpx
         from fastapi import FastAPI, HTTPException, Request
         from open_webui.internal.db import Base, async_engine, get_async_db
+        from open_webui.models import oauth_sessions
         from open_webui.models.oauth_sessions import OAuthSessions
         from open_webui.models.users import User, Users
         from open_webui.routers import chats, configs
@@ -171,8 +172,11 @@ class World:
                 db.add(User(id=uid, name=uid, email=f'{uid}@example.test', role='admin' if uid == 'admin' else 'user',
                             last_active_at=1, created_at=1, updated_at=1))
             await db.commit()
+        self.patches.enter_context(patch.object(oauth_sessions, 'time', SimpleNamespace(time=self.clock.time)))
+        self.clock.set(START - HOUR)
         for uid in ('alice', 'bob'):
             await OAuthSessions.create_session(uid, 'mcp:erp', {'access_token': 'fixture'})
+        self.clock.set(START)
 
         self.app = app = FastAPI()
         app.state.redis = None
@@ -271,11 +275,15 @@ class World:
             return await db.get(WiloEmployee, user)
 
     async def sign_in(self, user='alice', token=None):
-        """Replace the saved ERP sign-in. An empty one is what a refused refresh leaves behind."""
+        """Sign in to ERP again, which makes a new session. An empty token is what a refused refresh leaves behind."""
         from open_webui.models.oauth_sessions import OAuthSessions
 
         session = await OAuthSessions.get_session_by_provider_and_user_id('mcp:erp', user)
-        await OAuthSessions.update_session_by_id(session.id, token or {})
+        if token:
+            await OAuthSessions.delete_session_by_id(session.id)
+            await OAuthSessions.create_session(user, 'mcp:erp', token)
+        else:
+            await OAuthSessions.update_session_by_id(session.id, {})
 
 
 SIGNED_IN = {'access_token': 'fixture'}
@@ -492,12 +500,18 @@ async def _check_access():
         titles = await w.titles()
         assert len(titles) == 2 and (await w.line()).startswith('Ada 2 permintaan')
 
-        # ERP refusing the sign-in empties the session. Signing in again brings the same list back.
+        # ERP refusing the sign-in empties the session. Signing in again brings the same list back after a check.
         await w.sign_in(token={})
         shown = await w.activity()
-        assert (shown['signed_in'], shown['open'], shown['done_this_week']) == (False, [], 0)
+        assert (shown['signed_in'], shown['listed'], shown['open'], shown['done_this_week']) == (False, False, [], 0)
         assert (await w.line()).startswith('Sambungan ERP kamu sudah berakhir.')
+        w.clock.set(START + timedelta(minutes=5))
         await w.sign_in(token=SIGNED_IN)
+        shown, told = await w.activity(), {}
+        assert (shown['signed_in'], shown['listed'], shown['open']) == (True, False, [])
+        # A brief without the list must not count as having told them what was finished.
+        assert await w.line(told) is None and 'requests_at' not in told
+        await w.check(START + NEXT)
         assert await w.titles() == titles
 
         # The preset no longer offers this employee ERP.
@@ -656,12 +670,30 @@ async def _check_accounts():
         assert await w.check() == {'bob'} and not await w.items('bob')
         await _due_now(w, 'alice')
         assert await w.check() == {'alice'} and await w.titles() == ['Milik Alice']
+        # While Wilo is paused nobody checks whether V3 still shows her these titles, so after two days they are hidden.
         assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
+        checked = w.clock.now
+        for hours, titles in ((47, ['Milik Alice']), (49, [])):
+            w.clock.set(checked + hours * HOUR)
+            assert await w.titles() == titles, hours
         await w.check(START + 6 * DAY)
-        assert not await w.items('bob') and await w.titles() == ['Milik Alice']
+        assert not await w.items('bob') and len(await w.items()) == 1
         w.erp.assign(1, '101', START + 5 * DAY, 'Milik Alice')
         await w.check(START + 10 * DAY)
         assert not await w.items('alice') and await w.titles('bob') == ['Milik Alice']
+
+    async with World() as w:
+        # Alice used Bob's V3 login, paused Wilo and signed in as herself. His titles go at once, not at a next check.
+        assert (await w.request('POST', '/chats/wilo/brief', 'bob', json={'enabled': False})).status_code == 200
+        w.erp.assign(2, '102', START - DAY, 'Milik Bob')
+        w.erp.employees['alice'] = '102'
+        await w.check()
+        assert await w.titles() == ['Milik Bob']
+        assert (await w.request('POST', '/chats/wilo/brief', 'alice', json={'enabled': False})).status_code == 200
+        w.erp.employees['alice'] = '101'
+        w.clock.set(START + timedelta(minutes=5))
+        await w.sign_in(token=SIGNED_IN)
+        assert await w.titles() == []
 
     async with World() as w:
         for user, employee in (('alice', '101'), ('bob', '102')):
@@ -811,7 +843,9 @@ async def _check_brief():
         # An old list is never presented as today's. After a week without V3, the brief stops mentioning it.
         content, _ = await brief(21, check=False)
         assert content == 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
-        assert (await brief(29, check=False))[0] is None and len(await w.titles()) == 7
+        # After two days the list itself is hidden too, so the brief no longer points to it.
+        assert (await brief(23, check=False))[0] == 'Saya belum bisa cek permintaan di V3 hari ini.'
+        assert (await brief(29, check=False))[0] is None and await w.titles() == []
 
         # With nothing open there is nothing to say.
         for number in range(1, 8):

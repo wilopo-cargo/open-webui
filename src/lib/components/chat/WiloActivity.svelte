@@ -71,7 +71,7 @@
 	let read: AbortController | null = null;
 	let poll: ReturnType<typeof setInterval> | undefined;
 
-	$: listed = !!activity?.requests?.signed_in && activity.requests.checked_at !== null;
+	$: listed = !!activity?.requests?.listed;
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: trimmed = text.trim();
@@ -219,7 +219,9 @@
 					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
 						{#if !activity.requests.signed_in}
 							Sambungkan ERP di chat Wilo untuk melihat permintaanmu di V3.
-						{:else if activity.requests.checked_at === null}
+						{:else if !listed && activity.next_at === null}
+							Selama ringkasan dijeda, Wilo tidak mengecek V3. Lanjutkan ringkasan untuk mengisi daftar ini lagi.
+						{:else if !listed}
 							Daftar ini terisi setelah pengecekan berikutnya, Senin–Sabtu pukul 07.00–18.00 WIB. Kalau besok masih kosong, hubungi IT.
 						{:else}
 							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Selesai minggu ini: {activity.requests.done_this_week}.

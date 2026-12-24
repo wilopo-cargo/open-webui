@@ -438,12 +438,14 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
     if method == 'view':
         user = await Users.get_user_by_id(user_id)
         view = await requests_view(user, await get_available_wilo_model(request, user))
-        known = view and view['signed_in'] and view['checked_at'] is not None
         return {
             'today': today.isoformat(),
             'own': {
                 'target': view['target'], 'late_requests': [row['title'] for row in view['open'] if row['late']],
-            } if known else 'Unknown, because Wilo cannot read V3 for this person now. They can connect ERP in this chat.',
+            } if view and view['listed'] else (
+                'Unknown, because Wilo has not read V3 for this person lately. They need ERP connected in this chat, '
+                'and Wilo must not be paused.'
+            ),
             'teams_led': [
                 {**team, 'late': team['late'][:_LATE_ROWS], 'late_count': len(team['late'])}
                 for team in await teams_view(user_id)
