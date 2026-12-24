@@ -2,6 +2,7 @@
 	import { onDestroy, tick } from 'svelte';
 	import {
 		answerWiloBlocker,
+		answerWiloProposal,
 		changeWiloTip,
 		excludeWiloCase,
 		findWiloTips,
@@ -18,6 +19,7 @@
 		type WiloDraft,
 		type WiloFollowUp,
 		type WiloKnownTip,
+		type WiloNumber,
 		type WiloScore,
 		type WiloTarget,
 		type WiloTip
@@ -141,7 +143,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				activity = { teams: activity?.teams, blockers: activity?.blockers, tips: activity?.tips, ...latest };
+				const { teams, numbers, blockers, tips } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -302,6 +305,8 @@
 		if (found) activity = { ...activity, tips: found };
 		else saveError = 'Tips belum bisa dicari.';
 	}
+	const decide = (row: WiloNumber, answer: 'confirmed' | 'rejected') =>
+		send('', () => answerWiloProposal(token, row.id, answer));
 	const exclude = (item: WiloCase, why: string | null) =>
 		send(`team-${item.id}`, async () => ({ teams: await excludeWiloCase(token, item.id, why) }));
 
@@ -551,6 +556,15 @@
 				</div>
 			{/if}
 
+			{#if activity.numbers?.length}
+				<div class="space-y-2" data-testid="wilo-numbers">
+					<h3 class="font-medium">Target angka ({activity.numbers.length})</h3>
+					<ul class="max-h-96 space-y-1 overflow-y-auto">
+						{#each activity.numbers as row (row.id)}{@render number(row)}{/each}
+					</ul>
+				</div>
+			{/if}
+
 			{#if activity.teams?.length}
 				<div class="space-y-2" data-testid="wilo-teams">
 					<h3 class="font-medium">Tim yang kamu pimpin</h3>
@@ -701,6 +715,7 @@
 		{:else if target.next}
 			Target ini berhenti mulai {dueDay(target.next.starts_on)}.
 		{/if}
+		{#if target.helps}Membantu target perusahaan: {target.helps}.{/if}
 	</p>
 {/snippet}
 
@@ -812,6 +827,35 @@
 	{#if formError}<div use:reveal role="alert" class="text-xs">{formError}</div>{/if}
 {/snippet}
 
+{#snippet number(row: WiloNumber)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-number">
+		<div class="min-w-0 flex-1 basis-48 break-words text-xs leading-relaxed text-base-600 dark:text-base-300" id="wilo-number-{row.id}">
+			<div class="text-sm text-base-800 dark:text-base-100">{row.name}, {row.company ? 'target perusahaan' : row.team}</div>
+			<div>
+				<span class="font-medium text-base-800 dark:text-base-100">{row.now ?? 'Belum terbaca'}</span>, target {row.goal}{row.reached === null ? '' : row.reached ? ', tercapai' : ', belum tercapai'}
+			</div>
+			{#if row.before}<div>Sebelumnya {row.before}</div>{/if}
+			{#if row.starts_on}<div>Mulai {dueDay(row.starts_on)}</div>{/if}
+			{#if row.ends_on}<div>Sampai {dueDay(row.ends_on)}</div>{/if}
+			{#if row.helps}<div>Membantu target perusahaan: {row.helps}</div>{/if}
+			{#each row.helped_by as helper (helper)}<div>Dibantu {helper}</div>{/each}
+			<div>
+				Dari {#if row.url}<a class="underline" href={row.url} target="_blank" rel="noopener noreferrer">{row.from}</a>{:else}{row.from}{/if},
+				dibaca dengan akses {row.set_by}{#if row.read_at}, {@render time(row.read_at, '')}{/if}
+			</div>
+			{#if row.partial}<div>Hanya pelanggan yang ditugaskan ke {row.set_by} di V3</div>{/if}
+			{#if row.problem}<div class="text-red-600 dark:text-red-400">{row.problem}</div>{/if}
+			{#if row.waiting}<div>Usulan {row.set_by}, menunggu persetujuan pimpinan perusahaan</div>{/if}
+		</div>
+		{#if row.waiting}
+			<div class="flex flex-wrap items-center">
+				{#if row.may_confirm}{@render smallButton(`wilo-number-${row.id}`, 'Setujui', () => decide(row, 'confirmed'))}{/if}
+				{@render smallButton(`wilo-number-${row.id}`, row.may_confirm ? 'Tolak' : 'Batalkan', () => decide(row, 'rejected'))}
+			</div>
+		{/if}
+	</li>
+{/snippet}
+
 {#snippet blocker(row: WiloBlocker)}
 	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-blocker">
 		<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-blocker-{row.id}">
@@ -868,9 +912,9 @@
 		</div>
 		<div class="flex flex-wrap items-center">
 			{#if audience}
-				{@render tipButton(`wilo-draft-${row.id}`, 'Bagikan', (event) => write(row.id, event.currentTarget, row.text, row.reason ?? ''))}
+				{@render smallButton(`wilo-draft-${row.id}`, 'Bagikan', (event) => write(row.id, event.currentTarget, row.text, row.reason ?? ''))}
 			{/if}
-			{@render tipButton(`wilo-draft-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
+			{@render smallButton(`wilo-draft-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
 		</div>
 		{#if audience && writing === row.id}
 			<form
@@ -903,13 +947,13 @@
 			{/if}
 		</div>
 		<div class="flex flex-wrap items-center">
-			{#if row.may_check && !row.checked_by}{@render tipButton(`wilo-tip-${row.id}`, 'Benar', () => changeTip(row, 'right'))}{/if}
+			{#if row.may_check && !row.checked_by}{@render smallButton(`wilo-tip-${row.id}`, 'Benar', () => changeTip(row, 'right'))}{/if}
 			{#if !row.wrong_by}
-				{@render tipButton(`wilo-tip-${row.id}`, 'Salah', (event) => openTip(row, 'wrong', event.currentTarget))}
+				{@render smallButton(`wilo-tip-${row.id}`, 'Salah', (event) => openTip(row, 'wrong', event.currentTarget))}
 			{/if}
 			{#if row.may_change}
-				{@render tipButton(`wilo-tip-${row.id}`, 'Ubah', (event) => openTip(row, 'edit', event.currentTarget, row.text))}
-				{@render tipButton(`wilo-tip-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
+				{@render smallButton(`wilo-tip-${row.id}`, 'Ubah', (event) => openTip(row, 'edit', event.currentTarget, row.text))}
+				{@render smallButton(`wilo-tip-${row.id}`, 'Hapus', () => changeTip(row, 'remove'))}
 			{/if}
 		</div>
 		{#if writing === `wrong-${row.id}` && !row.wrong_by}
@@ -930,7 +974,7 @@
 	</li>
 {/snippet}
 
-{#snippet tipButton(about: string, label: string, act: (event: MouseEvent & { currentTarget: HTMLElement }) => void)}
+{#snippet smallButton(about: string, label: string, act: (event: MouseEvent & { currentTarget: HTMLElement }) => void)}
 	<button type="button" class={buttonClass} aria-describedby={about} disabled={saving} on:click={act}>{label}</button>
 {/snippet}
 

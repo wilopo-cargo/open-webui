@@ -1,7 +1,7 @@
 """Employees' own V3 requests, as Wilo last saw them, and the targets their leaders set. Times are Unix seconds."""
 
 from open_webui.internal.db import Base
-from sqlalchemy import JSON, BigInteger, Column, Index, Integer, Text, UniqueConstraint, delete, text
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Integer, Text, UniqueConstraint, delete, text
 
 
 class WiloEmployee(Base):
@@ -35,7 +35,7 @@ class WiloItem(Base):
 
 
 class WiloTarget(Base):
-    """One saved version of a team's target. Rows never change, so an old score keeps the target it had."""
+    """One saved version of a team's target. What it asks never changes, so an old score keeps the target it had."""
 
     __tablename__ = 'wilo_target'
 
@@ -48,6 +48,34 @@ class WiloTarget(Base):
     starts_on = Column(Text, nullable=False)  # 2027-01-04. Requests assigned before it keep the version before.
     confirmed_by = Column(Text, nullable=False)
     confirmed_at = Column(BigInteger, nullable=False)
+    helps = Column(Text, nullable=True)  # The name of the company target it helps.
+
+
+class WiloNumber(Base):
+    """A number that a team wants to reach. It is read as the person who set it up, so it shows what they may see."""
+
+    __tablename__ = 'wilo_number'
+
+    id = Column(Text, primary_key=True)
+    team_id = Column(Text, nullable=False)  # The company's own team for a company target.
+    name = Column(Text, nullable=False)
+    source = Column(JSON, nullable=False)  # The V3 data set, measure and filters, or the sheet and cell.
+    unit = Column(Text, nullable=False)
+    at_least = Column(Boolean, nullable=False)  # False: the goal is the most it may be.
+    goal = Column(Text, nullable=False)  # Decimal text, because a float cannot hold every amount.
+    period = Column(Text, nullable=False)  # week or month
+    helps = Column(Text, nullable=True)  # The name of the company target it helps.
+    starts_on = Column(Text, nullable=False)
+    ends_on = Column(Text, nullable=True)  # The last day.
+    set_by = Column(Text, nullable=False)  # Whose access reads it.
+    set_at = Column(BigInteger, nullable=False)
+    confirmed_by = Column(Text, nullable=True)  # NULL: a proposal that waits for a leader of the company.
+    confirmed_at = Column(BigInteger, nullable=True)
+    readings = Column(JSON, nullable=False)  # The first day of a week or month → the last number read for it.
+    partial = Column(Boolean, nullable=False)  # V3 counted only the customers assigned to that person.
+    read_at = Column(BigInteger, nullable=True)
+    next_read_at = Column(BigInteger, nullable=False)  # Moving this forward is also the claim.
+    problem = Column(Text, nullable=True)  # Why the last try failed.
 
 
 class WiloBlocker(Base):

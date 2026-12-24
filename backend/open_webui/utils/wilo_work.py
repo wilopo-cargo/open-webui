@@ -18,6 +18,7 @@ from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem, WiloTip
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
+from open_webui.utils.wilo_numbers import waiting_proposals
 from open_webui.utils.wilo_targets import (
     DAY,
     SOURCE,
@@ -472,7 +473,7 @@ async def brief_requests(user, model, now: datetime, activity: dict) -> str | No
         company = await load_company(db)
         news = await target_news(db, company, user.id, told_at, now.date()) if company else []
     parts = (
-        *map(literal_text, news), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity),
+        *map(literal_text, news), company and waiting_proposals(company, user.id), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity),
         await brief_tips(user.id, now, activity),
     )
     return '\n\n'.join(filter(None, parts)) or None

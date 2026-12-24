@@ -88,10 +88,15 @@ GOOGLE_TOOLS = {
     'gmail': ('https://gmailmcp.googleapis.com/mcp/v1self', 'search_threads', 'gmail.readonly'),
     'googlecalendar': ('https://calendarmcp.googleapis.com/mcp/v1self', 'list_events', 'calendar.events.readonly'),
 }
+# A sheet is read only for a number target, never for a brief.
+_GOOGLE_SERVERS = {
+    **GOOGLE_TOOLS,
+    'googlesheets': ('https://sheetsmcp.googleapis.com/mcp/v1self', 'get_values', 'spreadsheets.readonly'),
+}
 _GMAIL_APPROVAL_URL = 'https://gmailmcp.googleapis.com/mcp/v1'
 _GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
 _ERP_ORIGIN = 'https://core.wilopocargo.com'
-WILO_AUTH_URLS = {**dict.fromkeys(GOOGLE_TOOLS, _GOOGLE_AUTH), 'erp': f'{_ERP_ORIGIN}/oauth/authorize'}
+WILO_AUTH_URLS = {**dict.fromkeys(_GOOGLE_SERVERS, _GOOGLE_AUTH), 'erp': f'{_ERP_ORIGIN}/oauth/authorize'}
 _SCOPE_PREFIX = 'https://www.googleapis.com/auth/'
 _USERINFO = 'https://openidconnect.googleapis.com/v1/userinfo'
 
@@ -103,7 +108,7 @@ def _read_only_scopes(scope, toolkit):
     if 'email' in names:
         names.remove('email')
         names.add('userinfo.email')
-    return names == {'openid', 'userinfo.email', GOOGLE_TOOLS[toolkit][2]}
+    return names == {'openid', 'userinfo.email', _GOOGLE_SERVERS[toolkit][2]}
 
 
 async def _eligible_servers(user, model, toolkits=GOOGLE_TOOLS):
@@ -133,7 +138,7 @@ async def _eligible_servers(user, model, toolkits=GOOGLE_TOOLS):
             and await has_connection_access(user, connection)
         ):
             matches['erp'].append(connection)
-        for toolkit, (url, tool, _) in GOOGLE_TOOLS.items():
+        for toolkit, (url, tool, _) in _GOOGLE_SERVERS.items():
             if toolkit not in matches or connection.get('url') != url:
                 continue
             filters = config.get('function_name_filter_list', '')
@@ -301,7 +306,7 @@ async def connect_wilo_gmail_chat(request, user, model, chat_id, connection, eve
 
 
 async def _read(source, toolkit, arguments, *, event_caller=None):
-    url, tool, _ = GOOGLE_TOOLS[toolkit]
+    url, tool, _ = _GOOGLE_SERVERS[toolkit]
     interactive = toolkit == 'gmail' and event_caller is not None
     client = MCPClient(event_caller=event_caller, server_name='Gmail') if interactive else MCPClient()
     try:
@@ -341,7 +346,7 @@ async def interactive_connections(request, user, model, *, toolkit=None):
 
 async def wilo_actions(request, user, model, *, queue_first: bool):
     sources = await interactive_connections(request, user, model)
-    if queue_first and (toolkits := [name for name, source in sources.items() if 'access_token' in source]):
+    if queue_first and (toolkits := [name for name in GOOGLE_TOOLS if 'access_token' in sources.get(name, {})]):
         await _queue_first_brief(user.id, toolkits)
     if (erp := sources.get('erp')) and 'action' not in erp and 'failed' not in erp:
         from open_webui.utils.wilo_work import check_soon

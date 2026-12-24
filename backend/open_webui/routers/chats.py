@@ -80,6 +80,7 @@ from open_webui.utils.wilo_blockers import (
     Answer, BlockerChanged, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
 )
 from open_webui.utils.wilo_targets import exclude_case, teams_view
+from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_tips import (
     Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
 )
@@ -1080,7 +1081,10 @@ async def get_wilo_activity(
     if not teams:
         return activity
     # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
-    return {**activity, 'teams': await teams_view(user.id), **await _shared_view(user.id)}
+    return {
+        **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
+        **await _shared_view(user.id),
+    }
 
 
 async def _shared_view(user_id: str) -> dict:
@@ -1223,6 +1227,20 @@ async def change_wilo_tip(
     except BlockerError as error:
         raise _blocker_error(error) from None
     return await _shared_view(user.id)
+
+
+class WiloProposalForm(BaseModel):
+    answer: Literal['confirmed', 'rejected']
+
+
+@router.post('/wilo/numbers/{number_id}')
+async def answer_wilo_proposal(
+    number_id: str, form_data: WiloProposalForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    if not await answer_proposal(user.id, number_id, form_data.answer):
+        raise _wilo_error(409, detail='Usulan ini baru saja berubah. Periksa lagi.')
+    return {'numbers': await numbers_view(user.id)}
 
 
 class WiloCaseForm(BaseModel):

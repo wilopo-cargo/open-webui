@@ -2,7 +2,7 @@
 
 import logging
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from time import time
 from typing import Literal
@@ -14,7 +14,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
 from open_webui.models.teams import JOINED, Team, TeamMember, descendant_teams
 from open_webui.models.users import User, Users
-from open_webui.models.wilo import WiloEmployee, WiloItem, WiloTarget
+from open_webui.models.wilo import WiloEmployee, WiloItem, WiloNumber, WiloTarget
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB
 
@@ -78,6 +78,7 @@ class Company:
     roles: dict[str, dict[str, str]]
     versions: list[WiloTarget]
     holidays: frozenset[str]
+    numbers: list[WiloNumber] = field(default_factory=list)
 
     def counts_from(self, at: datetime) -> date:
         """The working day a deadline counts from: the next one when something comes in after 17.00 or on a day off."""
@@ -233,7 +234,22 @@ class Company:
     def view(self, row: WiloTarget) -> dict:
         return {
             'team': self.teams[row.team_id].name, 'due_days': row.due_days, 'goal': row.goal, 'period': row.period,
+            'helps': self.helped(row.helps),
         }
+
+    @property
+    def top(self) -> str:
+        """The company's own team."""
+        return next(id for id, team in self.teams.items() if team.parent_id not in self.teams)
+
+    def helped(self, name: str | None) -> str | None:
+        """The company target that another one helps, while it is there. By name, because a change makes a new version."""
+        today = datetime.now(WIB).date().isoformat()
+        return next((
+            row.name for row in self.numbers
+            if name and row.team_id == self.top and row.confirmed_by and row.name.casefold() == name.casefold()
+            and today <= (row.ends_on or '9999')
+        ), None)
 
 
 async def targets_enabled() -> bool:
@@ -260,7 +276,8 @@ async def load_company(db) -> Company | None:
         .where(WiloTarget.team_id.in_(teams), WiloTarget.source == SOURCE)
         .order_by(WiloTarget.confirmed_at, WiloTarget.id)
     )
-    return Company(teams, dict(roles), list(versions), frozenset(config.get(HOLIDAYS_KEY) or ()))
+    numbers = await db.scalars(select(WiloNumber).where(WiloNumber.team_id.in_(teams)).order_by(WiloNumber.set_at, WiloNumber.id))
+    return Company(teams, dict(roles), list(versions), frozenset(config.get(HOLIDAYS_KEY) or ()), list(numbers))
 
 
 async def uncounted_people() -> list[str]:
@@ -314,13 +331,29 @@ async def teams_led(user_id: str, now: datetime) -> Led | None:
     async with get_async_db() as db:
         company = await load_company(db)
         led = [id for id in company.order() if company.leads(user_id, id)] if company else []
-        if not led:
-            return None
-        homes = {id: home for id in company.roles if (home := company.home(id)) in led}
-        names, employees, items = await _load_people(db, homes)
-        excluders = await names_of(db, {item.excluded_by for rows in items.values() for item in rows if item.excluded_by})
+        return await load_led(db, company, led, now) if led else None
+
+
+async def load_led(db, company: Company, led: list[str], now: datetime) -> Led:
+    homes = {id: home for id in company.roles if (home := company.home(id)) in led}
+    names, employees, items = await _load_people(db, homes)
+    excluders = await names_of(db, {item.excluded_by for rows in items.values() for item in rows if item.excluded_by})
     cases = {id: company.cases(id, items[id], now) for id in names}
     return Led(company, led, homes, names, employees, items, cases, excluders)
+
+
+def pick_team(company: Company | None, user_id: str, team: str) -> tuple[str | None, str | None]:
+    """The team that a leader means, or what the model should ask. Without a name it is the one they lead themselves."""
+    led = [id for id in company.order() if company.leads(user_id, id)] if company else []
+    if not led:
+        return None, 'This person does not lead a team, so only their leader can change the target.'
+    if name := team.strip().casefold():
+        chosen = [id for id in led if company.teams[id].name.casefold() == name]
+    else:
+        chosen = [id for id in led if company.roles[user_id].get(id) == 'owner']
+    if len(chosen) != 1:
+        return None, f'Ask which team. They lead: {", ".join(company.teams[id].name for id in led)}.'
+    return chosen[0], None
 
 
 async def teams_view(user_id: str) -> list[dict]:
@@ -566,6 +599,7 @@ async def manage_target(
 
 async def _manage_target(method, team, due_days, goal, period, request, user_id, ask) -> dict:
     from open_webui.utils.models import get_available_wilo_model
+    from open_webui.utils.wilo_numbers import numbers_view
     from open_webui.utils.wilo_work import requests_view
 
     today = datetime.now(WIB).date()
@@ -587,22 +621,17 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
                 }
                 for team in await teams_view(user_id)
             ],
+            # Targets for a number, and which ones help a company target.
+            'number_targets': await numbers_view(user_id),
         }
     if method not in ('set', 'stop'):
         return {'error': 'Use view, set or stop.'}
 
     async with get_async_db() as db:
         company = await load_company(db)
-        led = [id for id in company.order() if company.leads(user_id, id)] if company else []
-        if not led:
-            return {'error': 'This person does not lead a team, so only their leader can change the target.'}
-        if team.strip():
-            chosen = [id for id in led if company.teams[id].name.casefold() == team.strip().casefold()]
-        else:
-            chosen = [id for id in led if company.roles[user_id].get(id) == 'owner']
-        if len(chosen) != 1:
-            return {'error': f'Ask which team. They lead: {", ".join(company.teams[id].name for id in led)}.'}
-        [team_id] = chosen
+        team_id, problem = pick_team(company, user_id, team)
+        if problem:
+            return {'error': problem}
         starts_on = company.starts(team_id, today)
         if method == 'stop':
             if not (current := company.own(team_id, starts_on)):
@@ -618,6 +647,7 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
         row = WiloTarget(
             id=str(uuid4()), team_id=team_id, source=SOURCE, due_days=due_days, goal=goal, period=period,
             starts_on=starts_on.isoformat(), confirmed_by=user_id, confirmed_at=int(time()),
+            helps=before.helps if (before := company.own(team_id, starts_on)) else None,
         )
         card = await _card(company, db, row, today)
     if ask is None:

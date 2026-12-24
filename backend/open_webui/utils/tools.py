@@ -1121,6 +1121,10 @@ async def get_builtin_tools(
 
     if metadata.get('chat_id') == _wilo_chat_id(user.get('id', '')) and await targets_enabled():
         builtin_functions.append(manage_target)
+        from open_webui.utils.wilo_numbers import leads_a_team, manage_number_target
+
+        if await leads_a_team(user.get('id', '')):
+            builtin_functions.append(manage_number_target)
         if await Config.get(BLOCKERS_KEY):
             builtin_functions.append(manage_blocker)
 
