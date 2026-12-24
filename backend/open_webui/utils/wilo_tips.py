@@ -394,12 +394,12 @@ async def brief_tips(user_id: str, now: datetime, activity: dict) -> str | None:
     async with get_async_db() as db:
         if not (shelf := await _load(db)):
             return None
-        drafts = await db.scalar(
-            select(func.count()).where(
-                WiloTip.author_id == user_id, WiloTip.team_id.is_(None), WiloTip.created_at >= since
-            )
-        )
-        solved = await _solved(db, user_id, since) if shelf.audience(user_id) else []
+        shares = bool(shelf.audience(user_id))
+        waiting = [WiloTip.author_id == user_id, WiloTip.team_id.is_(None), WiloTip.created_at >= since]
+        if not shares:
+            waiting.append(WiloTip.reason.is_not(None))  # A blocker still goes to their leader.
+        drafts = await db.scalar(select(func.count()).where(*waiting))
+        solved = await _solved(db, user_id, since) if shares else []
         unchecked = Counter(
             row.team_id for row in await _shared(db, shelf, user_id)
             if row.shared_at >= since and not row.checked_by and not row.wrong_by

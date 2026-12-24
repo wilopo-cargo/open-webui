@@ -288,6 +288,7 @@
 	async function findTips() {
 		if (saving) return;
 		saving = true;
+		saveError = '';
 		const found = await findWiloTips(token, query).catch(() => null);
 		saving = false;
 		if (destroyed || !activity) return;

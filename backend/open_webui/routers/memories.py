@@ -256,8 +256,8 @@ async def _keep_work_out(user, operations: list[dict], source: str | None) -> li
             detail='Memory is only for how this person likes you to work. '
                    'Keep a fact about the work with team_tips, if you have that tool.',
         )
-    # The review after a chat does not try again, so it keeps the rest.
-    return [operation for operation in operations if operation not in refused]
+    # The review after a chat does not try again, so it keeps the rest. But it never removes what it wanted to merge.
+    return [row for row in operations if row not in refused and not (refused and row.get('action') == 'remove')]
 
 
 @router.post('/update', response_model=list[dict])
