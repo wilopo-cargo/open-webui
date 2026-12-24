@@ -249,7 +249,7 @@ class World:
         return [item['title'] for item in (await self.activity(user))['open']]
 
     async def line(self):
-        return await self.work.brief_requests(SimpleNamespace(id='alice'), self.grants['alice'], self.clock.now)
+        return await self.work.brief_requests(SimpleNamespace(id='alice'), self.grants['alice'], self.clock.now, {})
 
     async def items(self, user='alice'):
         from open_webui.models.wilo import WiloItem
@@ -419,24 +419,30 @@ async def _check_made():
 
         # The brief says what was finished since the brief before, then what still waits.
         assert (await w.line()).split('\n\n')[1].split('\n') == [
-            'Dari permintaan yang kamu buat di V3, 1 baru selesai dan 2 belum selesai:',
+            'Dari permintaan yang kamu buat di V3 sejak 1 Jan, 1 baru selesai dan 2 belum selesai:',
             '- [Revisi invoice](https://work.wilopocargo.com/task/5/detail), sudah selesai',
             '- [Ubah marking 102/WC-CONTOH](https://work.wilopocargo.com/task/1/detail), di Bob, sudah 2 hari',
             '- [Belum dibagi](https://work.wilopocargo.com/task/2/detail), belum ada penerima, sejak kemarin',
         ]
+        # Taking a finished request back makes it their own open work, and giving one away again does the opposite.
         w.erp.close(4, START)
-        w.erp.close(2, datetime(2027, 1, 9, 8, 0, tzinfo=WIB))
-        await w.check(datetime(2027, 1, 11, 7, 0, tzinfo=WIB))
-        w.clock.set(datetime(2027, 1, 11, 7, 30, tzinfo=WIB))
-        assert (await w.line()).split('\n')[:2] == [  # Finished on Saturday, after that day's brief.
-            'Dari permintaan yang kamu buat di V3, 1 baru selesai dan 1 belum selesai:',
-            '- [Belum dibagi](https://work.wilopocargo.com/task/2/detail), sudah selesai',
-        ]
-        # Taking a request back makes it their own work. Finished ones leave the list after a week.
-        w.erp.tasks['1'].update(owner='101', assigned_at=w.clock.now, updated_at=w.clock.now)
-        await w.check(datetime(2027, 1, 18, 9, 0, tzinfo=WIB))
+        w.erp.close(1, START)
+        await w.check(START + NEXT)
         shown = await w.activity()
-        assert [item['title'] for item in shown['open']] == ['Ubah marking 102/WC-CONTOH'] and shown['made'] == []
+        assert shown['done_this_week'] == 1 and shown['made'][-1]['done_at'] and shown['open'] == []
+        for number, owner in ((1, '101'), (4, '102')):
+            w.erp.reopen(number, w.clock.now)
+            w.erp.tasks[str(number)].update(owner=owner, assigned_at=w.clock.now)
+        await w.check(START + 2 * NEXT)
+        shown = await w.activity()
+        assert [item['title'] for item in shown['open']] == ['Ubah marking 102/WC-CONTOH'] and shown['done_this_week'] == 0
+        assert [item['title'] for item in shown['made'] if not item['done_at']] == ['Belum dibagi', 'Untuk diri sendiri']
+        assert 'Ubah marking 102/WC-CONTOH' not in [item['title'] for item in shown['made']]
+        # Finished ones leave the list after a week.
+        w.erp.close(2, w.clock.now)
+        w.erp.close(4, w.clock.now)
+        await w.check(datetime(2027, 1, 18, 9, 0, tzinfo=WIB))
+        assert (await w.activity())['made'] == []
 
 
 async def _check_bad_answers():
@@ -810,6 +816,29 @@ async def _check_brief():
         assert (await brief(30))[0] is None
         shown = await w.activity()
         assert (shown['signed_in'], shown['open'], shown['done_this_week']) == (True, [], 7)
+
+    async with World() as w:
+        # Each finished request is named in one brief: the first with a list after it was closed.
+        def finished(content):
+            return re.findall(r'\[Buatan (\d)\]\S+, sudah selesai', content)
+
+        for number in range(1, 5):
+            w.erp.assign(number, '102', START - DAY, f'Buatan {number}', maker='101')
+        content, _ = await brief(11)
+        assert content.startswith('Dari permintaan yang kamu buat di V3 sejak 4 Jan, 4 belum selesai:')
+        # One is closed between the check and the brief. V3 is down the next morning, and the brief after that is late.
+        w.erp.close(4, datetime(2027, 1, 11, 7, 10, tzinfo=WIB))
+        w.erp.close(1, datetime(2027, 1, 11, 10, 0, tzinfo=WIB))
+        w.erp.down = True
+        assert (await brief(12))[0].startswith('Saya belum bisa cek')
+        w.erp.down = False
+        w.erp.close(2, datetime(2027, 1, 13, 8, 0, tzinfo=WIB))
+        await w.check(datetime(2027, 1, 13, 9, 50, tzinfo=WIB))
+        assert finished((await brief(13, hour=10, check=False))[0]) == ['2', '1', '4']
+        assert finished((await brief(14))[0]) == []
+        # Nothing is lost while Wilo is paused either.
+        w.erp.close(3, datetime(2027, 1, 14, 10, 0, tzinfo=WIB))
+        assert finished((await brief(19))[0]) == ['3']
 
 
 async def _due_now(w, *user_ids):

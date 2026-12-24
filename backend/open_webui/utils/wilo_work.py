@@ -320,9 +320,11 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
             item.started_at = int(since.timestamp())
             item.last_seen_at = now
             item.status, item.done_at = ('done', done_at) if task.status == 'resolved' else ('open', None)
+        numbers = {key.partition(':')[2] for key in seen}
         for key, item in saved.items():
-            if key not in seen and item.status == 'open':
-                item.status = 'removed'  # Deleted in V3, or given to a colleague.
+            # Deleted in V3, given to a colleague, or now in their other list.
+            if key not in seen and (item.status == 'open' or key.partition(':')[2] in numbers):
+                item.status = 'removed'
         employee.erp_employee_id = employee_id
         employee.started_at = started_at
         employee.checked_at = now
@@ -394,8 +396,11 @@ def _brief_list(heading: str, rows: list[tuple[dict, str]]) -> str:
     return '\n'.join(lines)
 
 
-async def brief_requests(user, model, now: datetime) -> str | None:
-    """Lines for the morning brief, from the saved list. ERP and the model are not needed here."""
+async def brief_requests(user, model, now: datetime, activity: dict) -> str | None:
+    """Lines for the morning brief, from the saved list. ERP and the model are not needed here.
+
+    Remembers in activity which check they come from, so the next brief starts from there.
+    """
     view = await requests_view(user, model)
     if not view or view['checked_at'] is None:
         return None
@@ -415,22 +420,23 @@ async def brief_requests(user, model, now: datetime) -> str | None:
         age = 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
         return f'{person}, {age}' if person else age
 
+    since = datetime.fromtimestamp(view['since'], WIB)
+    since = f'{since.day} {_MONTHS[since.month - 1]}{"" if since.year == now.year else f" {since.year}"}'
     parts = []
     if opened := view['open']:
-        since = datetime.fromtimestamp(view['since'], WIB)
-        since = f'{since.day} {_MONTHS[since.month - 1]}{"" if since.year == now.year else f" {since.year}"}'
         parts.append(_brief_list(
             f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3:',
             [(item, note(item, item['person'] and f'dari {literal_text(item["person"])}')) for item in opened],
         ))
-    # Closed since the check before the previous brief. There is none on Sunday.
-    previous = (now - timedelta(days=2 if now.weekday() == 0 else 1)).replace(hour=7, minute=0, second=0)
+    # Finished since the check behind the last list. V3 may have been down in between, or Wilo paused.
+    told_at = activity.get('requests_at') or (now - timedelta(days=1)).timestamp()
+    activity['requests_at'] = view['checked_at']
     waiting = [item for item in view['made'] if not item['done_at']]
-    finished = [item for item in view['made'] if item['done_at'] and item['done_at'] >= previous.timestamp()]
+    finished = [item for item in view['made'] if item['done_at'] and item['done_at'] >= told_at]
     if waiting or finished:
         counts = [f'{len(finished)} baru selesai'] * bool(finished) + [f'{len(waiting)} belum selesai'] * bool(waiting)
         parts.append(_brief_list(
-            f'Dari permintaan yang kamu buat di V3, {" dan ".join(counts)}:',
+            f'Dari permintaan yang kamu buat di V3 sejak {since}, {" dan ".join(counts)}:',
             [(item, 'sudah selesai') for item in finished]
             + [
                 (item, note(item, f'di {literal_text(item["person"])}' if item['person'] else 'belum ada penerima'))
