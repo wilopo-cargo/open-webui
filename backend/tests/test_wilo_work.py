@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -289,30 +289,41 @@ class World:
 SIGNED_IN = {'access_token': 'fixture'}
 
 
-def _migration_check():
+@contextmanager
+def migrated(*models):
+    """An empty database after Wilo's migrations. They must match these models, and undoing them must leave nothing."""
     import sqlalchemy as sa
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
+    versions, migrations = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions', []
+    for name in ('requests', 'targets', 'blockers'):
+        spec = importlib.util.spec_from_file_location(name, next(versions.glob(f'*_add_wilo_{name}.py')))
+        migrations.append(importlib.util.module_from_spec(spec))
+        spec.loader.exec_module(migrations[-1])
+    engine = sa.create_engine('sqlite://')
+    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
+        for migration in migrations:
+            migration.upgrade()
+        for table in (model.__table__ for model in models):
+            columns = {column['name']: column['nullable'] for column in sa.inspect(connection).get_columns(table.name)}
+            assert columns == {column.name: column.nullable for column in table.columns}
+        yield connection
+        for migration in reversed(migrations):
+            migration.downgrade()
+        assert not sa.inspect(connection).get_table_names()
+    engine.dispose()
+
+
+def _migration_check():
+    import sqlalchemy as sa
+
     from open_webui.models.wilo import WiloEmployee, WiloItem
 
-    path = next(Path(__file__).resolve().parents[1].glob('open_webui/migrations/versions/*_add_wilo_requests.py'))
-    spec = importlib.util.spec_from_file_location('wilo_requests_migration', path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
-    engine = sa.create_engine('sqlite://')
-    with engine.begin() as connection:
-        with Operations.context(MigrationContext.configure(connection)):
-            migration.upgrade()
-            inspector = sa.inspect(connection)
-            for table in (WiloEmployee.__table__, WiloItem.__table__):
-                columns = {column['name']: column['nullable'] for column in inspector.get_columns(table.name)}
-                assert columns == {column.name: column.nullable for column in table.columns}
-            assert [key['column_names'] for key in inspector.get_unique_constraints('wilo_item')] == [['user_id', 'source_key']]
-            assert [key['column_names'] for key in inspector.get_unique_constraints('wilo_employee')] == [['erp_employee_id']]
-            migration.downgrade()
-            assert not sa.inspect(connection).get_table_names()
-    engine.dispose()
+    with migrated(WiloEmployee, WiloItem) as connection:
+        inspector = sa.inspect(connection)
+        assert [key['column_names'] for key in inspector.get_unique_constraints('wilo_item')] == [['user_id', 'source_key']]
+        assert [key['column_names'] for key in inspector.get_unique_constraints('wilo_employee')] == [['erp_employee_id']]
 
 
 async def _check_setting():

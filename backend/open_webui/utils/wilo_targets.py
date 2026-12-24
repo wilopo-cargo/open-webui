@@ -8,7 +8,7 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
@@ -28,11 +28,16 @@ TASK_URL = 'https://work.wilopocargo.com/task/{}/detail'
 DAY = timedelta(days=1)
 Period = Literal['week', 'month']
 _LATE_ROWS = 20  # Enough for the model to answer about one team.
-_MONTHS = 'Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des'.split()
+MONTHS = 'Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des'.split()
 
 
 def day_text(day: date, today: date) -> str:
-    return f'{day.day} {_MONTHS[day.month - 1]}' + (f' {day.year}' if day.year != today.year else '')
+    return f'{day.day} {MONTHS[day.month - 1]}' + (f' {day.year}' if day.year != today.year else '')
+
+
+def age_text(at: float, now: datetime) -> str:
+    days = (now.date() - datetime.fromtimestamp(at, WIB).date()).days
+    return 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
 
 
 def period_range(day: date, period: Period) -> tuple[date, date]:
@@ -50,13 +55,19 @@ class Case:
 
     item: WiloItem
     due: date
-    state: Literal['on_time', 'late', 'unknown', 'waiting']
+    state: Literal['on_time', 'late', 'unknown', 'waiting', 'excluded']
 
 
 def tally(cases, first: date, last: date) -> dict:
     """Cases by the day they were due. One that is not due yet is not counted."""
     states = Counter(case.state for case in cases if first <= case.due <= last)
-    return {state: states[state] for state in ('on_time', 'late', 'unknown')}
+    return {state: states[state] for state in ('on_time', 'late', 'unknown', 'excluded')}
+
+
+def percent(score: dict) -> int | None:
+    """Rounded down, so 94.6% never looks like a goal of 95%."""
+    total = score['on_time'] + score['late']
+    return 100 * score['on_time'] // total if total else None
 
 
 @dataclass(frozen=True)
@@ -67,6 +78,16 @@ class Company:
     roles: dict[str, dict[str, str]]
     versions: list[WiloTarget]
     holidays: frozenset[str]
+
+    def counts_from(self, at: datetime) -> date:
+        """The working day a deadline counts from: the next one when something comes in after 17.00 or on a day off."""
+        return self._working(at.date() + DAY * (at.hour >= 17))
+
+    def after(self, day: date, days: int) -> date:
+        """The day that many working days later."""
+        for _ in range(days):
+            day = self._working(day + DAY)
+        return day
 
     def chain(self, team_id: str | None) -> list[str]:
         """A team and the teams above it."""
@@ -83,6 +104,29 @@ class Company:
     def leads(self, user_id: str, team_id: str) -> bool:
         """Owners of a team and of every team above it. Being an admin is not enough."""
         return any(self.roles.get(user_id, {}).get(id) == 'owner' for id in self.chain(team_id))
+
+    def owners(self, team_id: str) -> list[str]:
+        return [id for id, roles in self.roles.items() if roles.get(team_id) == 'owner']
+
+    def above(self, user_id: str) -> list[str]:
+        """The team whose leaders supervise this person, and the teams above it. Nobody supervises themselves."""
+        chain = self.chain(self.home(user_id))
+        while chain and (not (owners := self.owners(chain[0])) or user_id in owners):
+            chain = chain[1:]
+        return chain
+
+    def supervisors(self, user_id: str) -> list[str]:
+        """The leaders of someone's team. For someone who leads that team, those of the team above it."""
+        return [id for team_id in self.above(user_id)[:1] for id in self.owners(team_id)]
+
+    def leaders(self, user_id: str) -> set[str]:
+        """Someone's supervisors and the leaders of every team above those."""
+        return {id for team_id in self.above(user_id) for id in self.owners(team_id)} - {user_id}
+
+    def heads(self) -> list[str]:
+        """The leaders of the company and of the divisions right below it."""
+        divisions = {id for id in self.teams if len(self.chain(id)) <= 2}
+        return [id for id, roles in self.roles.items() if any(roles.get(team) == 'owner' for team in divisions)]
 
     def home(self, user_id: str) -> str | None:
         """The team someone's requests count for: the lowest one they lead, or else the lowest one they are a member of.
@@ -142,15 +186,14 @@ class Company:
         for item in items:
             if not item.source_key.startswith(f'{SOURCE}:'):
                 continue
-            at = datetime.fromtimestamp(item.started_at, WIB)
-            # The clock starts on the next working day when a request comes in after 17.00 or on a day off.
-            due = self._working(at.date() + DAY * (at.hour >= 17))
-            if not (target := self.target(team_id, due)):
+            start = self.counts_from(datetime.fromtimestamp(item.started_at, WIB))
+            if not (target := self.target(team_id, start)):
                 continue
-            for _ in range(target.due_days):
-                due = self._working(due + DAY)
+            due = self.after(start, target.due_days)
             over = datetime.combine(due + DAY, datetime.min.time(), WIB).timestamp()
-            if item.status == 'done':
+            if item.excluded_by:
+                state = 'excluded'
+            elif item.status == 'done':
                 state = 'on_time' if item.done_at < over else 'late'
             elif now.timestamp() < over:
                 state = 'waiting'
@@ -217,9 +260,14 @@ async def uncounted_people() -> list[str]:
         return list(await db.scalars(select(User.name).where(User.id.in_(ids)).order_by(User.name)))
 
 
+async def names_of(db, user_ids) -> dict[str, str]:
+    """Accounts that no longer exist are left out."""
+    return dict((await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))).all())
+
+
 async def _load_people(db, user_ids) -> tuple[dict, dict, dict]:
     """Their names, last checks and received requests. Accounts that no longer exist are left out."""
-    names = dict((await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))).all())
+    names = await names_of(db, user_ids)
     employees = {row.user_id: row for row in await db.scalars(select(WiloEmployee).where(WiloEmployee.user_id.in_(names)))}
     items = defaultdict(list)
     for item in await db.scalars(
@@ -231,23 +279,68 @@ async def _load_people(db, user_ids) -> tuple[dict, dict, dict]:
     return names, employees, items
 
 
-async def teams_view(user_id: str) -> list[dict]:
-    """The teams this person leads, with each score and the late requests behind it. Empty for everyone else."""
-    now = datetime.now(WIB)
+@dataclass(frozen=True)
+class Led:
+    """The teams someone leads, and the people and requests in them."""
+
+    company: Company
+    teams: list[str]
+    homes: dict[str, str]
+    names: dict[str, str]
+    employees: dict[str, WiloEmployee]
+    items: dict[str, list[WiloItem]]
+    cases: dict[str, list[Case]]
+    excluders: dict[str, str]  # Names of the leaders who took a request out of the score.
+
+    def inside(self, team_id: str) -> list[Case]:
+        """The cases of a team and the teams below it."""
+        return [case for id in self.names if team_id in self.company.chain(self.homes[id]) for case in self.cases[id]]
+
+
+async def teams_led(user_id: str, now: datetime) -> Led | None:
     async with get_async_db() as db:
         company = await load_company(db)
         led = [id for id in company.order() if company.leads(user_id, id)] if company else []
         if not led:
-            return []
+            return None
         homes = {id: home for id in company.roles if (home := company.home(id)) in led}
         names, employees, items = await _load_people(db, homes)
+        excluders = await names_of(db, {item.excluded_by for rows in items.values() for item in rows if item.excluded_by})
     cases = {id: company.cases(id, items[id], now) for id in names}
+    return Led(company, led, homes, names, employees, items, cases, excluders)
+
+
+async def teams_view(user_id: str) -> list[dict]:
+    """The teams this person leads, with each score and the requests behind it. Empty for everyone else."""
+    now = datetime.now(WIB)
+    if not (led := await teams_led(user_id, now)):
+        return []
+    company, homes, names, employees, items, cases = led.company, led.homes, led.names, led.employees, led.items, led.cases
+
+    def rows(chosen):
+        """One team's cases for the leader, the earliest deadline first."""
+        return [
+            {
+                'id': case.item.id,
+                'title': case.item.title,
+                'person': names[case.item.user_id],
+                'due': case.due.isoformat(),
+                'url': TASK_URL.format(case.item.source_key.partition(':')[2]),
+                'done': case.item.status == 'done',
+                'excluded_by': led.excluders.get(case.item.excluded_by, 'pimpinan') if case.item.excluded_by else None,
+                'why': case.item.excluded_why,
+                'may_exclude': user_id in company.leaders(case.item.user_id),
+            }
+            for case in sorted(chosen, key=lambda case: case.due)
+        ]
 
     teams = []
-    for team_id in led:
-        inside = [case for id in names if team_id in company.chain(homes[id]) for case in cases[id]]
-        score, span = company.score(team_id, inside, now.date()), company.span(team_id, now.date())
+    for team_id in led.teams:
+        score, span = company.score(team_id, led.inside(team_id), now.date()), company.span(team_id, now.date())
+        before = company.span(team_id, span[1] - DAY) if span else None
+        since = (before or span)[1] if span else None
         people = sorted((id for id in names if homes[id] == team_id), key=lambda id: names[id].casefold())
+        own = [case for id in people for case in cases[id]]
         teams.append({
             'id': team_id,
             'name': company.teams[team_id].name,
@@ -262,23 +355,41 @@ async def teams_view(user_id: str) -> list[dict]:
                 }
                 for id in people
             ],
-            'late': sorted(
-                (
-                    {
-                        'id': case.item.id,
-                        'title': case.item.title,
-                        'person': names[id],
-                        'due': case.due.isoformat(),
-                        'url': TASK_URL.format(case.item.source_key.partition(':')[2]),
-                    }
-                    for id in people
-                    for case in cases[id]
-                    if case.item.status == 'open' and case.state == 'late'
-                ),
-                key=lambda row: row['due'],
+            'late': rows(case for case in own if case.item.status == 'open' and case.state == 'late'),
+            # What else makes this score or the one before lower, and what a leader left out. An open request that
+            # was left out stays here, because it is in no other list.
+            'settled': rows(
+                case for case in own
+                if case.state == 'excluded' and case.item.status == 'open'
+                or since and case.due >= since
+                and (case.state == 'excluded' or case.state == 'late' and case.item.status == 'done')
             ),
         })
     return teams
+
+
+async def exclude_case(user_id: str, item_id: str, why: str | None) -> bool | None:
+    """Take a late request out of the score, with a reason its owner reads. Without a reason it counts again.
+
+    None when it is not theirs to decide: only leaders above the owner can. False when it changed meanwhile.
+    """
+    async with get_async_db() as db:
+        company = await load_company(db)
+        item = await db.get(WiloItem, item_id) if company else None
+        if not item or item.status == 'removed' or user_id not in company.leaders(item.user_id):
+            return None
+        states = [case.state for case in company.cases(item.user_id, [item], datetime.now(WIB))]
+        if states != ['excluded' if why is None else 'late']:
+            return False
+        # Two leaders can decide at the same moment. The first one counts.
+        still = WiloItem.excluded_by.is_not(None) if why is None else WiloItem.excluded_by.is_(None)
+        changed = await db.execute(
+            update(WiloItem)
+            .where(WiloItem.id == item_id, still)
+            .values(excluded_by=None if why is None else user_id, excluded_why=why)
+        )
+        await db.commit()
+    return bool(changed.rowcount)
 
 
 def _promise(due_days: int, goal: int, period: Period) -> str:
@@ -310,8 +421,34 @@ async def target_news(db, company: Company, user_id: str, since: float, today: d
     """Targets confirmed since then that decide this person's requests. For each start day, the last word counts."""
     last = {(row.team_id, row.starts_on): row for row in company.versions}
     news = [row for row in last.values() if row.confirmed_at >= since and user_id in company.affected(row)]
-    names = dict((await db.execute(select(User.id, User.name).where(User.id.in_({row.confirmed_by for row in news})))).all())
+    names = await names_of(db, {row.confirmed_by for row in news})
     return [announcement(company, row, names.get(row.confirmed_by, 'Pimpinan tim'), today) for row in news]
+
+
+def confirm_card(header: str, question: str, *options: tuple[str, str]) -> dict:
+    """A card with one question. Nothing happens unless the person taps its first button."""
+    return {
+        'questions': [{
+            'id': 'confirm',
+            'header': header,
+            'question': question,
+            'options': [{'label': label, 'description': description} for label, description in options],
+            'allow_other': False,
+            'recommended': False,  # The person decides. Wilo only shows what would happen.
+        }],
+        'allow_other': False,
+        'timeout_ms': 240_000,
+    }
+
+
+async def tapped(ask, card: dict) -> str | None:
+    """Show the card and wait. The label of the tapped button, or None: typed text never counts as a tap."""
+    answer = await ask({'type': 'request:user_input', 'data': card})
+    answers = answer.get('answers') if isinstance(answer, dict) and answer.get('status') == 'answered' else None
+    choice = (answers or {}).get('confirm')
+    index = choice.get('option_index') if isinstance(choice, dict) else None
+    labels = [option['label'] for option in card['questions'][0]['options']]
+    return labels[index] if type(index) is int and 0 <= index < len(labels) else None
 
 
 async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
@@ -342,27 +479,11 @@ async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
                 f'Dengan target ini, {states["on_time"]} dari {total} permintaan yang sudah tercatat tepat waktu '
                 f'({100 * states["on_time"] // total}%).'
             )
-    return {
-        'questions': [{
-            'id': 'target',
-            'header': f'Target tim {team}',
-            'question': ' '.join(parts),
-            'options': [
-                {
-                    'label': 'Simpan',
-                    'description': (
-                        f'Berlaku untuk {others} orang lain. Wilo memberi tahu mereka.' if others
-                        else 'Belum ada orang lain yang ikut target ini.'
-                    ),
-                },
-                {'label': 'Jangan', 'description': 'Tidak ada yang berubah.'},
-            ],
-            'allow_other': False,
-            'recommended': False,  # The leader decides. Wilo only shows what would change.
-        }],
-        'allow_other': False,
-        'timeout_ms': 240_000,
-    }
+    told = (
+        f'Berlaku untuk {others} orang lain. Wilo memberi tahu mereka.' if others
+        else 'Belum ada orang lain yang ikut target ini.'
+    )
+    return confirm_card(f'Target tim {team}', ' '.join(parts), ('Simpan', told), ('Jangan', 'Tidak ada yang berubah.'))
 
 
 async def _save_target(user_id: str, row: WiloTarget) -> set[str] | None:
@@ -447,7 +568,10 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
                 'and Wilo must not be paused.'
             ),
             'teams_led': [
-                {**team, 'late': team['late'][:_LATE_ROWS], 'late_count': len(team['late'])}
+                {
+                    **{key: value for key, value in team.items() if key != 'settled'},
+                    'late': team['late'][:_LATE_ROWS], 'late_count': len(team['late']),
+                }
                 for team in await teams_view(user_id)
             ],
         }
@@ -486,11 +610,7 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
     if ask is None:
         return {'error': 'Changing a target needs the chat to be open in a browser.'}
 
-    answer = await ask({'type': 'request:user_input', 'data': card})
-    answers = answer.get('answers') if isinstance(answer, dict) and answer.get('status') == 'answered' else None
-    choice = (answers or {}).get('target')
-    # Only a tapped option has an index, and Simpan is the first one.
-    if not isinstance(choice, dict) or choice.get('option_index') != 0:
+    if await tapped(ask, card) != 'Simpan':
         return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
     if (told := await _save_target(user_id, row)) is None:
         return {'saved': False, 'reason': 'Something changed while the card was open. Look at the target again first.'}

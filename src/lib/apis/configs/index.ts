@@ -39,14 +39,19 @@ export const getWiloRequestsMode = async (token: string): Promise<WiloRequestsMo
 export const setWiloRequestsMode = async (token: string, mode: WiloRequestsMode) =>
 	(await requestWiloConfig(token, 'requests', { mode })).mode as WiloRequestsMode;
 
-export type WiloTargetsConfig = { team_id: string; holidays: string[]; uncounted: string[] };
+export type WiloTargetsConfig = {
+	team_id: string;
+	holidays: string[];
+	blockers: boolean;
+	uncounted: string[];
+};
 
 export const getWiloTargets = (token: string): Promise<WiloTargetsConfig> =>
 	requestWiloConfig(token, 'targets');
 
 export const setWiloTargets = (
 	token: string,
-	config: Pick<WiloTargetsConfig, 'team_id' | 'holidays'>
+	config: Omit<WiloTargetsConfig, 'uncounted'>
 ): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
 
 const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {

@@ -1,7 +1,6 @@
 """Team targets in Wilo: deadlines, scores, who may set and see them, and the locked company teams."""
 
 import asyncio
-import importlib.util
 import json
 import os
 import re
@@ -14,10 +13,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_wilo_work import DAY, HOUR, MODEL, NEXT, SIGNED_IN, START, WIB, World  # noqa: E402
+from test_wilo_work import DAY, HOUR, MODEL, NEXT, SIGNED_IN, START, WIB, World, migrated  # noqa: E402
 
 MONDAY = datetime(2027, 1, 11, 9, 0, tzinfo=WIB)
-SAVE = {'status': 'answered', 'answers': {'target': {'type': 'option', 'option_index': 0, 'label': 'Simpan'}}}
+SAVE = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 0, 'label': 'Simpan'}}}
 # Team: its parent, owners and members. Open WebUI also adds everyone to the teams above theirs.
 TEAMS = {
     'co': (None, 'Contoh Group', ['eka'], ['dina', 'fitri', 'gita', 'alice', 'bob', 'carol']),
@@ -84,6 +83,18 @@ class Office(World):
             )
         return json.loads(result), cards[0] if cards else None
 
+    async def offered(self, name, user, chat_id):
+        """The tool as the model gets it in this chat, or None."""
+        from open_webui.utils.tools import get_builtin_tools
+
+        request = SimpleNamespace(state=SimpleNamespace(), app=self.app)
+        tools = await get_builtin_tools(
+            request, {'__user__': {'id': user, 'name': user, 'email': f'{user}@example.test', 'role': 'user',
+                                   'last_active_at': 1, 'created_at': 1, 'updated_at': 1},
+                      '__metadata__': {'chat_id': chat_id}}, {}, MODEL,
+        )
+        return tools.get(name)
+
     async def versions(self):
         from open_webui.models.wilo import WiloTarget
         from sqlalchemy import select
@@ -105,6 +116,16 @@ class Office(World):
                 setattr(await db.get(Team, id), name, value)
             await db.commit()
 
+    async def set_role(self, team_id, user, role):
+        from open_webui.models.teams import TeamMember
+        from sqlalchemy import update
+
+        async with self.db() as db:
+            await db.execute(
+                update(TeamMember).where(TeamMember.team_id == team_id, TeamMember.user_id == user).values(role=role)
+            )
+            await db.commit()
+
     async def company(self):
         async with self.db() as db:
             return await self.targets.load_company(db)
@@ -121,25 +142,10 @@ class Office(World):
 
 
 def _migration_check():
-    import sqlalchemy as sa
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
     from open_webui.models.wilo import WiloTarget
 
-    path = next(Path(__file__).resolve().parents[1].glob('open_webui/migrations/versions/*_add_wilo_targets.py'))
-    spec = importlib.util.spec_from_file_location('wilo_targets_migration', path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
-    engine = sa.create_engine('sqlite://')
-    with engine.begin() as connection:
-        with Operations.context(MigrationContext.configure(connection)):
-            migration.upgrade()
-            columns = {column['name']: column['nullable'] for column in sa.inspect(connection).get_columns('wilo_target')}
-            assert columns == {column.name: column.nullable for column in WiloTarget.__table__.columns}
-            migration.downgrade()
-            assert not sa.inspect(connection).get_table_names()
-    engine.dispose()
+    with migrated(WiloTarget):
+        pass
 
 
 def _check_deadlines():
@@ -240,7 +246,7 @@ async def _check_people():
             db.add(TeamMember(id='y', team_id='fin', user_id='bob', role='owner', status='invited', created_at=1, updated_at=1))
             await db.commit()
         settings = (await w.request('GET', '/configs/wilo/targets', 'admin')).json()
-        assert settings == {'team_id': 'co', 'holidays': [], 'uncounted': ['alice']}
+        assert settings == {'team_id': 'co', 'holidays': [], 'blockers': False, 'uncounted': ['alice']}
         assert not (await w.company()).leads('bob', 'fin')
         # An archived team has no leader and no people. Without the company there are no targets.
         await w.edit_team('fin', archived_at=1)
@@ -296,8 +302,8 @@ async def _check_saving():
             assert result['error'] == 'Ask which team. They lead: Import Ops.' and card is None
 
         # Anything but Simpan changes nothing. Neither does a chat without a browser.
-        no = {'status': 'answered', 'answers': {'target': {'type': 'option', 'option_index': 1, 'label': 'Jangan'}}}
-        typed = {'status': 'answered', 'answers': {'target': {'type': 'other', 'text': 'Simpan'}}}
+        no = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 1, 'label': 'Jangan'}}}
+        typed = {'status': 'answered', 'answers': {'confirm': {'type': 'other', 'text': 'Simpan'}}}
         for answer in (no, typed, {'status': 'cancelled', 'answers': {}}, {'error': 'Client session disconnected.'}, None, True):
             result, card = await w.tool('dina', due_days=1, goal=90, answer=answer)
             assert result['saved'] is False and card, answer
@@ -543,6 +549,96 @@ async def _check_card_and_brief():
         assert card['question'].endswith('1 dari 1 permintaan yang sudah tercatat tepat waktu (100%).')
 
 
+async def _check_excluding():
+    """A leader above the owner takes a late request out of the score. Everyone behind the score sees why."""
+    async with Office() as w:
+        async def exclude(user, number, why, owner='alice'):
+            item = (await w.items(owner))[str(number)]
+            return await w.request('POST', f'/chats/wilo/cases/{item.id}', user, json={'why': why})
+
+        async def state(number, owner='alice'):
+            cases = (await w.activity(owner))['cases']
+            return next((row for row in cases if row['url'].endswith(f'/task/{number}/detail')), None)
+
+        w.erp.employees['dina'] = '104'
+        from open_webui.models.oauth_sessions import OAuthSessions
+
+        w.clock.set(START - HOUR)
+        await OAuthSessions.create_session('dina', 'mcp:erp', SIGNED_IN)
+        w.clock.set(START)
+        await w.tool('dina', due_days=0, goal=90)
+        for number, employee, title in (
+            (1, '101', 'Masih terbuka'), (2, '101', 'Selesai telat'), (3, '101', 'Tepat waktu'), (4, '104', 'Milik Dina'),
+        ):
+            w.erp.assign(number, employee, START, title)
+        w.erp.close(3, START + HOUR)
+        await w.check()
+        assert (await exclude('dina', 1, 'Belum lewat batas')).status_code == 409
+        w.erp.close(2, START + DAY)
+        # After the deadline but before a check nobody knows, so there is nothing to take out yet.
+        w.clock.set(START + DAY)
+        assert (await exclude('dina', 1, 'Belum pasti')).status_code == 409
+        await w.check(START + DAY)
+        assert counts((await w.activity())['target']['now']) == (1, 2, 0)
+
+        for user in ('alice', 'bob', 'carol', 'gita', 'admin'):
+            assert (await exclude(user, 1, 'Bukan urusanku')).status_code == 404, user
+        assert (await exclude('dina', 3, 'Tepat waktu')).status_code == 409
+        # Nobody takes out their own, and neither does someone who leads the same team. The leader above can.
+        assert (await exclude('dina', 4, 'Punyaku sendiri', owner='dina')).status_code == 404
+        await w.set_role('imp', 'bob', 'owner')
+        assert (await exclude('bob', 4, 'Rekan sendiri', owner='dina')).status_code == 404
+        await w.set_role('imp', 'bob', 'member')
+        assert [row['may_exclude'] for row in (await w.teams('dina'))['Import Ops']['late']] == [True, False]
+        assert (await exclude('fitri', 4, 'Libur setempat', owner='dina')).status_code == 200
+        for why in ('  ', 'Transfer Rp 500.000 belum masuk'):
+            assert (await exclude('dina', 1, why)).status_code == 400
+
+        response = await exclude('dina', 1, 'Menunggu  Finance')
+        assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+        [team] = response.json()
+        assert [row['title'] for row in team['late']] == [] and team['target']['now'] == {
+            'on_time': 1, 'late': 1, 'unknown': 0, 'excluded': 2,
+        }
+        rows = {row['title']: row for row in team['settled']}
+        assert set(rows) == {'Masih terbuka', 'Selesai telat', 'Milik Dina'}
+        assert (rows['Masih terbuka']['excluded_by'], rows['Masih terbuka']['why']) == ('Dina', 'Menunggu Finance')
+        assert (rows['Milik Dina']['excluded_by'], rows['Milik Dina']['may_exclude']) == ('Fitri', False)
+        assert (rows['Selesai telat']['excluded_by'], rows['Selesai telat']['done']) == (None, True)
+        # Its owner sees who and why. Without a deadline it is no longer called late, here or in the brief.
+        shown = await state(1)
+        assert (shown['state'], shown['excluded_by'], shown['why']) == ('excluded', 'Dina', 'Menunggu Finance')
+        [opened] = (await w.activity())['open']
+        assert (opened['due'], opened['late']) == (None, False) and 'lewat batas' not in await w.line()
+        # The leaders above see it in their numbers too, and it stays out when V3 closes the request.
+        assert (await w.teams('eka'))['Import Ops']['target']['now']['excluded'] == 2
+        w.erp.close(1, START + DAY + HOUR)
+        await w.check(START + DAY + 2 * HOUR)
+        assert (await state(1))['state'] == 'excluded'
+
+        # Any leader above can count it again, once.
+        assert (await exclude('fitri', 1, None)).status_code == 200
+        assert (await exclude('fitri', 1, None)).status_code == 409
+        assert ((await state(1))['state'], (await state(1))['excluded_by']) == ('late', None)
+        # Two leaders decide at the same moment. The first reason counts, and the other leader hears that it changed.
+        responses = await asyncio.gather(exclude('dina', 1, 'Alasan Dina'), exclude('fitri', 1, 'Alasan Fitri'))
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        winner = 'Dina' if responses[0].status_code == 200 else 'Fitri'
+        assert ((await state(1))['excluded_by'], (await state(1))['why']) == (winner, f'Alasan {winner}')
+
+        # Last week can still be corrected this week, and its owner reads that too. After that only open ones stay.
+        await w.check(MONDAY)
+        assert len((await w.teams('dina'))['Import Ops']['settled']) == 3
+        assert (await exclude('dina', 2, 'Koreksi hari Senin')).status_code == 200
+        assert (await state(2))['why'] == 'Koreksi hari Senin' and (await state(1))['state'] == 'excluded'
+        await w.check(MONDAY + 7 * DAY)
+        assert [row['title'] for row in (await w.teams('dina'))['Import Ops']['settled']] == ['Milik Dina']
+        # V3 gives it to her again. That is a new deadline, so what a leader decided before no longer counts.
+        w.erp.assign(1, '101', MONDAY + 7 * DAY, 'Masih terbuka')
+        await w.check(MONDAY + 7 * DAY + NEXT)
+        assert await state(1) is None and (await w.items('alice'))['1'].excluded_by is None
+
+
 async def _check_lock():
     """Leaders see their people's requests, so only admins decide who is in the company's teams."""
     async with Office() as w:
@@ -601,26 +697,16 @@ async def _check_tool():
     """The tool exists only in someone's own Wilo chat, and view answers from the same numbers."""
     from open_webui.models.chats import _wilo_chat_id
     from open_webui.models.config import Config
-    from open_webui.utils.tools import get_builtin_tools
 
     async with Office() as w:
-        async def offered(user, chat_id):
-            request = SimpleNamespace(state=SimpleNamespace(), app=w.app)
-            tools = await get_builtin_tools(
-                request, {'__user__': {'id': user, 'name': user, 'email': f'{user}@example.test', 'role': 'user',
-                                       'last_active_at': 1, 'created_at': 1, 'updated_at': 1},
-                          '__metadata__': {'chat_id': chat_id}}, {}, MODEL,
-            )
-            return tools.get('manage_target')
-
-        tool = await offered('alice', _wilo_chat_id('alice'))
+        tool = await w.offered('manage_target', 'alice', _wilo_chat_id('alice'))
         properties = tool['spec']['parameters']['properties']
         assert set(properties) == {'method', 'team', 'due_days', 'goal', 'period'}
         assert properties['method']['enum'] == ['view', 'set', 'stop']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
-            assert await offered('alice', chat_id) is None
+            assert await w.offered('manage_target', 'alice', chat_id) is None
         await Config.upsert({'wilo.team': ''})
-        assert await offered('alice', _wilo_chat_id('alice')) is None
+        assert await w.offered('manage_target', 'alice', _wilo_chat_id('alice')) is None
         await Config.upsert({'wilo.team': 'co'})
 
         w.erp.assign(1, '101', START, 'Belum ditutup')
@@ -645,8 +731,8 @@ async def _check():
     from open_webui.internal.db import async_engine
 
     for check in (
-        _check_people, _check_setting, _check_saving, _check_changes, _check_scores, _check_card_and_brief, _check_lock,
-        _check_tool,
+        _check_people, _check_setting, _check_saving, _check_changes, _check_scores, _check_card_and_brief,
+        _check_excluding, _check_lock, _check_tool,
     ):
         await check()
     await async_engine.dispose()

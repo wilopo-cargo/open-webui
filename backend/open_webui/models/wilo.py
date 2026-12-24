@@ -1,7 +1,7 @@
 """Employees' own V3 requests, as Wilo last saw them, and the targets their leaders set. Times are Unix seconds."""
 
 from open_webui.internal.db import Base
-from sqlalchemy import JSON, BigInteger, Column, Integer, Text, UniqueConstraint, delete
+from sqlalchemy import JSON, BigInteger, Column, Index, Integer, Text, UniqueConstraint, delete, text
 
 
 class WiloEmployee(Base):
@@ -30,6 +30,8 @@ class WiloItem(Base):
     done_at = Column(BigInteger, nullable=True)  # When V3 closed it.
     first_seen_at = Column(BigInteger, nullable=False)
     last_seen_at = Column(BigInteger, nullable=False)
+    excluded_by = Column(Text, nullable=True)  # The leader who took it out of the score,
+    excluded_why = Column(Text, nullable=True)  # and the reason its owner reads.
 
 
 class WiloTarget(Base):
@@ -48,7 +50,33 @@ class WiloTarget(Base):
     confirmed_at = Column(BigInteger, nullable=False)
 
 
+class WiloBlocker(Base):
+    """What keeps someone from finishing their work. A row exists only after they tapped Bagikan."""
+
+    __tablename__ = 'wilo_blocker'
+    # One open blocker per request, also when two taps arrive together.
+    __table_args__ = (
+        Index(
+            'uq_wilo_blocker_open', 'item_id', unique=True,
+            sqlite_where=text('ended_at IS NULL'), postgresql_where=text('ended_at IS NULL'),
+        ),
+    )
+
+    id = Column(Text, primary_key=True)
+    author_id = Column(Text, nullable=False)
+    item_id = Column(Text, nullable=True)  # The request it is about. None when it is about something else.
+    reason = Column(Text, nullable=False)
+    text = Column(Text, nullable=False)
+    status = Column(Text, nullable=False)  # shared, confirmed, rejected or resolved
+    shared_at = Column(BigInteger, nullable=False)
+    answered_by = Column(Text, nullable=True)  # The last leader who answered.
+    answered_at = Column(BigInteger, nullable=True)  # Their first answer.
+    why = Column(Text, nullable=True)  # Why a leader rejected it.
+    ended_at = Column(BigInteger, nullable=True)
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
+    await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))

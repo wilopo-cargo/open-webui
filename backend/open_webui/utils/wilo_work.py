@@ -15,14 +15,17 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.wilo import WiloEmployee, WiloItem
+from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
+from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_targets import (
     DAY,
     SOURCE,
     TASK_URL,
+    age_text,
     day_text,
     load_company,
+    names_of,
     target_news,
 )
 
@@ -123,6 +126,10 @@ async def _forget(now: int) -> None:
                     func.coalesce(WiloItem.done_at, WiloItem.last_seen_at) < now - KEEP_CLOSED_SECONDS,
                 )
             )
+        )
+        uses_wilo = exists().where(Chat.user_id == WiloBlocker.author_id, Chat.wilo_next_brief_at.is_not(None))
+        await db.execute(
+            delete(WiloBlocker).where(or_(~uses_wilo, WiloBlocker.ended_at < now - KEEP_CLOSED_SECONDS))
         )
         await db.commit()
 
@@ -283,6 +290,23 @@ async def _start_over(db, employee: WiloEmployee) -> None:
     employee.erp_employee_id = employee.started_at = employee.checked_at = employee.refused_at = None
     await db.flush()  # The employee first, in the same order as deleting an account.
     await db.execute(delete(WiloItem).where(WiloItem.user_id == employee.user_id))
+    await _end_blockers(db, employee.user_id)
+
+
+async def _end_blockers(db, user_id: str) -> None:
+    """A blocker ends with its request: closed, given to a colleague, or gone."""
+    await db.flush()
+    still_open = select(WiloItem.id).where(WiloItem.user_id == user_id, WiloItem.status == 'open')
+    await db.execute(
+        update(WiloBlocker)
+        .where(
+            WiloBlocker.author_id == user_id,
+            WiloBlocker.ended_at.is_(None),
+            WiloBlocker.item_id.is_not(None),
+            WiloBlocker.item_id.not_in(still_open),
+        )
+        .values(status='resolved', ended_at=int(time()))
+    )
 
 
 async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: int, now: int) -> None:
@@ -326,6 +350,8 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
             item = saved[key]
             item.title = ' '.join(task.name.split()) or 'Permintaan tanpa judul'
             item.data = {'person': ' '.join(person.split()), 'kind': task.kind}
+            if item.started_at != int(since.timestamp()):
+                item.excluded_by = item.excluded_why = None  # Given to them again, with a new deadline.
             item.started_at = int(since.timestamp())
             item.last_seen_at = now
             item.status, item.done_at = ('done', done_at) if task.status == 'resolved' else ('open', None)
@@ -338,10 +364,13 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         employee.started_at = started_at
         employee.checked_at = now
         employee.refused_at = None
+        await _end_blockers(db, user_id)
         await db.commit()
 
 
 def _row(item: WiloItem, case=None) -> dict:
+    if case and case.state == 'excluded':
+        case = None  # It has no deadline any more.
     return {
         'id': item.id,
         'title': item.title,
@@ -382,6 +411,7 @@ async def requests_view(user, model) -> dict | None:
             )
         )
         company = await load_company(db)
+        leaders = await names_of(db, {item.excluded_by for item in items if item.excluded_by})
     received = [item for item in items if item.source_key.startswith(f'{SOURCE}:')]
     made = [
         item for item in items
@@ -401,11 +431,15 @@ async def requests_view(user, model) -> dict | None:
         'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
         'made': [_row(item) for item in made],
         'target': company.score(team_id, cases.values(), now.date()) if company else None,
-        # Every request behind this period's score.
+        # Every request behind this period's score, and those a leader left out of any score.
         'cases': [
-            {**_row(case.item, case), 'state': case.state}
+            {
+                **_row(case.item, case), 'state': case.state,
+                'excluded_by': leaders.get(case.item.excluded_by, 'pimpinan') if case.item.excluded_by else None,
+                'why': case.item.excluded_why,
+            }
             for case in sorted(cases.values(), key=lambda case: case.due)
-            if span and span[1] <= case.due <= span[2] and case.state != 'waiting'
+            if case.state == 'excluded' or span and span[1] <= case.due <= span[2] and case.state != 'waiting'
         ],
     }
 
@@ -432,7 +466,8 @@ async def brief_requests(user, model, now: datetime, activity: dict) -> str | No
     async with get_async_db() as db:
         company = await load_company(db)
         news = await target_news(db, company, user.id, told_at, now.date()) if company else []
-    return '\n\n'.join(filter(None, (*map(literal_text, news), await _brief_lists(user, model, now, activity)))) or None
+    parts = (*map(literal_text, news), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity))
+    return '\n\n'.join(filter(None, parts)) or None
 
 
 async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None:
@@ -455,8 +490,7 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
         return None  # They signed in again after today's check. The next brief with a list tells what was finished.
 
     def note(item, person: str) -> str:
-        days = (now.date() - datetime.fromtimestamp(item['since'], WIB).date()).days
-        when = 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
+        when = age_text(item['since'], now)
         if item['due']:
             due = date.fromisoformat(item['due'])
             left = (due - now.date()).days
@@ -476,6 +510,8 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
             f'{f", {late} lewat batas" if late else ""}:',
             [(item, note(item, item['person'] and f'dari {literal_text(item["person"])}')) for item in opened],
         ))
+        if late and await Config.get(BLOCKERS_KEY):
+            parts.append('Ada yang macet? Buka Aktivitas dan pilih **Ada kendala** di permintaannya.')
     # Finished since the check behind the last list. V3 may have been down in between, or Wilo paused.
     told_at = activity.get('requests_at') or (now - DAY).timestamp()
     activity['requests_at'] = view['checked_at']

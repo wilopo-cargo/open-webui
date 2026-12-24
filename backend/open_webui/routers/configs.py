@@ -60,6 +60,7 @@ from open_webui.utils.wilo_summary import (
     DEFAULT_BRIEF_GUIDANCE,
     get_brief_guidance,
 )
+from open_webui.utils.wilo_blockers import BLOCKERS_KEY
 from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
 from open_webui.utils.wilo_work import REQUESTS_KEY, RequestsMode, requests_mode
 from pydantic import (
@@ -259,6 +260,7 @@ async def set_wilo_requests(request: Request, form_data: WiloRequestsForm, user=
 class WiloTargetsForm(BaseModel):
     team_id: str = ''  # The company's top team. Empty switches targets off.
     holidays: list[date] = Field(default=[], max_length=366)
+    blockers: bool = False  # Whether people can share a blocker with their leader.
 
 
 class WiloTargetsResponse(WiloTargetsForm):
@@ -267,10 +269,10 @@ class WiloTargetsResponse(WiloTargetsForm):
 
 @router.get('/wilo/targets', response_model=WiloTargetsResponse)
 async def get_wilo_targets(user=Depends(get_admin_user)):
-    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY)
+    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY, BLOCKERS_KEY)
     return WiloTargetsResponse(
         team_id=config.get(COMPANY_KEY) or '', holidays=config.get(HOLIDAYS_KEY) or [],
-        uncounted=await uncounted_people(),
+        blockers=bool(config.get(BLOCKERS_KEY)), uncounted=await uncounted_people(),
     )
 
 
@@ -281,14 +283,15 @@ async def set_wilo_targets(request: Request, form_data: WiloTargetsForm, user=De
         if not team or team.parent_id or team.archived_at:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Choose an active team without a parent team.')
     holidays = sorted({day.isoformat() for day in form_data.holidays})
-    await Config.upsert({COMPANY_KEY: form_data.team_id, HOLIDAYS_KEY: holidays})
+    values = {COMPANY_KEY: form_data.team_id, HOLIDAYS_KEY: holidays, BLOCKERS_KEY: form_data.blockers}
+    await Config.upsert(values)
     await publish_event(
         request,
         EVENTS.CONFIG_UPDATED,
         actor=user,
         subject_id='wilo',
         subject_type='config',
-        data={'keys': [COMPANY_KEY, HOLIDAYS_KEY]},
+        data={'keys': list(values)},
     )
     return await get_wilo_targets(user)
 
