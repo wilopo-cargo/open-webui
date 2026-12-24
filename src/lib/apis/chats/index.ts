@@ -72,7 +72,15 @@ export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect'
 export type WiloBrief = 'new' | 'enabled' | 'paused';
 type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };
 export type WiloFollowUp = { id: string; text: string; done: boolean };
+export type WiloRequest = { id: string; title: string; from: string; since: number; url: string };
 export type WiloActivity = {
+	requests: {
+		signed_in: boolean;
+		checked_at: number | null;
+		since: number | null;
+		open: WiloRequest[];
+		done_this_week: number;
+	} | null;
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -117,7 +125,7 @@ export const updateWiloActivity = (
 	token: string,
 	update: WiloActivityUpdate,
 	signal: AbortSignal
-) => wiloRequest<WiloActivity>(token, 'activity', 'POST', update, signal);
+) => wiloRequest<Omit<WiloActivity, 'requests'>>(token, 'activity', 'POST', update, signal);
 
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {

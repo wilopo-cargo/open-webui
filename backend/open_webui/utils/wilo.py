@@ -32,9 +32,17 @@ WIB = ZoneInfo('Asia/Jakarta')
 NS = 1_000_000_000
 
 
+def literal_text(text: str) -> str:
+    """Someone else's words, shown as typed: no formatting, links, HTML or math."""
+    # The chat prints entities as codes and reads \[ \] as math, so square brackets become round ones.
+    text = text.translate(str.maketrans('[]', '()'))
+    return re.sub(
+        r'[\\`*_{}<>#$&:@^|~!=+]|(?<=www)\.', lambda match: f'\\{match[0]}', text, flags=re.IGNORECASE
+    )
+
+
 def wilo_intro(name: str | None) -> str:
-    # The chat renders Markdown; keep punctuation in profile names as literal text.
-    name = re.sub(r'[^\w -]|_', lambda match: f'&#{ord(match[0])};', ' '.join((name or '').split())[:80].rstrip())
+    name = literal_text(' '.join((name or '').split())[:80].rstrip())
     greeting = f'Halo {name}' if name else 'Halo'
     return (
         f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum jadwal dan email '
@@ -335,6 +343,10 @@ async def wilo_actions(request, user, model, *, queue_first: bool):
     sources = await interactive_connections(request, user, model)
     if queue_first and (toolkits := [name for name, source in sources.items() if 'access_token' in source]):
         await _queue_first_brief(user.id, toolkits)
+    if (erp := sources.get('erp')) and 'action' not in erp and 'failed' not in erp:
+        from open_webui.utils.wilo_work import check_soon
+
+        await check_soon(user.id)
     return [{'toolkit': name, 'action': action} for name in WILO_AUTH_URLS if (action := sources.get(name, {}).get('action'))]
 
 
@@ -465,6 +477,7 @@ async def _owner_model(request, owner):
 async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     from open_webui.utils.automations import _build_request
     from open_webui.utils.wilo_summary import summarize
+    from open_webui.utils.wilo_work import brief_requests
 
     request = _build_request(app)
     if await has_active_runs(app.state.redis, chat_id):
@@ -524,6 +537,8 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
     content = None
     declined = False
+    model = initial_grants = None
+    sources = {}
     try:
         async with asyncio.timeout(240 if first_toolkits else 120):
             user, model = await _owner_model(request, owner)
@@ -572,6 +587,23 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         activity = {**previous, 'result': 'unavailable'}
     if defer:
         return
+    summarized = content is not None
+    # Opening the chat starts a failed first brief again, so that one must not repeat the list each time.
+    if model and not daytime and (summarized or declined or first_toolkits is None):
+        # The request list is saved data. It still reaches the employee when Google or the model fails.
+        try:
+            # Read it last, so a sign-in that just ended does not post old titles.
+            if await still_allowed() and (
+                requests := await brief_requests(user, model, datetime.fromtimestamp(time_ns() // NS, WIB))
+            ):
+                content = f'{requests}\n\n{content}' if content else requests
+                if activity['result'] == 'unavailable':
+                    tried = any(source.get('action') != 'connect' for source in sources.values())
+                    activity['result'] = 'partial' if tried else 'posted'
+        except Exception:
+            log.warning('Wilo request list failed')
+        if defer:
+            return
     message_id = None
     async with Chats._chat_transaction(chat_id) as (db, chat):
         now_ns = time_ns()
@@ -588,6 +620,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             message_id = await Chats.append_wilo_message(db, chat, leaf, content, now_ns // NS)
         activity['last_at'] = now_ns // NS
         chat.meta = {**chat.meta, 'wilo_activity': activity}
-        _advance(chat, now_ns, first_done=not daytime and (message_id is not None or declined))
+        # A list without a Google summary must not use up the first brief that Google's connection starts.
+        _advance(chat, now_ns, first_done=not daytime and ((message_id is not None and summarized) or declined))
     if message_id or (first_toolkits and intro_id):
         await reload_wilo_chat(owner, chat_id, message_id or intro_id)

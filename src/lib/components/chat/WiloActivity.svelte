@@ -27,6 +27,12 @@
 		minute: '2-digit',
 		hourCycle: 'h23'
 	});
+	const day = new Intl.DateTimeFormat('id-ID', {
+		timeZone: 'Asia/Jakarta',
+		day: 'numeric',
+		month: 'short',
+		year: 'numeric'
+	});
 	const buttonClass =
 		'cursor-pointer rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-base-100 dark:hover:bg-base-800 focus-visible:outline-2 focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -39,10 +45,12 @@
 	let saveError = '';
 	let saving = false;
 	let destroyed = false;
+	let listed = false;
 	let token = '';
 	let read: AbortController | null = null;
 	let poll: ReturnType<typeof setInterval> | undefined;
 
+	$: listed = !!activity?.requests?.signed_in && activity.requests.checked_at !== null;
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: trimmed = text.trim();
@@ -108,7 +116,7 @@
 		try {
 			const latest = await updateWiloActivity(token, update, AbortSignal.timeout(10000));
 			if (destroyed) return;
-			activity = latest;
+			activity = { ...activity, ...latest };
 			loadError = '';
 			if ('text' in update) text = '';
 		} catch (error) {
@@ -180,7 +188,50 @@
 				</dl>
 			</div>
 
-			<div>
+			{#if activity.requests}
+				<div class="space-y-2" data-testid="wilo-requests">
+					<h3 class="font-medium">
+						Permintaan di V3{listed ? ` (${activity.requests.open.length})` : ''}
+					</h3>
+					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+						{#if !activity.requests.signed_in}
+							Sambungkan ERP di chat Wilo untuk melihat permintaanmu di V3.
+						{:else if activity.requests.checked_at === null}
+							Daftar ini terisi setelah pengecekan berikutnya, Senin–Sabtu pukul 07.00–18.00 WIB. Kalau besok masih kosong, hubungi IT.
+						{:else}
+							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Selesai minggu ini: {activity.requests.done_this_week}.
+							{#if activity.requests.since !== null}
+								Wilo hanya membaca permintaanmu sendiri, yang masuk sejak {day.format(activity.requests.since * 1000)}. Yang lebih lama hanya ada di V3.
+							{/if}
+						{/if}
+					</p>
+					{#if activity.requests.open.length}
+						<ul class="max-h-72 space-y-1 overflow-y-auto">
+							{#each activity.requests.open as item (item.id)}
+								<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
+									<div class="min-w-0 flex-1">
+										<div class="break-words" id="wilo-request-{item.id}">{item.title}</div>
+										<div class="text-xs text-base-600 dark:text-base-300">
+											{item.from ? `Dari ${item.from}, masuk` : 'Masuk'} {@render time(item.since, '')}
+										</div>
+									</div>
+									<a
+										class="{buttonClass} shrink-0"
+										href={item.url}
+										target="_blank"
+										rel="noopener noreferrer"
+										aria-describedby="wilo-request-{item.id}"
+									>Buka di V3</a>
+								</li>
+							{/each}
+						</ul>
+					{:else if listed}
+						<p class="text-xs text-base-600 dark:text-base-300">Tidak ada yang belum selesai.</p>
+					{/if}
+				</div>
+			{/if}
+
+			<div class={activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}>
 				<div class="flex items-center justify-between gap-2">
 					<h3 class="font-medium">Cek tambahan siang dan sore</h3>
 					<button
@@ -201,7 +252,7 @@
 					12.00 dan 16.00 WIB. Wilo hanya memberi kabar jika ada perubahan penting.
 				</p>
 				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
-					Wilo hanya membaca cuplikan email masuk dan jadwal hari ini dari akun kerja yang terhubung.
+					Cek ini hanya membaca cuplikan email masuk dan jadwal hari ini dari akun kerja yang terhubung.
 					Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
 				</p>
 			</div>

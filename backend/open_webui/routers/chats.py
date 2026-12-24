@@ -76,6 +76,7 @@ from open_webui.utils.wilo import (
     NS, WILO_AUTH_URLS, brief_state, idle_wilo_leaf, interactive_connections, next_wilo_brief_ns,
     reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
+from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1065,8 +1066,8 @@ def _activity_view(chat):
 
 @router.get('/wilo/activity')
 async def get_wilo_activity(request: Request, response: Response, user=Depends(get_verified_user)):
-    chat, _ = await _wilo_access(request, response, user)
-    return _activity_view(chat)
+    chat, model = await _wilo_access(request, response, user)
+    return {**_activity_view(chat), 'requests': await requests_view(user, model)}
 
 
 @router.post('/wilo/activity')

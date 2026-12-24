@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 
 from open_webui.models.config import Config
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.wilo import _read
+from open_webui.utils.wilo import _read, literal_text
 
 log = logging.getLogger(__name__)
 
@@ -323,7 +323,7 @@ def _calendar_agenda(previews):
         if not title or _INTERACTIVE_TEXT.search(title.replace('[', '').replace(']', '')):
             title = 'Agenda tanpa judul yang dapat ditampilkan'
         else:
-            title = re.sub(r'([\\*_~\[\]])', r'\\\1', title)
+            title = literal_text(title)
         lines.append(f'- {time}: {title}')
     return '\n'.join(lines)
 
