@@ -82,7 +82,7 @@ export type WiloRequest = {
 	due: string | null;
 	late: boolean;
 };
-export type WiloScore = { on_time: number; late: number; unknown: number };
+export type WiloScore = { on_time: number; late: number; unknown: number; excluded: number };
 type WiloPromise = { team: string; due_days: number; goal: number; period: 'week' | 'month' };
 export type WiloTarget = WiloPromise & {
 	now: WiloScore;
@@ -100,7 +100,18 @@ export type WiloTeam = {
 		open: number;
 		score: WiloScore | null;
 	}[];
-	late: { id: string; title: string; person: string; due: string; url: string }[];
+	late: WiloCase[]; // Past the deadline and still open.
+	settled: WiloCase[]; // Finished too late, or taken out of the score. This period and the one before.
+};
+type WiloExclusion = { excluded_by: string | null; why: string | null };
+export type WiloCase = WiloExclusion & {
+	id: string;
+	title: string;
+	person: string;
+	due: string;
+	url: string;
+	done: boolean;
+	may_exclude: boolean;
 };
 export type WiloBlocker = {
 	id: string;
@@ -137,7 +148,7 @@ export type WiloActivity = {
 		done_this_week: number;
 		made: WiloRequest[];
 		target: WiloTarget | null;
-		cases: (WiloRequest & { state: 'on_time' | 'late' | 'unknown' })[];
+		cases: (WiloRequest & WiloExclusion & { state: 'on_time' | 'late' | 'unknown' | 'excluded' })[];
 	} | null;
 	teams?: WiloTeam[]; // Only when asked for.
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
@@ -158,7 +169,12 @@ async function wiloRequest<T>(
 	token: string,
 	path: string,
 	method: 'GET' | 'POST',
-	body?: { enabled: boolean } | WiloActivityUpdate | WiloBlockerShare | WiloBlockerAnswer,
+	body?:
+		| { enabled: boolean }
+		| { why: string | null }
+		| WiloActivityUpdate
+		| WiloBlockerShare
+		| WiloBlockerAnswer,
 	signal?: AbortSignal
 ): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
@@ -200,6 +216,16 @@ export const answerWiloBlocker = (token: string, id: string, answer: WiloBlocker
 		`blockers/${encodeURIComponent(id)}`,
 		'POST',
 		answer,
+		AbortSignal.timeout(10000)
+	);
+
+// Takes a late request out of the score. Without a reason it counts again.
+export const excludeWiloCase = (token: string, id: string, why: string | null) =>
+	wiloRequest<WiloTeam[]>(
+		token,
+		`cases/${encodeURIComponent(id)}`,
+		'POST',
+		{ why },
 		AbortSignal.timeout(10000)
 	);
 

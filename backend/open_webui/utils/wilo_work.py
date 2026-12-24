@@ -25,6 +25,7 @@ from open_webui.utils.wilo_targets import (
     age_text,
     day_text,
     load_company,
+    names_of,
     target_news,
 )
 
@@ -362,6 +363,8 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
 
 
 def _row(item: WiloItem, case=None) -> dict:
+    if case and case.state == 'excluded':
+        case = None  # It has no deadline any more.
     return {
         'id': item.id,
         'title': item.title,
@@ -402,6 +405,7 @@ async def requests_view(user, model) -> dict | None:
             )
         )
         company = await load_company(db)
+        leaders = await names_of(db, {item.excluded_by for item in items if item.excluded_by})
     received = [item for item in items if item.source_key.startswith(f'{SOURCE}:')]
     made = [
         item for item in items
@@ -423,7 +427,11 @@ async def requests_view(user, model) -> dict | None:
         'target': company.score(team_id, cases.values(), now.date()) if company else None,
         # Every request behind this period's score.
         'cases': [
-            {**_row(case.item, case), 'state': case.state}
+            {
+                **_row(case.item, case), 'state': case.state,
+                'excluded_by': leaders.get(case.item.excluded_by, 'pimpinan') if case.item.excluded_by else None,
+                'why': case.item.excluded_why,
+            }
             for case in sorted(cases.values(), key=lambda case: case.due)
             if span and span[1] <= case.due <= span[2] and case.state != 'waiting'
         ],

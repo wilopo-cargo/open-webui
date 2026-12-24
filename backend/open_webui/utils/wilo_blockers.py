@@ -53,7 +53,8 @@ class BlockerError(ValueError):
     """Something the person can fix. They see this text."""
 
 
-def _checked(text: str, missing: str) -> str:
+def shareable(text: str, missing: str) -> str:
+    """The text as others will read it, or a BlockerError that says what to change."""
     text = ' '.join(text.split())
     if not text:
         raise BlockerError(missing)
@@ -85,15 +86,13 @@ def _readers(company: Company, row: WiloBlocker, now: datetime) -> set[str]:
     first = set(_first_readers(company, row.author_id))
     if row.answered_at is None and not _unanswered(company, row, now):
         return first
-    above = {id for team_id in company.chain(company.home(row.author_id)) for id in company.owners(team_id)}
-    return (first | above | set(company.heads())) - {row.author_id}
+    return (first | company.leaders(row.author_id) | set(company.heads())) - {row.author_id}
 
 
 def _may_answer(company: Company, row: WiloBlocker, user_id: str, now: datetime) -> bool:
     """The author's leaders, from the day they may read it. Heads of other divisions only read."""
-    return user_id in _readers(company, row, now) and (
-        company.leads(user_id, company.home(row.author_id)) or not company.supervisors(row.author_id)
-    )
+    leaders = company.leaders(row.author_id)
+    return user_id in _readers(company, row, now) and (user_id in leaders or not leaders)
 
 
 def _listed(names: list[str]) -> str:
@@ -167,7 +166,7 @@ async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | 
     """Save what this person just confirmed, and tell whoever reads it first."""
     from open_webui.models.notifications import emit_changes, insert_notifications
 
-    text = _checked(text, 'Tulis dulu apa yang macet.')
+    text = shareable(text, 'Tulis dulu apa yang macet.')
     row = WiloBlocker(
         id=str(uuid4()), author_id=user_id, item_id=item_id, reason=reason, text=text, status='shared',
         shared_at=int(time()),
@@ -198,7 +197,7 @@ async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str
     """Save a leader's answer, or end it for the one who shared it. False when it is not theirs to answer."""
     from open_webui.models.notifications import emit_changes, insert_notifications
 
-    why = _checked(why, 'Tulis alasannya dulu.') if answer == 'rejected' else None
+    why = shareable(why, 'Tulis alasannya dulu.') if answer == 'rejected' else None
     now, told = datetime.now(WIB), set()
     async with get_async_db() as db:
         company = await _load(db)
@@ -308,7 +307,7 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
     if method != 'share' or reason not in REASONS:
         return {'error': f'Use view, or share with one of these reasons: {", ".join(REASONS)}.'}
 
-    text, item = _checked(text, 'Tulis dulu apa yang macet.'), None
+    text, item = shareable(text, 'Tulis dulu apa yang macet.'), None
     if words := request.strip().removeprefix('#').casefold():
         user = await Users.get_user_by_id(user_id)
         lists = await requests_view(user, await get_available_wilo_model(http_request, user))

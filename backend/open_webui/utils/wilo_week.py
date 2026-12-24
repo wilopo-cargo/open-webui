@@ -1,0 +1,91 @@
+"""What a leader reads on Monday: last week's scores, what is still late and what blocks the teams."""
+
+import logging
+from collections import Counter
+from datetime import datetime
+
+from open_webui.utils.wilo import WIB, literal_text
+from open_webui.utils.wilo_blockers import blockers_view
+from open_webui.utils.wilo_summary import week_note
+from open_webui.utils.wilo_targets import DAY, MONTHS, percent, tally, teams_led
+
+log = logging.getLogger(__name__)
+
+_BLOCKERS_READ = 20
+
+
+async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tuple[str, dict | None] | None:
+    """The lines, counted by code, and the facts for Wilo's note when something needs attention.
+
+    None for someone who leads no team, and when nothing happened.
+    """
+    if not (led := await teams_led(user_id, now)):
+        return None
+    sunday = now.date() - DAY * (now.weekday() + 1)
+    lines, teams, attention = [], [], False
+    for team_id in led.teams:
+        if not (span := led.company.span(team_id, sunday)):
+            continue
+        target, first, last = span
+        cases, monthly = led.inside(team_id), target.period == 'month'
+        score, before = tally(cases, first, last), led.company.span(team_id, first - DAY)
+        reached, earlier = percent(score), percent(tally(cases, *before[1:])) if before else None
+        still_late = sum(case.state == 'late' and case.item.status == 'open' for case in cases)
+        if not still_late and not any(score.values()):
+            continue
+        name, month = led.company.teams[team_id].name, f'bulan {MONTHS[first.month - 1]}'
+        lines.append(f'- {literal_text(name)}: ' + ' '.join(filter(None, (
+            'belum ada yang jatuh tempo.' if reached is None else
+            f'{score["on_time"]} dari {score["on_time"] + score["late"]} tepat waktu{f" di {month}" if monthly else ""} '
+            f'({reached}%), targetnya {target.goal}%.',
+            earlier is not None and f'{"Bulan" if monthly else "Minggu"} sebelumnya {earlier}%.',
+            still_late and f'{still_late} masih lewat batas.',
+            score['unknown'] and f'{score["unknown"]} belum pasti.',
+            score['excluded'] and f'{score["excluded"]} tidak dihitung.',
+        ))))
+        attention |= bool(still_late) or (reached is not None and reached < target.goal)
+        teams.append({
+            'team': name, 'period': month if monthly else 'minggu lalu', **score, 'percent_on_time': reached,
+            'goal_percent': target.goal, 'percent_the_period_before': earlier, 'still_late_now': still_late,
+        })
+    blockers = [row for row in blockers if row['open'] and not row['mine']]
+    if not lines and not blockers:
+        return None
+    parts = ['Minggu lalu di tim kamu:\n\n' + '\n'.join(lines)] if lines else []
+    if blockers:
+        causes = Counter(row['reason'] for row in blockers).most_common()
+        parts.append(
+            f'Hambatan yang masih terbuka: {", ".join(f"{reason} ({count})" for reason, count in causes)}. '
+            'Isinya ada di Aktivitas.'
+        )
+    facts = {
+        'teams': teams,
+        'blockers': [
+            {
+                'reason': row['reason'], 'text': row['text'], 'answered': row['status'] == 'confirmed',
+                'days_open': (now.date() - datetime.fromtimestamp(row['shared_at'], WIB).date()).days,
+            }
+            for row in blockers[:_BLOCKERS_READ]
+        ],
+    }
+    return '\n\n'.join(parts), facts if blockers or attention else None
+
+
+async def week_brief(request, user, chat_id: str, now: datetime, activity: dict) -> str | None:
+    """The summary once a week: on Monday, or in the first brief after it. Remembers in activity that it was given."""
+    monday = (now.date() - DAY * now.weekday()).isoformat()
+    if activity.get('week') == monday:
+        return None
+    try:
+        if (view := await blockers_view(user.id)) is None:
+            return None  # Switched off. The first brief after it is switched on has the summary.
+        summary = await week_summary(user.id, view['rows'], now)
+    except Exception:
+        log.warning('Wilo week summary failed')
+        return None
+    activity['week'] = monday
+    if not summary:
+        return None
+    lines, facts = summary
+    note = await week_note(request, user, chat_id, facts) if facts else None
+    return f'{lines}\n\nCatatan Wilo: {note}' if note else lines

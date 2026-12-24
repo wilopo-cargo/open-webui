@@ -77,9 +77,9 @@ from open_webui.utils.wilo import (
     reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
 from open_webui.utils.wilo_blockers import (
-    Answer, BlockerError, Reason, answer_blocker, blockers_view, share_blocker,
+    Answer, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
 )
-from open_webui.utils.wilo_targets import teams_view
+from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
@@ -1121,6 +1121,24 @@ async def answer_wilo_blocker(
     except BlockerError as error:
         raise _wilo_error(400, detail=str(error)) from None
     return await blockers_view(user.id)
+
+
+class WiloCaseForm(BaseModel):
+    why: str | None  # Why it does not count. None counts it again.
+
+
+@router.post('/wilo/cases/{item_id}')
+async def exclude_wilo_case(
+    item_id: str, form_data: WiloCaseForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        why = None if form_data.why is None else shareable(form_data.why, 'Tulis alasannya dulu.')
+    except BlockerError as error:
+        raise _wilo_error(400, detail=str(error)) from None
+    if not await exclude_case(user.id, item_id, why):
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return await teams_view(user.id)
 
 
 @router.post('/wilo/activity')

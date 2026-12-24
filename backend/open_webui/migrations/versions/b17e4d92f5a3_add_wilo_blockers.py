@@ -1,4 +1,4 @@
-"""Keep the blockers that people share with their leader in Wilo.
+"""Keep the blockers people share with their leader in Wilo, and which requests a leader takes out of the score.
 
 Revision ID: b17e4d92f5a3
 Revises: a93f6c1e8d47
@@ -36,7 +36,11 @@ def upgrade():
         sqlite_where=sa.text('ended_at IS NULL'),
         postgresql_where=sa.text('ended_at IS NULL'),
     )
+    op.add_column('wilo_item', sa.Column('excluded_by', sa.Text(), nullable=True))
+    op.add_column('wilo_item', sa.Column('excluded_why', sa.Text(), nullable=True))
 
 
 def downgrade():
+    op.drop_column('wilo_item', 'excluded_why')
+    op.drop_column('wilo_item', 'excluded_by')
     op.drop_table('wilo_blocker')

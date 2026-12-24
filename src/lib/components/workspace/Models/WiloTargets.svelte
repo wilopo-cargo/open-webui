@@ -115,11 +115,11 @@
 			for={`${formId}-wilo-blockers`}
 			class="block text-xs font-medium text-base-900 dark:text-base-100"
 		>
-			{$i18n.t('Blockers')}
+			{$i18n.t('Blockers and Monday summary')}
 		</label>
 		<p id={`${formId}-wilo-blockers-description`} class="text-xs text-base-600 dark:text-base-400">
 			{$i18n.t(
-				'People can share what keeps them from finishing a request. Their leader reads it first. After an answer, or one working day without one, the leaders above and all division heads can read it too. Works only when a team is chosen for targets.'
+				'People can share what keeps them from finishing a request. Their leader reads it first. After an answer, or one working day without one, the leaders above and all division heads can read it too. On Mondays, leaders get a summary of their teams. Works only when a team is chosen for targets.'
 			)}
 		</p>
 		<SettingsSelect

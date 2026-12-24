@@ -477,6 +477,7 @@ async def _owner_model(request, owner):
 async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     from open_webui.utils.automations import _build_request
     from open_webui.utils.wilo_summary import summarize
+    from open_webui.utils.wilo_week import week_brief
     from open_webui.utils.wilo_work import brief_requests
 
     request = _build_request(app)
@@ -592,11 +593,13 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     if model and not daytime and (summarized or declined or first_toolkits is None):
         # The request list is saved data. It still reaches the employee when Google or the model fails.
         try:
+            now = datetime.fromtimestamp(time_ns() // NS, WIB)
+            week = await week_brief(request, user, chat_id, now, activity) if await still_allowed() else None
             # Read it last, so a sign-in that just ended does not post old titles.
             if await still_allowed() and (
-                requests := await brief_requests(user, model, datetime.fromtimestamp(time_ns() // NS, WIB), activity)
+                lines := '\n\n'.join(filter(None, (await brief_requests(user, model, now, activity), week)))
             ):
-                content = f'{requests}\n\n{content}' if content else requests
+                content = f'{lines}\n\n{content}' if content else lines
                 if activity['result'] == 'unavailable':
                     tried = any(source.get('action') != 'connect' for source in sources.values())
                     activity['result'] = 'partial' if tried else 'posted'

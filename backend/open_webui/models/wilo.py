@@ -30,6 +30,8 @@ class WiloItem(Base):
     done_at = Column(BigInteger, nullable=True)  # When V3 closed it.
     first_seen_at = Column(BigInteger, nullable=False)
     last_seen_at = Column(BigInteger, nullable=False)
+    excluded_by = Column(Text, nullable=True)  # The leader who took it out of the score,
+    excluded_why = Column(Text, nullable=True)  # and the reason its owner reads.
 
 
 class WiloTarget(Base):

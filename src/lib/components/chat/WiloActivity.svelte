@@ -2,13 +2,14 @@
 	import { onDestroy } from 'svelte';
 	import {
 		answerWiloBlocker,
+		excludeWiloCase,
 		getWiloActivity,
 		shareWiloBlocker,
 		updateWiloActivity,
 		type WiloActivity,
 		type WiloActivityUpdate,
 		type WiloBlocker,
-		type WiloBlockers,
+		type WiloCase,
 		type WiloFollowUp,
 		type WiloScore,
 		type WiloTarget
@@ -46,6 +47,12 @@
 		unknown: 'Belum pasti, V3 belum dicek setelah batasnya'
 	};
 	const dueDay = (due: string) => day.format(new Date(`${due}T12:00:00+07:00`));
+	const excluded = (item: Pick<WiloCase, 'excluded_by' | 'why'>) =>
+		`tidak dihitung, kata ${item.excluded_by}: ${item.why}`;
+	const caseNote = (item: WiloCase) =>
+		item.excluded_by
+			? `${item.person}, ${item.done ? 'selesai' : 'belum selesai'}, ${excluded(item)}`
+			: `${item.person}, ${item.done ? 'selesai lewat batas' : 'lewat batas sejak'} ${dueDay(item.due)}`;
 	const promise = ({ due_days, goal, period }: Pick<WiloTarget, 'due_days' | 'goal' | 'period'>) =>
 		`selesai ${due_days ? `dalam ${due_days} hari kerja` : 'di hari yang sama'}, minimal ${goal}% tepat waktu per ${period === 'month' ? 'bulan' : 'minggu'}`;
 	// Rounded down, so 94.6% never looks like a goal of 95%.
@@ -55,7 +62,8 @@
 		[
 			percent(score) &&
 				`${score.on_time} dari ${score.on_time + score.late} tepat waktu (${percent(score)})`,
-			score.unknown && `${score.unknown} belum pasti`
+			score.unknown && `${score.unknown} belum pasti`,
+			score.excluded && `${score.excluded} tidak dihitung`
 		]
 			.filter(Boolean)
 			.join(', ') || 'belum ada yang jatuh tempo';
@@ -83,7 +91,7 @@
 	let saving = false;
 	let destroyed = false;
 	let listed = false;
-	let writing = ''; // The request to share a blocker about, or the blocker to reject.
+	let writing = ''; // The request to share a blocker about or to leave out of the score, or the blocker to reject.
 	let reason = '';
 	let words = '';
 	let token = '';
@@ -184,7 +192,7 @@
 		part.querySelector<HTMLElement>('select, textarea')?.focus({ preventScroll: true });
 	}
 
-	async function send(request: () => Promise<WiloBlockers | null>) {
+	async function send(request: () => Promise<Pick<WiloActivity, 'blockers' | 'teams'>>) {
 		if (!activity || !show || saving) return;
 		if (token !== localStorage.token) return close();
 		cancelRead();
@@ -193,7 +201,7 @@
 		try {
 			const latest = await request();
 			if (destroyed) return;
-			activity = { ...activity, blockers: latest };
+			activity = { ...activity, ...latest };
 			writing = '';
 		} catch (error) {
 			if (destroyed) return;
@@ -210,9 +218,13 @@
 	}
 
 	const share = (id: string) =>
-		send(() => shareWiloBlocker(token, { item_id: id, reason, text: words }));
+		send(async () => ({
+			blockers: await shareWiloBlocker(token, { item_id: id, reason, text: words })
+		}));
 	const answer = (row: WiloBlocker, answer: 'confirmed' | 'rejected' | 'resolved') =>
-		send(() => answerWiloBlocker(token, row.id, { answer, why: words }));
+		send(async () => ({ blockers: await answerWiloBlocker(token, row.id, { answer, why: words }) }));
+	const exclude = (item: WiloCase, why: string | null) =>
+		send(async () => ({ teams: await excludeWiloCase(token, item.id, why) }));
 
 	function add() {
 		if (trimmed && !tooLong && openItems.length < limit) void save({ text: trimmed });
@@ -311,7 +323,11 @@
 								{#each activity.requests.cases as item (item.id)}
 									{@render request(
 										{ ...item, id: `case-${item.id}`, due: null },
-										item.due && item.state !== 'unknown' ? `${states[item.state]} ${dueDay(item.due)}` : states[item.state]
+										item.state === 'excluded'
+											? `Permintaan ini ${excluded(item)}`
+											: item.due && item.state !== 'unknown'
+												? `${states[item.state]} ${dueDay(item.due)}`
+												: states[item.state]
 									)}
 								{/each}
 							</ul>
@@ -381,13 +397,18 @@
 								{#if team.late.length}
 									<p class="font-medium">Lewat batas dan belum selesai ({team.late.length})</p>
 									<ul class="max-h-72 space-y-1 overflow-y-auto">
-										{#each team.late as item (item.id)}
-											{@render request(
-												{ ...item, id: `team-${item.id}` },
-												`${item.person}, lewat batas sejak ${dueDay(item.due)}`
-											)}
-										{/each}
+										{#each team.late as item (item.id)}{@render lateCase(item)}{/each}
 									</ul>
+								{/if}
+								{#if team.settled.length}
+									<details data-testid="wilo-settled">
+										<summary class="{buttonClass} w-fit">
+											Selesai lewat batas atau tidak dihitung ({team.settled.length})
+										</summary>
+										<ul class="mt-1 max-h-72 space-y-1 overflow-y-auto">
+											{#each team.settled as item (item.id)}{@render lateCase(item)}{/each}
+										</ul>
+									</details>
 								{/if}
 							</div>
 						</details>
@@ -497,7 +518,11 @@
 	</p>
 {/snippet}
 
-{#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number, own = false)}
+{#snippet lateCase(item: WiloCase)}
+	{@render request({ ...item, id: `team-${item.id}` }, caseNote(item), undefined, false, item)}
+{/snippet}
+
+{#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number, own = false, late?: WiloCase)}
 	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
 		<div class="min-w-0 flex-1">
 			<div class="break-words text-sm text-base-800 dark:text-base-100" id="wilo-request-{item.id}">{item.title}</div>
@@ -523,6 +548,17 @@
 					on:click={() => write(item.id)}
 				>Ada kendala</button>
 			{/if}
+			{#if late?.may_exclude}
+				<button
+					type="button"
+					class={buttonClass}
+					aria-describedby="wilo-request-{item.id}"
+					aria-expanded={late.excluded_by ? undefined : writing === item.id}
+					data-testid="wilo-case-exclude"
+					disabled={saving}
+					on:click={() => (late.excluded_by ? exclude(late, null) : write(item.id))}
+				>{late.excluded_by ? 'Hitung lagi' : 'Jangan hitung'}</button>
+			{/if}
 			<a
 				class="{buttonClass} shrink-0"
 				href={item.url}
@@ -541,6 +577,13 @@
 					{blockers.audience} Judul permintaan ini ikut terlihat.
 				</div>
 				{@render sentence('Apa yang macet, dan kamu butuh apa?', 'Bagikan', !reason)}
+			</form>
+		{:else if late?.may_exclude && !late.excluded_by && writing === item.id}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-case-form" on:submit|preventDefault={() => exclude(late, words)}>
+				<div class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					Permintaan ini keluar dari skor. {late.person} dan pimpinan tim ini bisa membaca alasannya.
+				</div>
+				{@render sentence('Kenapa tidak dihitung?', 'Simpan')}
 			</form>
 		{/if}
 	</li>

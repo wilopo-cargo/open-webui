@@ -1,19 +1,19 @@
-"""Blockers in Wilo: who may read and answer them at each moment, and what may be shared."""
+"""Blockers in Wilo: who may read and answer them at each moment, what may be shared, and the leader's Monday summary."""
 
 import asyncio
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from datetime import timedelta
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_wilo_targets import MONDAY, Office  # noqa: E402
-from test_wilo_work import DAY, HOUR, MODEL, NEXT, SIGNED_IN, START  # noqa: E402
+from test_wilo_work import DAY, HOUR, NEXT, NS, SIGNED_IN, START, WIB, migrated  # noqa: E402
 
 EVERYONE = ('alice', 'bob', 'carol', 'dina', 'eka', 'fitri', 'gita', 'admin')
 YES = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 0, 'label': 'Bagikan'}}}
@@ -84,39 +84,23 @@ def refused(response, text):
 
 
 def _migration_check():
-    import sqlalchemy as sa
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
     from open_webui.models.wilo import WiloBlocker
+    from sqlalchemy.exc import IntegrityError
 
-    path = next(Path(__file__).resolve().parents[1].glob('open_webui/migrations/versions/*_add_wilo_blockers.py'))
-    spec = importlib.util.spec_from_file_location('wilo_blockers_migration', path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
-    engine = sa.create_engine('sqlite://')
-    with engine.begin() as connection:
-        with Operations.context(MigrationContext.configure(connection)):
-            migration.upgrade()
-            columns = {column['name']: column['nullable'] for column in sa.inspect(connection).get_columns('wilo_blocker')}
-            assert columns == {column.name: column.nullable for column in WiloBlocker.__table__.columns}
-            insert = 'INSERT INTO wilo_blocker (id, author_id, item_id, reason, text, status, shared_at, ended_at) VALUES '
-            for id, item, ended in (('a', "'1'", 5), ('b', "'1'", 'NULL'), ('c', 'NULL', 'NULL'), ('d', 'NULL', 'NULL')):
-                connection.exec_driver_sql(f"{insert} ('{id}', 'u', {item}, 'other', 'x', 'shared', 1, {ended})")
-            try:
-                connection.exec_driver_sql(f"{insert} ('e', 'u', '1', 'other', 'x', 'shared', 1, NULL)")
-            except sa.exc.IntegrityError:
-                pass
-            else:
-                raise AssertionError('Two open blockers for one request')
-            migration.downgrade()
-            assert not sa.inspect(connection).get_table_names()
-    engine.dispose()
+    with migrated(WiloBlocker) as connection:
+        insert = 'INSERT INTO wilo_blocker (id, author_id, item_id, reason, text, status, shared_at, ended_at) VALUES '
+        for id, item, ended in (('a', "'1'", 5), ('b', "'1'", 'NULL'), ('c', 'NULL', 'NULL'), ('d', 'NULL', 'NULL')):
+            connection.exec_driver_sql(f"{insert} ('{id}', 'u', {item}, 'other', 'x', 'shared', 1, {ended})")
+        try:
+            connection.exec_driver_sql(f"{insert} ('e', 'u', '1', 'other', 'x', 'shared', 1, NULL)")
+        except IntegrityError:
+            return
+        raise AssertionError('Two open blockers for one request')
 
 
 def _check_words():
     """What the code refuses to share, whoever wrote it."""
-    from open_webui.utils.wilo_blockers import BlockerError, _checked, _listed
+    from open_webui.utils.wilo_blockers import BlockerError, _listed, shareable
 
     for text in (
         'Transfer Rp 5.000.000 belum masuk', 'Butuh rp500 ribu', 'Kurang 12 juta', 'Sisa 350rb', 'Tagihan 1.250.000',
@@ -124,7 +108,7 @@ def _check_words():
         'Telepon 6281234567890', 'Rekening 1234567890', 'Norek 123-456-7890', 'VA 8808 1234567890123',
     ):
         try:
-            _checked(text, '')
+            shareable(text, '')
         except BlockerError:
             continue
         raise AssertionError(text)
@@ -133,11 +117,11 @@ def _check_words():
         'Task 29208 dan 29209 menunggu data 12 koli', 'Resi WC2612250001 tidak muncul di V3', 'ERP 3 kali error jam 10.30',
         'Butuh 2 dokumen: PIB dan SPPB', 'Berat 1.250 kg, volume 3,5 m3', 'Invoice INV/2026/12/000123 belum direvisi',
     ):
-        assert _checked(f'  {text}\n', '') == text
+        assert shareable(f'  {text}\n', '') == text
     assert (_listed([]), _listed(['A']), _listed(['A', 'B', 'C'])) == ('', 'A', 'A, B dan C')
     for text, missing in ((' \n ', 'Tulis dulu'), ('x' * 301, '300')):
         try:
-            _checked(text, 'Tulis dulu')
+            shareable(text, 'Tulis dulu')
         except BlockerError as error:
             assert missing in str(error)
         else:
@@ -496,11 +480,133 @@ async def _check_tool():
         assert (await w.call('bob', 'view'))[0]['blockers'] == (await w.call('fitri', 'view'))[0]['blockers'] == []
 
 
+async def _check_week():
+    """Leaders get last week's numbers once a week. The model only adds a note, and never a number."""
+    from open_webui.models.chat_messages import ChatMessages
+    from open_webui.models.chats import Chat, _wilo_chat_id
+    from open_webui.models.config import Config
+    from open_webui.utils import chat as model, wilo, wilo_week
+
+    def says(text):
+        return AsyncMock(return_value={'choices': [{'message': {'role': 'assistant', 'content': text}}]})
+
+    async with Floor() as w:
+        async def week(user, activity=None, answer=None):
+            """This leader's summary now, and the calls to the model."""
+            generate = answer or says('Import Ops paling jauh dari targetnya. Mulai dari yang paling lama terbuka.')
+            with patch.object(model, 'generate_chat_completion', generate):
+                text = await wilo_week.week_brief(
+                    None, SimpleNamespace(id=user), 'chat', w.clock.now, {} if activity is None else activity
+                )
+            return text, generate.await_args_list
+
+        await w.tool('dina', due_days=0, goal=90)
+        for number, title in ((1, 'Tepat waktu'), (2, 'Selesai telat'), (3, 'Rahasia terbuka')):
+            w.erp.assign(number, '101', START, title)
+        w.erp.close(1, START + HOUR)
+        w.erp.close(2, START + DAY)
+        await w.check()
+        monday = MONDAY.replace(hour=7)
+        await w.check(monday)
+        w.clock.set(monday.replace(minute=30))
+        lines = (
+            'Minggu lalu di tim kamu:\n\n'
+            '- Import Ops: 1 dari 3 tepat waktu (33%), targetnya 90%. 1 masih lewat batas.'
+        )
+        note = '\n\nCatatan Wilo: Import Ops paling jauh dari targetnya. Mulai dari yang paling lama terbuka.'
+        for user in ('dina', 'fitri', 'eka'):
+            text, [call] = await week(user)
+            assert text == lines + note, user
+        # The note never gets people's names or the titles of their requests.
+        sent = json.loads(call.args[1]['messages'][1]['content'])
+        assert sent['teams'][0]['percent_on_time'] == 33 and sent['blockers'] == []
+        assert not any(word in str(call.args[1]).casefold() for word in ('alice', 'dina', 'rahasia'))
+        # Nothing for someone who leads nobody, or whose teams have nothing to count.
+        for user in ('alice', 'gita'):
+            assert await week(user) == (None, [])
+        # The numbers stand alone when the model fails, uses a number of its own, or writes a link.
+        for answer in (
+            AsyncMock(side_effect=TimeoutError), says('Ada 2 yang telat.'), says('Buka https://jahat.test'), says(''), says('a' * 701),
+        ):
+            assert (await week('dina', answer=answer))[0] == lines
+
+        # Blockers count by cause, with their text only for the note. She does not read her own as her team's.
+        assert (await w.share('alice', 3, 'Tunggu konfirmasi dari Finance')).status_code == 200
+        assert (await w.call('dina', reason='system', text='V3 lambat'))[0]['shared']
+        assert (await w.call('bob', reason='waiting_team', text='Tunggu gudang'))[0]['shared']
+        text, [call] = await week('dina')
+        assert text == f'{lines}\n\nHambatan yang masih terbuka: Menunggu tim lain (2). Isinya ada di Aktivitas.{note}'
+        blockers = json.loads(call.args[1]['messages'][1]['content'])['blockers']
+        assert blockers[0] == {
+            'reason': 'Menunggu tim lain', 'text': 'Tunggu konfirmasi dari Finance', 'answered': False, 'days_open': 0,
+        }
+
+        # Once a week, also when Monday's brief was missed. Switched on later, it comes with the next brief.
+        activity = {}
+        await Config.upsert({'wilo.blockers': False})
+        assert await week('dina', activity) == (None, []) and activity == {}
+        await Config.upsert({'wilo.blockers': True})
+        w.clock.set(monday + 3 * DAY)
+        assert (await week('dina', activity))[0].startswith('Minggu lalu') and activity == {'week': '2027-01-11'}
+        assert await week('dina', activity) == (None, [])
+
+        # The next Monday compares with the week before. With the goal reached and nothing stuck, the model is not asked.
+        for text in ('Tunggu konfirmasi dari Finance', 'V3 lambat', 'Tunggu gudang'):
+            user = 'fitri' if text == 'V3 lambat' else 'dina'
+            assert (await w.answer(user, text, 'resolved')).status_code == 200
+        w.erp.close(3, monday + 3 * DAY)
+        w.erp.assign(4, '101', monday + DAY, 'Minggu ini')
+        w.erp.close(4, monday + DAY + HOUR)
+        await w.check(monday + 7 * DAY)
+        assert await week('dina', activity) == (
+            'Minggu lalu di tim kamu:\n\n- Import Ops: 1 dari 1 tepat waktu (100%), targetnya 90%. Minggu sebelumnya 33%.', [],
+        )
+        # What a leader took out stays visible. A month is named, and counts up to last Sunday's month.
+        item = (await w.items('alice'))['3']
+        assert (await w.request('POST', f'/chats/wilo/cases/{item.id}', 'dina', json={'why': 'Sistem mati'})).status_code == 200
+        await w.tool('gita', due_days=0, goal=80, period='month')
+        w.erp.employees['carol'] = '103'
+        from open_webui.models.oauth_sessions import OAuthSessions
+
+        await OAuthSessions.create_session('carol', 'mcp:erp', SIGNED_IN)
+        w.erp.assign(5, '103', monday + 7 * DAY, 'Milik Carol')
+        w.erp.close(5, monday + 7 * DAY + HOUR)
+        await w.check(monday + 7 * DAY + 2 * HOUR)
+        w.clock.set(datetime(2027, 2, 1, 7, 0, tzinfo=WIB))
+        assert (await week('gita', {}))[0] == (
+            'Minggu lalu di tim kamu:\n\n- Finance: 1 dari 1 tepat waktu di bulan Jan (100%), targetnya 80%.'
+        )
+
+        # The real brief: the leader's own lines first, then the week, in one message.
+        chat_id = _wilo_chat_id('dina')
+        assert (await w.call('bob', reason='other', text='Butuh arahan'))[0]['shared']
+        w.clock.set(datetime(2027, 2, 1, 7, 30, 5, tzinfo=WIB))
+        async with w.db() as db:
+            (await db.get(Chat, chat_id)).wilo_next_brief_at = w.clock.time_ns() - NS
+            await db.commit()
+        claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
+        with (
+            patch.object(wilo, 'wilo_connections', return_value={}),
+            patch.object(model, 'generate_chat_completion', says('Jawab hambatan yang masih menunggu.')),
+        ):
+            await wilo.execute_wilo_brief(w.app, chat_id, claims[chat_id])
+        messages = (await ChatMessages.get_messages_map_by_chat_id(chat_id)).values()
+        [posted] = [message['content'] for message in messages if not message['content'].startswith('Halo dina')]
+        assert posted == (
+            'Ada 1 hambatan yang menunggu jawabanmu di Aktivitas:\n\n- Lainnya, dari bob, baru hari ini\n\n'
+            'Hambatan yang masih terbuka: Lainnya (1). Isinya ada di Aktivitas.\n\n'
+            'Catatan Wilo: Jawab hambatan yang masih menunggu.'
+        )
+        async with w.db() as db:
+            assert (await db.get(Chat, chat_id)).meta['wilo_activity']['week'] == '2027-02-01'
+
+
 async def _check():
     from open_webui.internal.db import async_engine
 
     for check in (
         _check_leaders, _check_sharing, _check_moving_up, _check_answers, _check_end, _check_brief, _check_tool,
+        _check_week,
     ):
         await check()
     await async_engine.dispose()
