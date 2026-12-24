@@ -6,7 +6,8 @@
 		type WiloActivity,
 		type WiloActivityUpdate,
 		type WiloFollowUp,
-		type WiloRequest
+		type WiloScore,
+		type WiloTarget
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
 
@@ -34,6 +35,25 @@
 		month: 'short',
 		year: 'numeric'
 	});
+	const states = {
+		on_time: 'Tepat waktu, batasnya',
+		late: 'Lewat batas',
+		unknown: 'Belum pasti, V3 belum dicek setelah batasnya'
+	};
+	const dueDay = (due: string) => day.format(new Date(`${due}T12:00:00+07:00`));
+	const promise = ({ due_days, goal, period }: Pick<WiloTarget, 'due_days' | 'goal' | 'period'>) =>
+		`selesai ${due_days ? `dalam ${due_days} hari kerja` : 'di hari yang sama'}, minimal ${goal}% tepat waktu per ${period === 'month' ? 'bulan' : 'minggu'}`;
+	// Rounded down, so 94.6% never looks like a goal of 95%.
+	const percent = ({ on_time, late }: WiloScore) =>
+		on_time + late ? `${Math.floor((100 * on_time) / (on_time + late))}%` : '';
+	const tally = (score: WiloScore) =>
+		[
+			percent(score) &&
+				`${score.on_time} dari ${score.on_time + score.late} tepat waktu (${percent(score)})`,
+			score.unknown && `${score.unknown} belum pasti`
+		]
+			.filter(Boolean)
+			.join(', ') || 'belum ada yang jatuh tempo';
 	const buttonClass =
 		'cursor-pointer rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-base-100 dark:hover:bg-base-800 focus-visible:outline-2 focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -51,7 +71,7 @@
 	let read: AbortController | null = null;
 	let poll: ReturnType<typeof setInterval> | undefined;
 
-	$: listed = !!activity?.requests?.signed_in && activity.requests.checked_at !== null;
+	$: listed = !!activity?.requests?.listed;
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: trimmed = text.trim();
@@ -65,12 +85,14 @@
 		if (token !== localStorage.token) return close();
 		const request = (read = new AbortController());
 		try {
+			// The team part covers everyone and changes with the check of V3, so read it only when the dialog opens.
 			const latest = await getWiloActivity(
 				token,
-				AbortSignal.any([request.signal, AbortSignal.timeout(10000)])
+				AbortSignal.any([request.signal, AbortSignal.timeout(10000)]),
+				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				activity = latest;
+				activity = { ...latest, teams: latest.teams ?? activity?.teams };
 				loadError = '';
 			}
 		} catch (error) {
@@ -197,7 +219,9 @@
 					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
 						{#if !activity.requests.signed_in}
 							Sambungkan ERP di chat Wilo untuk melihat permintaanmu di V3.
-						{:else if activity.requests.checked_at === null}
+						{:else if !listed && activity.next_at === null}
+							Selama ringkasan dijeda, Wilo tidak mengecek V3. Lanjutkan ringkasan untuk mengisi daftar ini lagi.
+						{:else if !listed}
 							Daftar ini terisi setelah pengecekan berikutnya, Senin–Sabtu pukul 07.00–18.00 WIB. Kalau besok masih kosong, hubungi IT.
 						{:else}
 							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Selesai minggu ini: {activity.requests.done_this_week}.
@@ -206,6 +230,7 @@
 							{/if}
 						{/if}
 					</p>
+					{#if activity.requests.target}{@render score(activity.requests.target)}{/if}
 					{#if activity.requests.open.length}
 						<ul class="max-h-72 space-y-1 overflow-y-auto">
 							{#each activity.requests.open as item (item.id)}
@@ -214,6 +239,21 @@
 						</ul>
 					{:else if listed}
 						<p class="text-xs text-base-600 dark:text-base-300">Tidak ada yang belum selesai.</p>
+					{/if}
+					{#if activity.requests.cases.length}
+						<details data-testid="wilo-cases">
+							<summary class="{buttonClass} w-fit">
+								Permintaan di balik skor ini ({activity.requests.cases.length})
+							</summary>
+							<ul class="mt-1 max-h-72 space-y-1 overflow-y-auto">
+								{#each activity.requests.cases as item (item.id)}
+									{@render request(
+										{ ...item, id: `case-${item.id}`, due: null },
+										item.due && item.state !== 'unknown' ? `${states[item.state]} ${dueDay(item.due)}` : states[item.state]
+									)}
+								{/each}
+							</ul>
+						</details>
 					{/if}
 				</div>
 
@@ -236,6 +276,52 @@
 						</ul>
 					</div>
 				{/if}
+			{/if}
+
+			{#if activity.teams?.length}
+				<div class="space-y-2" data-testid="wilo-teams">
+					<h3 class="font-medium">Tim yang kamu pimpin</h3>
+					{#each activity.teams as team (team.id)}
+						<details class="rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-team">
+							<summary class="cursor-pointer py-1">
+								{team.name}:
+								{team.target ? percent(team.target.now) || tally(team.target.now) : 'belum ada target'}
+							</summary>
+							<div class="space-y-2 pb-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
+								{#if team.target}
+									{@render score(team.target)}
+								{:else}
+									<p>Tulis targetnya di chat, misalnya: permintaan V3 selesai dalam 2 hari kerja, minimal 95%.</p>
+								{/if}
+								{#if team.people.length}
+									<ul class="space-y-1">
+										{#each team.people as person (person.id)}
+											<li>
+												<span class="text-base-800 dark:text-base-100">{person.name}</span>:
+												{#if person.checked_at === null}
+													belum terhubung
+												{:else}
+													{person.score ? `${tally(person.score)}, ` : ''}{person.open} belum selesai, dicek {@render time(person.checked_at, '')}
+												{/if}
+											</li>
+										{/each}
+									</ul>
+								{/if}
+								{#if team.late.length}
+									<p class="font-medium">Lewat batas dan belum selesai ({team.late.length})</p>
+									<ul class="max-h-72 space-y-1 overflow-y-auto">
+										{#each team.late as item (item.id)}
+											{@render request(
+												{ ...item, id: `team-${item.id}` },
+												`${item.person}, lewat batas sejak ${dueDay(item.due)}`
+											)}
+										{/each}
+									</ul>
+								{/if}
+							</div>
+						</details>
+					{/each}
+				</div>
 			{/if}
 
 			<div class={activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}>
@@ -323,11 +409,36 @@
 	{/if}
 {/snippet}
 
-{#snippet request(item: WiloRequest, note: string, at: number)}
+{#snippet score(target: WiloTarget)}
+	<p class="text-xs leading-relaxed text-base-600 dark:text-base-300" data-testid="wilo-score">
+		Target tim {target.team}: {promise(target)}.
+		<span class="font-medium text-base-800 dark:text-base-100">
+			{target.period === 'month' ? 'Bulan' : 'Minggu'} ini {tally(target.now)}.
+		</span>
+		{#if target.before && (percent(target.before) || target.before.unknown)}
+			{target.before.period === 'month' ? 'Bulan' : 'Minggu'} lalu {tally(target.before)}, targetnya {target.before.goal}%.
+		{/if}
+		{#if target.next?.goal}
+			Mulai {dueDay(target.next.starts_on)}, target tim {target.next.team}: {promise(target.next)}.
+		{:else if target.next}
+			Target ini berhenti mulai {dueDay(target.next.starts_on)}.
+		{/if}
+	</p>
+{/snippet}
+
+{#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number)}
 	<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
 		<div class="min-w-0 flex-1">
-			<div class="break-words" id="wilo-request-{item.id}">{item.title}</div>
-			<div class="text-xs text-base-600 dark:text-base-300">{note} {@render time(at, '')}</div>
+			<div class="break-words text-sm text-base-800 dark:text-base-100" id="wilo-request-{item.id}">{item.title}</div>
+			<div class="text-xs text-base-600 dark:text-base-300">
+				{note}
+				{#if at}{@render time(at, '')}{/if}
+				{#if at && item.due}
+					<div class={item.late ? 'text-red-600 dark:text-red-400' : ''}>
+						{item.late ? 'Lewat batas sejak' : 'Batas'} {dueDay(item.due)}
+					</div>
+				{/if}
+			</div>
 		</div>
 		<a
 			class="{buttonClass} shrink-0"

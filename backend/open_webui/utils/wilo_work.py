@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime
 from time import time
 from typing import Literal
 from uuid import uuid4
@@ -17,6 +17,14 @@ from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.wilo import WiloEmployee, WiloItem
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
+from open_webui.utils.wilo_targets import (
+    DAY,
+    SOURCE,
+    TASK_URL,
+    day_text,
+    load_company,
+    target_news,
+)
 
 log = logging.getLogger(__name__)
 
@@ -26,14 +34,15 @@ CHECK_SECONDS = 30 * 60
 # A failed check at 07.00 must be repaired before the brief at 07.30.
 RETRY_SECONDS = 5 * 60
 LOOKBACK_SECONDS = 7 * 86400
-KEEP_CLOSED_SECONDS = 30 * 86400
+# Saved titles are hidden this long after the last check. From Saturday 18.00 to Monday 07.00 there is none.
+SHOWN_SECONDS = 2 * 86400
+# Last month's score needs every request that was due in it, and a deadline can be 30 working days.
+KEEP_CLOSED_SECONDS = 120 * 86400
 # A change made while the last check was running is read again.
 OVERLAP_SECONDS = 3600
 _PAGE = 100
 _MAX_PAGES = 10
 _BRIEF_LINES = 5
-_TASK_URL = 'https://work.wilopocargo.com/task/{}/detail'
-_MONTHS = 'Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des'.split()
 _checking = asyncio.Lock()
 _forget_at = 0
 
@@ -103,7 +112,7 @@ async def check_due_requests(app) -> None:
 
 
 async def _forget(now: int) -> None:
-    """Drop everything of people who deleted Wilo's chat, and what closed or was last seen over 30 days ago."""
+    """Drop everything of people who deleted Wilo's chat, and what closed or was last seen over 120 days ago."""
     started = exists().where(Chat.user_id == WiloEmployee.user_id, Chat.wilo_next_brief_at.is_not(None))
     async with get_async_db() as db:
         await db.execute(delete(WiloEmployee).where(~started))
@@ -177,14 +186,14 @@ async def check_soon(user_id: str) -> None:
     )
 
 
-async def _erp_sign_in(user, model) -> bool | None:
-    """Whether their ERP sign-in is alive, or None when the preset does not offer them ERP."""
+async def _erp_sign_in(user, model) -> int | None:
+    """When their current ERP sign-in began, 0 without a live one, or None when the preset does not offer them ERP."""
     connection = (await _eligible_servers(user, model, ('erp',))).get('erp')
     if not connection:
         return None
-    # ERP refusing the refresh token empties the session. An outage leaves it as it was.
+    # ERP refusing the refresh token empties the session. An outage leaves it as it was. Signing in makes a new one.
     session = await OAuthSessions.get_session_by_provider_and_user_id(f'mcp:{connection["info"]["id"]}', user.id)
-    return bool(session and session.token)
+    return session.created_at if session and session.token else 0
 
 
 async def check_requests(request, user_id: str) -> None:
@@ -301,7 +310,7 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         for task in tasks:
             # A request they gave to someone else waits from the moment they made it.
             source, person, since = (
-                ('v3_task', task.creator_name, task.assigned_at) if task.assigned_to_me
+                (SOURCE, task.creator_name, task.assigned_at) if task.assigned_to_me
                 else ('v3_made', task.assignee_name, task.created_at)
             )
             if since is None or since.timestamp() < started_at:
@@ -332,55 +341,72 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         await db.commit()
 
 
-def _row(item: WiloItem) -> dict:
+def _row(item: WiloItem, case=None) -> dict:
     return {
         'id': item.id,
         'title': item.title,
         'person': item.data['person'],
         'since': item.started_at,
         'done_at': item.done_at,
-        'url': _TASK_URL.format(item.source_key.partition(':')[2]),
+        'url': TASK_URL.format(item.source_key.partition(':')[2]),
+        'due': case.due.isoformat() if case else None,
+        'late': bool(case) and case.state == 'late',
     }
 
 
 async def requests_view(user, model) -> dict | None:
     """What the employee received and made. None while it is off or in test, or when they are not offered ERP."""
-    if await requests_mode() != 'on' or (signed_in := await _erp_sign_in(user, model)) is None:
+    if await requests_mode() != 'on' or (signed_in_at := await _erp_sign_in(user, model)) is None:
         return None
     now = datetime.now(WIB)
-    monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    monday = (now - now.weekday() * DAY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    week_ago = (now - 7 * DAY).timestamp()
     async with get_async_db() as db:
         employee = await db.get(WiloEmployee, user.id)
-        # After ERP refused, the saved titles are no longer theirs to see.
         checked_at = employee.checked_at if employee and employee.refused_at is None else None
+        # Only a check tells whether V3 still shows them these titles. It must have used this sign-in, which can be
+        # another V3 login than before, and be recent, because none runs while Wilo is paused.
+        listed = bool(signed_in_at) and (checked_at or 0) > max(signed_in_at, now.timestamp() - SHOWN_SECONDS)
         view = {
-            'signed_in': signed_in, 'checked_at': checked_at, 'since': employee.started_at if employee else None,
-            'open': [], 'done_this_week': 0, 'made': [],
+            'signed_in': bool(signed_in_at), 'listed': listed, 'checked_at': checked_at,
+            'since': employee.started_at if employee else None,
+            'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [],
         }
-        if not signed_in or checked_at is None:
+        if not listed:
             return view
         items = list(
             await db.scalars(
                 select(WiloItem)
-                .where(
-                    WiloItem.user_id == user.id,
-                    or_(
-                        WiloItem.status == 'open',
-                        (WiloItem.status == 'done') & (WiloItem.done_at >= int(now.timestamp()) - 7 * 86400),
-                    ),
-                )
+                .where(WiloItem.user_id == user.id, WiloItem.status != 'removed')
                 .order_by(WiloItem.started_at, WiloItem.source_key)
             )
         )
-    received = [item for item in items if item.source_key.startswith('v3_task:')]
-    made = [item for item in items if item.source_key.startswith('v3_made:')]
+        company = await load_company(db)
+    received = [item for item in items if item.source_key.startswith(f'{SOURCE}:')]
+    made = [
+        item for item in items
+        if item.source_key.startswith('v3_made:') and (item.status == 'open' or item.done_at >= week_ago)
+    ]
     # What is still waiting, oldest first. Then what was finished in the last seven days, newest first.
     made.sort(key=lambda item: (item.status == 'done', -(item.done_at or 0)))
+    cases = {case.item.id: case for case in company.cases(user.id, items, now)} if company else {}
+    opened = [_row(item, cases.get(item.id)) for item in received if item.status == 'open']
+    # The nearest deadline first. Requests from before the target have none.
+    opened.sort(key=lambda row: row['due'] or '9999')
+    team_id = company.home(user.id) if company else None
+    span = company.span(team_id, now.date()) if company else None
     return {
         **view,
-        'open': [_row(item) for item in received if item.status == 'open'],
+        'open': opened,
         'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
         'made': [_row(item) for item in made],
+        'target': company.score(team_id, cases.values(), now.date()) if company else None,
+        # Every request behind this period's score.
+        'cases': [
+            {**_row(case.item, case), 'state': case.state}
+            for case in sorted(cases.values(), key=lambda case: case.due)
+            if span and span[1] <= case.due <= span[2] and case.state != 'waiting'
+        ],
     }
 
 
@@ -397,10 +423,19 @@ def _brief_list(heading: str, rows: list[tuple[dict, str]]) -> str:
 
 
 async def brief_requests(user, model, now: datetime, activity: dict) -> str | None:
-    """Lines for the morning brief, from the saved list. ERP and the model are not needed here.
+    """Lines for the morning brief, from the saved lists. ERP and the model are not needed here.
 
-    Remembers in activity which check they come from, so the next brief starts from there.
+    Remembers in activity what they cover, so the next brief starts from there.
     """
+    told_at = activity.get('targets_at') or (now - DAY).timestamp()
+    activity['targets_at'] = int(now.timestamp())
+    async with get_async_db() as db:
+        company = await load_company(db)
+        news = await target_news(db, company, user.id, told_at, now.date()) if company else []
+    return '\n\n'.join(filter(None, (*map(literal_text, news), await _brief_lists(user, model, now, activity)))) or None
+
+
+async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None:
     view = await requests_view(user, model)
     if not view or view['checked_at'] is None:
         return None
@@ -413,23 +448,36 @@ async def brief_requests(user, model, now: datetime, activity: dict) -> str | No
         # Never present an old list as today's. Before 07.30, after 18.00 and on Sunday no check has failed yet.
         if now.weekday() == 6 or not 7.5 <= now.hour + now.minute / 60 < 18:
             return None
-        return 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
+        return 'Saya belum bisa cek permintaan di V3 hari ini.' + (
+            ' Data terakhir ada di Aktivitas.' if view['listed'] else ''
+        )
+    if not view['listed']:
+        return None  # They signed in again after today's check. The next brief with a list tells what was finished.
 
     def note(item, person: str) -> str:
         days = (now.date() - datetime.fromtimestamp(item['since'], WIB).date()).days
-        age = 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
-        return f'{person}, {age}' if person else age
+        when = 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
+        if item['due']:
+            due = date.fromisoformat(item['due'])
+            left = (due - now.date()).days
+            when = (
+                f'lewat batas sejak {day_text(due, now.date())}' if left < 0
+                else 'batas hari ini' if left == 0 else 'batas besok' if left == 1
+                else f'batas {day_text(due, now.date())}'
+            )
+        return f'{person}, {when}' if person else when
 
-    since = datetime.fromtimestamp(view['since'], WIB)
-    since = f'{since.day} {_MONTHS[since.month - 1]}{"" if since.year == now.year else f" {since.year}"}'
+    since = day_text(datetime.fromtimestamp(view['since'], WIB).date(), now.date())
     parts = []
     if opened := view['open']:
+        late = sum(item['due'] is not None and item['due'] < now.date().isoformat() for item in opened)
         parts.append(_brief_list(
-            f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3:',
+            f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3'
+            f'{f", {late} lewat batas" if late else ""}:',
             [(item, note(item, item['person'] and f'dari {literal_text(item["person"])}')) for item in opened],
         ))
     # Finished since the check behind the last list. V3 may have been down in between, or Wilo paused.
-    told_at = activity.get('requests_at') or (now - timedelta(days=1)).timestamp()
+    told_at = activity.get('requests_at') or (now - DAY).timestamp()
     activity['requests_at'] = view['checked_at']
     waiting = [item for item in view['made'] if not item['done_at']]
     finished = [item for item in view['made'] if item['done_at'] and item['done_at'] >= told_at]

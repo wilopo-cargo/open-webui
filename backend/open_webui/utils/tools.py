@@ -1114,6 +1114,13 @@ async def get_builtin_tools(
     ):
         builtin_functions.append(notify)
 
+    # Targets belong to someone's own Wilo chat, where the leader confirms them.
+    from open_webui.models.chats import _wilo_chat_id
+    from open_webui.utils.wilo_targets import manage_target, targets_enabled
+
+    if metadata.get('chat_id') == _wilo_chat_id(user.get('id', '')) and await targets_enabled():
+        builtin_functions.append(manage_target)
+
     if getattr(request.state, 'internal', False) is True or getattr(request.state, 'subagent', False) is True:
         from open_webui.utils.subagents import MUTATING_MEMORY_TOOLS
 

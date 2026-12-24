@@ -27,7 +27,7 @@ const requestWiloConfig = async (token: string, path: string, body?: object) => 
 		},
 		body: body && JSON.stringify(body)
 	});
-	if (!res.ok) throw new Error('Wilo settings request failed.');
+	if (!res.ok) throw new Error('Wilo settings request failed.', { cause: res.status });
 	return res.json();
 };
 
@@ -38,6 +38,16 @@ export const getWiloRequestsMode = async (token: string): Promise<WiloRequestsMo
 
 export const setWiloRequestsMode = async (token: string, mode: WiloRequestsMode) =>
 	(await requestWiloConfig(token, 'requests', { mode })).mode as WiloRequestsMode;
+
+export type WiloTargetsConfig = { team_id: string; holidays: string[]; uncounted: string[] };
+
+export const getWiloTargets = (token: string): Promise<WiloTargetsConfig> =>
+	requestWiloConfig(token, 'targets');
+
+export const setWiloTargets = (
+	token: string,
+	config: Pick<WiloTargetsConfig, 'team_id' | 'holidays'>
+): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
 
 const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
 	const result = await requestWiloConfig(
