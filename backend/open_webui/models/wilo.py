@@ -75,8 +75,30 @@ class WiloBlocker(Base):
     ended_at = Column(BigInteger, nullable=True)
 
 
+class WiloTip(Base):
+    """What a colleague would want to know. Without a team it is a draft, which only its author sees."""
+
+    __tablename__ = 'wilo_tip'
+
+    id = Column(Text, primary_key=True)
+    author_id = Column(Text, nullable=False)
+    team_id = Column(Text, nullable=True)  # The division that reads it, from the tap on Bagikan on.
+    text = Column(Text, nullable=False)
+    reason = Column(Text, nullable=True)  # Only for a draft that is no tip but a blocker: why they are stuck.
+    blocker_id = Column(Text, nullable=True)  # The blocker it solved.
+    chat_id = Column(Text, nullable=True)  # Where Wilo heard it. Emptied when it is shared.
+    created_at = Column(BigInteger, nullable=False)
+    shared_at = Column(BigInteger, nullable=True)
+    checked_by = Column(Text, nullable=True)  # The leader who said it is right.
+    wrong_by = Column(Text, nullable=True)  # Who said it is wrong. Wilo does not use it until it is corrected.
+    wrong_why = Column(Text, nullable=True)
+    suggested_at = Column(BigInteger, nullable=True)  # When Wilo first showed it to someone else who was stuck.
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
+    # What they shared stays with their team.
+    await db.execute(delete(WiloTip).where(WiloTip.author_id == user_id, WiloTip.team_id.is_(None)))

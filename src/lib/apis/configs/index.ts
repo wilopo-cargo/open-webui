@@ -43,6 +43,7 @@ export type WiloTargetsConfig = {
 	team_id: string;
 	holidays: string[];
 	blockers: boolean;
+	tips: boolean;
 	uncounted: string[];
 };
 

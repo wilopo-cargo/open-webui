@@ -151,7 +151,7 @@ async def _check_logins(request):
 
 async def _check_feedback(request, private_id):
     from open_webui.internal.db import get_async_db_context
-    from open_webui.models.wilo import WiloBlocker, WiloItem, delete_wilo_work
+    from open_webui.models.wilo import WiloBlocker, WiloItem, WiloTip, delete_wilo_work
 
     ordinary = (await request('POST', FEEDBACK, OWNER, body={
         'type': 'rating', 'meta': {'chat_id': ORDINARY},
@@ -185,13 +185,14 @@ async def _check_feedback(request, private_id):
     await request('GET', f'{FEEDBACK}/{ordinary}', expected=404)
     assert SECRET in (await request('GET', f'{FEEDBACK}/{new}', OWNER)).text
     await request('DELETE', f'{FEEDBACK}/{new}', OWNER)
-    # Saved V3 requests and blockers stay private too, also after their chat is gone.
+    # Saved V3 requests, blockers and drafts stay private too, also after their chat is gone.
     for saved in (
         WiloItem(
             id='request', user_id=OWNER, source_key='v3_task:1', title=SECRET, data={}, status='open',
             started_at=1, first_seen_at=1, last_seen_at=1,
         ),
         WiloBlocker(id='blocker', author_id=OWNER, reason='other', text=SECRET, status='shared', shared_at=1),
+        WiloTip(id='draft', author_id=OWNER, text=SECRET, created_at=1),
     ):
         async with get_async_db_context() as db:
             db.add(saved)

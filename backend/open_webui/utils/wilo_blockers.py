@@ -277,6 +277,7 @@ async def manage_blocker(
     reason: Reason | None = None,
     text: str = '',
     request: str = '',
+    tips_read: bool = False,
     __request__=None,
     __user__: dict = None,
     __event_call__: callable = None,
@@ -293,10 +294,13 @@ async def manage_blocker(
     :param reason: For share. waiting_team, waiting_customer, missing_data, system or other
     :param text: For share. 300 characters at most
     :param request: For share. The number, or words from the title, of their open V3 request if it is about one
+    :param tips_read: For share. True after they read the tips from your call before and those did not help
     :return: JSON with the blockers and how many are open per reason, or what happened to the shared one
     """
     try:
-        result = await _manage_blocker(method, reason, text, request, __request__, __user__['id'], __event_call__)
+        result = await _manage_blocker(
+            method, reason, text, request, tips_read, __request__, __user__['id'], __event_call__
+        )
     except BlockerError as error:
         result = {'shared': False, 'error': str(error)}
     except Exception as error:
@@ -305,8 +309,9 @@ async def manage_blocker(
     return JSONCodec.dumps(result, ensure_ascii=False)
 
 
-async def _manage_blocker(method, reason, text, request, http_request, user_id, ask) -> dict:
+async def _manage_blocker(method, reason, text, request, tips_read, http_request, user_id, ask) -> dict:
     from open_webui.utils.models import get_available_wilo_model
+    from open_webui.utils.wilo_tips import known_tips
     from open_webui.utils.wilo_work import requests_view
 
     view = await blockers_view(user_id)
@@ -351,6 +356,12 @@ async def _manage_blocker(method, reason, text, request, http_request, user_id, 
         return {'shared': False, 'error': 'Sharing a blocker needs the chat to be open in a browser.'}
     if not view['audience']:
         return {'shared': False, 'error': 'Nobody above this person can read it yet. An admin has to add a leader.'}
+    if tips_read is not True and (known := await known_tips(user_id, text)):
+        return {
+            'shared': False, 'known_tips': known,
+            'next': 'A colleague may have solved this. Show these tips first, each with its author and date. '
+                    'If they do not help, use share again with tips_read set to true.',
+        }
     about = f'Permintaan: “{item["title"]}”, judulnya ikut terlihat. ' if item else ''
     # The card cuts off the text next to a button, so who will read it is part of the question.
     choice = await tapped(ask, confirm_card(

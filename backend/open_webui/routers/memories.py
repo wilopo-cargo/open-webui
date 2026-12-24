@@ -238,6 +238,24 @@ async def add_memory(
     return memory
 
 
+async def _keep_work_out(user, operations: list[dict]) -> None:
+    """Where people share tips in Wilo, the AI may remember only how someone likes to work.
+
+    Only the AI uses this route. What people type in Settings goes through the others.
+    """
+    from open_webui.utils.wilo_tips import offers_tips
+
+    written = [operation for operation in operations if operation.get('action') in ('add', 'replace')]
+    if not written or not await offers_tips(user.id):
+        return
+    types = {memory.id: memory.type for memory in await Memories.get_memories_by_user_id(user.id) or []}
+    if any((operation.get('type') or types.get(operation.get('id'))) == 'context' for operation in written):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Memory is only for how this person likes you to work. Keep a fact about the work with team_tips.',
+        )
+
+
 @router.post('/update', response_model=list[dict])
 async def update_memories(
     request: Request,
@@ -247,6 +265,7 @@ async def update_memories(
     await check_memories_permission(user)
 
     operations = validate_memory_operations(form_data)
+    await _keep_work_out(user, operations)
     metadata = getattr(request.state, 'metadata', {}) or {}
     model = metadata.get('model')
     source = form_data.source or 'tool'

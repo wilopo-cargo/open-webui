@@ -136,6 +136,43 @@ export type WiloBlockers = {
 	audience: string | null; // Who will read what this person shares. Null when nobody can.
 	rows: WiloBlocker[];
 };
+export type WiloDraft = {
+	id: string;
+	text: string;
+	reason: string | null; // Set when it is a blocker and not a tip.
+	created_at: number;
+};
+export type WiloTip = {
+	id: string;
+	text: string;
+	author: string;
+	mine: boolean;
+	team: string;
+	shared_at: number;
+	checked_by: string | null;
+	wrong_by: string | null; // Wilo does not use it until it is corrected.
+	wrong_why: string | null;
+	may_check: boolean;
+	may_change: boolean;
+};
+export type WiloTips = {
+	audience: string | null; // Who will read what this person shares. Null when Wilo cannot tell.
+	drafts: WiloDraft[];
+	solved: string[]; // Their ended blockers that have no tip yet.
+	tips: WiloTip[];
+	// For the leaders of a division: which other teams read its tips too.
+	open_to: { id: string; name: string; teams: { id: string; name: string; reads: boolean }[] }[];
+};
+export type WiloKnownTip = { id: string; text: string; author: string; date: string };
+type WiloTipShare = {
+	text: string;
+	audience: string;
+	draft_id?: string;
+	blocker_id?: string;
+	reason?: string;
+};
+type WiloTipChange = { change: 'right' | 'wrong' | 'edit' | 'remove'; seen: string; text?: string };
+export type WiloShared = Pick<WiloActivity, 'blockers' | 'tips'>;
 type WiloBlockerShare = { item_id: string; reason: string; text: string; audience: string };
 type WiloBlockerAnswer = { answer: 'confirmed' | 'rejected' | 'resolved'; why?: string };
 export type WiloActivity = {
@@ -152,6 +189,7 @@ export type WiloActivity = {
 	} | null;
 	teams?: WiloTeam[]; // Only when asked for.
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
+	tips?: WiloTips | null; // The same.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -174,7 +212,11 @@ async function wiloRequest<T>(
 		| { why: string | null }
 		| WiloActivityUpdate
 		| WiloBlockerShare
-		| WiloBlockerAnswer,
+		| WiloBlockerAnswer
+		| WiloTipShare
+		| WiloTipChange
+		| { text: string }
+		| { team_id: string; readers: string[] },
 	signal?: AbortSignal
 ): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
@@ -209,13 +251,34 @@ export const updateWiloActivity = (
 ) => wiloRequest<Omit<WiloActivity, 'requests' | 'teams'>>(token, 'activity', 'POST', update, signal);
 
 export const shareWiloBlocker = (token: string, blocker: WiloBlockerShare) =>
-	wiloRequest<WiloBlockers | null>(token, 'blockers', 'POST', blocker, AbortSignal.timeout(10000));
+	wiloRequest<WiloShared>(token, 'blockers', 'POST', blocker, AbortSignal.timeout(10000));
 export const answerWiloBlocker = (token: string, id: string, answer: WiloBlockerAnswer) =>
-	wiloRequest<WiloBlockers | null>(
+	wiloRequest<WiloShared>(
 		token,
 		`blockers/${encodeURIComponent(id)}`,
 		'POST',
 		answer,
+		AbortSignal.timeout(10000)
+	);
+
+export const shareWiloTip = (token: string, tip: WiloTipShare) =>
+	wiloRequest<WiloShared>(token, 'tips', 'POST', tip, AbortSignal.timeout(10000));
+export const getKnownWiloTips = (token: string, text: string) =>
+	wiloRequest<WiloKnownTip[]>(token, 'tips/known', 'POST', { text }, AbortSignal.timeout(10000));
+export const setWiloTipReaders = (token: string, team_id: string, readers: string[]) =>
+	wiloRequest<WiloShared>(
+		token,
+		'tips/readers',
+		'POST',
+		{ team_id, readers },
+		AbortSignal.timeout(10000)
+	);
+export const changeWiloTip = (token: string, id: string, change: WiloTipChange) =>
+	wiloRequest<WiloShared>(
+		token,
+		`tips/${encodeURIComponent(id)}`,
+		'POST',
+		change,
 		AbortSignal.timeout(10000)
 	);
 
