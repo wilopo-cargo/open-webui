@@ -1088,8 +1088,9 @@ async def _shared_view(user_id: str) -> dict:
 
 
 class WiloBlockerForm(BaseModel):
-    item_id: str
-    reason: Reason
+    item_id: str | None = None  # The request they are stuck on.
+    to_team: str | None = None  # Or the division they ask for help.
+    reason: Reason = 'waiting_team'
     text: str
     audience: str  # Who will read it, as the employee was told.
 
@@ -1108,11 +1109,13 @@ async def share_wilo_blocker(
     form_data: WiloBlockerForm, request: Request, response: Response, user=Depends(get_verified_user)
 ):
     _, model = await _wilo_access(request, response, user)
-    lists = await requests_view(user, model)
-    if not lists or not any(row['id'] == form_data.item_id for row in lists['open']):
-        raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
+    form, item_id = form_data, None
+    if not form.to_team:
+        item_id, lists = form.item_id, await requests_view(user, model)
+        if not lists or not any(row['id'] == item_id for row in lists['open']):
+            raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
     try:
-        await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id, form_data.audience)
+        await share_blocker(user.id, form.reason, form.text, item_id, form.audience, form.to_team)
     except BlockerError as error:
         raise _blocker_error(error) from None
     return await _shared_view(user.id)

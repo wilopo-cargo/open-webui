@@ -117,6 +117,7 @@ export type WiloBlocker = {
 	id: string;
 	item_id: string | null;
 	reason: string;
+	asked: boolean; // A division head asks another division. The others go to someone's own leader.
 	text: string;
 	title: string | null;
 	url: string | null;
@@ -134,6 +135,7 @@ export type WiloBlocker = {
 export type WiloBlockers = {
 	reasons: Record<string, string>;
 	audience: string | null; // Who will read what this person shares. Null when nobody can.
+	divisions: { id: string; name: string; audience: string }[]; // Which ones this person may ask for help.
 	rows: WiloBlocker[];
 };
 export type WiloDraft = {
@@ -173,7 +175,10 @@ type WiloTipShare = {
 };
 type WiloTipChange = { change: 'right' | 'wrong' | 'edit' | 'remove'; seen: string; text?: string };
 export type WiloShared = Pick<WiloActivity, 'blockers' | 'tips'>;
-type WiloBlockerShare = { item_id: string; reason: string; text: string; audience: string };
+type WiloBlockerShare = { text: string; audience: string } & (
+	| { item_id: string; reason: string }
+	| { to_team: string }
+);
 type WiloBlockerAnswer = { answer: 'confirmed' | 'rejected' | 'resolved'; why?: string };
 export type WiloActivity = {
 	requests: {

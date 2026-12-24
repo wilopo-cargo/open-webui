@@ -51,7 +51,10 @@ class WiloTarget(Base):
 
 
 class WiloBlocker(Base):
-    """What keeps someone from finishing their work. A row exists only after they tapped Bagikan."""
+    """What keeps someone from finishing their work, or what a division head asks another division to do.
+
+    A row exists only after they tapped Bagikan.
+    """
 
     __tablename__ = 'wilo_blocker'
     # One open blocker per request, also when two taps arrive together.
@@ -65,6 +68,7 @@ class WiloBlocker(Base):
     id = Column(Text, primary_key=True)
     author_id = Column(Text, nullable=False)
     item_id = Column(Text, nullable=True)  # The request it is about. None when it is about something else.
+    to_team = Column(Text, nullable=True)  # The division that is asked. None goes to the author's own supervisor.
     reason = Column(Text, nullable=False)
     text = Column(Text, nullable=False)
     status = Column(Text, nullable=False)  # shared, confirmed, rejected or resolved

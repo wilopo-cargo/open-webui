@@ -487,7 +487,7 @@ async def _check_tool():
 
         tool = await w.offered('manage_blocker', 'alice', _wilo_chat_id('alice'))
         properties = tool['spec']['parameters']['properties']
-        assert set(properties) == {'method', 'reason', 'text', 'request', 'tips_read'} and properties['method']['enum'] == ['view', 'share']
+        assert set(properties) == {'method', 'reason', 'text', 'request', 'division', 'tips_read'} and properties['method']['enum'] == ['view', 'share']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
             assert await w.offered('manage_blocker', 'alice', chat_id) is None
         await Config.upsert({'wilo.team': ''})
@@ -573,6 +573,111 @@ async def _check_tool():
         first = seen['blockers'][0]
         assert (first['author'], first['title'], first['since'], first['status']) == ('alice', 'Klaim barang', '2027-01-08', 'shared')
         assert (await w.call('bob', 'view'))[0]['blockers'] == (await w.call('fitri', 'view'))[0]['blockers'] == []
+
+
+async def _check_divisions():
+    """The head of a division asks another one. Its head reads it first, and never its staff."""
+    async with Floor() as w:
+        from open_webui.models.teams import Team
+        from sqlalchemy import update
+
+        async def ask(user, team_id, text, audience=None):
+            """Ask as the form does, with the readers it showed. Pass others to act on an old one."""
+            rows = (await w.blockers.blockers_view(user))['divisions']
+            shown = next((row['audience'] for row in rows if row['id'] == team_id), 'Tidak ditawarkan.')
+            return await w.request('POST', '/chats/wilo/blockers', user, json={
+                'to_team': team_id, 'text': text, 'audience': audience or shown,
+            })
+
+        offered = {user: [row['name'] for row in (await w.blockers.blockers_view(user))['divisions']] for user in EVERYONE[:-1]}
+        assert offered == {
+            'alice': [], 'bob': [], 'carol': [], 'dina': [], 'eka': ['Finance', 'Operations'], 'fitri': ['Finance'],
+            'gita': ['Operations'],
+        }
+        # Only a head can ask, only another division, and never a team inside one.
+        for user, team_id in (('alice', 'fin'), ('dina', 'fin'), ('gita', 'fin'), ('gita', 'imp'), ('gita', 'co'), ('gita', 'x')):
+            assert refused(await ask(user, team_id, 'Tolong cek'), 'Kamu tidak bisa meminta', 409), (user, team_id)
+        assert refused(await ask('gita', 'ops', 'Kurang Rp 500.000'), 'nominal uang')
+        assert refused(await ask('gita', 'ops', 'Form lama', 'Semua orang membacanya.'), 'Yang akan membacanya berubah', 409)
+        assert (await w.request('POST', '/chats/wilo/blockers', 'gita', json={'text': 'Tanpa tujuan', 'audience': ''})).status_code == 409
+        assert not await w.saved()
+
+        [row] = (await w.blockers.blockers_view('gita'))['divisions']
+        assert row['audience'] == (
+            'Fitri membacanya dulu. Setelah dijawab, atau kalau belum dijawab sampai 9 Jan, semua kepala divisi juga bisa '
+            'membacanya.'
+        )
+        assert (await ask('gita', 'ops', 'Tolong kirim rincian biaya gudang')).status_code == 200
+        text = 'Tolong kirim rincian biaya gudang'
+        row = (await w.rows('fitri'))[text]
+        assert (row['reason'], row['asked'], row['waits_for'], row['may_answer']) == ('Permintaan ke Operations', True, 'Fitri', True)
+        assert await w.readers(text) == {'gita', 'fitri'} and await w.answerers(text) == {'fitri'}
+        assert await w.inbox('fitri') == ['Gita minta bantuan Operations. Jawab di Aktivitas Wilo.']
+        assert [await w.inbox(user) for user in ('alice', 'dina', 'eka')] == [[]] * 3
+
+        # Nobody answered for a working day. All heads read it, and those who lead that division can answer.
+        w.clock.set(MONDAY.replace(hour=7, minute=30))
+        assert await w.readers(text) == {'gita', 'fitri', 'eka'} and await w.answerers(text) == {'fitri', 'eka'}
+        await w.edit_team('ops', name='Operations *Pusat*')
+        for user in ('fitri', 'eka'):
+            assert await w.line(user=user) == (
+                'Ada 1 permintaan yang menunggu jawabanmu di Aktivitas:\n\n'
+                '- Permintaan ke Operations \\*Pusat\\*, dari Gita, sudah 3 hari'
+            )
+        assert await w.line(user='gita') is None
+        assert (await w.answer('gita', text, 'confirmed')).status_code == 404
+        assert (await w.answer('dina', text, 'confirmed')).status_code == 404
+        assert (await w.answer('fitri', text, 'rejected', 'Datanya ada di V3')).status_code == 200
+        assert (await w.rows('eka'))[text]['why'] == 'Datanya ada di V3'
+        assert await w.inbox('gita') == ['Fitri tidak bisa membantu permintaanmu. Alasannya ada di Aktivitas Wilo.']
+
+        # Several can be open at once. One that is taken back goes no further.
+        for words in ('Permintaan kedua', 'Permintaan ketiga'):
+            assert (await ask('gita', 'ops', words)).status_code == 200
+        assert (await w.answer('gita', 'Permintaan kedua', 'resolved')).status_code == 200
+        assert (await w.answer('fitri', 'Permintaan ketiga', 'confirmed')).status_code == 200
+        w.clock.set(MONDAY + 3 * DAY)
+        assert await w.readers('Permintaan kedua') == {'gita', 'fitri'}
+        assert await w.readers('Permintaan ketiga') == {'gita', 'fitri', 'eka'}
+        assert (await w.answer('fitri', 'Permintaan ketiga', 'resolved')).status_code == 200
+        assert (await w.inbox('gita'))[-2:] == ['Fitri mengurus permintaanmu.', 'Fitri menandai permintaanmu selesai.']
+
+        # Together with a blocker from the team, the brief names both.
+        assert (await w.call('dina', reason='system', text='V3 lambat'))[0]['shared']
+        assert (await ask('eka', 'ops', 'Butuh laporan')).status_code == 200
+        assert (await w.line(user='fitri')).startswith('Ada 2 hambatan atau permintaan yang menunggu')
+        assert await w.readers('Butuh laporan') == {'eka', 'fitri'}
+
+        # A division without a head: all heads read it at once, and any of them can answer. The same once it is gone.
+        await w.set_role('ops', 'fitri', 'member')
+        assert (await w.blockers.blockers_view('gita'))['divisions'][0]['audience'] == 'Semua kepala divisi akan membacanya.'
+        assert (await ask('gita', 'ops', 'Siapa yang urus')).status_code == 200
+        assert await w.readers('Siapa yang urus') == {'gita', 'eka'} and await w.answerers('Siapa yang urus') == {'eka'}
+        await w.set_role('ops', 'fitri', 'owner')
+        async with w.db() as db:
+            await db.execute(update(Team).where(Team.id == 'ops').values(archived_at=1))
+            await db.commit()
+        row = (await w.rows('eka'))['Siapa yang urus']
+        assert (row['reason'], row['may_answer']) == ('Permintaan ke divisi lain', True)
+
+    async with Floor() as w:
+        # In chat the card holds the exact text and who reads it.
+        result, card = await w.call('gita', division='operations', text='Tolong cek stok')
+        assert result['shared'] and (card['header'], card['question']) == (
+            'Minta bantuan Operations',
+            '“Tolong cek stok” Fitri membacanya dulu. Setelah dijawab, atau kalau belum dijawab sampai 9 Jan, semua '
+            'kepala divisi juga bisa membacanya.',
+        )
+        assert await w.readers('Tolong cek stok') == {'gita', 'fitri'}
+        for user, values, error in (
+            ('alice', {'division': 'Finance'}, 'Only the head'), ('gita', {'division': 'Gudang'}, 'they mean: Operations.'),
+            ('gita', {'division': 'Finance'}, 'they mean: Operations.'), ('gita', {'division': 'operations', 'ask': False}, 'browser'),
+            ('gita', {'division': 'operations', 'text': 'WA 081234567890'}, 'nomor HP'),
+        ):
+            result, card = await w.call(user, **{'text': 'Tidak terkirim', **values})
+            assert card is None and error in result['error'], values
+        result, card = await w.call('gita', division='operations', text='Tidak jadi', answer={'status': 'dismissed'})
+        assert card and not result['shared'] and set(await w.saved()) == {'Tolong cek stok'}
 
 
 async def _check_week():
@@ -784,7 +889,7 @@ async def _check():
 
     for check in (
         _check_leaders, _check_sharing, _check_moving_up, _check_answers, _check_end, _check_brief, _check_tool,
-        _check_week,
+        _check_divisions, _check_week,
     ):
         await check()
     await async_engine.dispose()

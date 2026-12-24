@@ -393,6 +393,13 @@ async def _check_solutions():
         saved = await w.saved()
         assert (await w.view('alice'))['solved'] == [saved['Pelanggan belum mengirim foto barangnya'].id]
         assert (await w.view('dina'))['solved'] == []
+        # What another division did for a head is no solution to a blocker, so Wilo does not ask about it.
+        [row] = (await w.blockers.blockers_view('gita'))['divisions']
+        assert (await w.request('POST', '/chats/wilo/blockers', 'gita', json={
+            'to_team': row['id'], 'text': 'Tolong cek gudang', 'audience': row['audience'],
+        })).status_code == 200
+        assert (await w.answer('gita', 'Tolong cek gudang', 'resolved')).status_code == 200
+        assert (await w.view('gita'))['solved'] == []
 
         activity = {}
         w.clock.set(START + DAY - HOUR)

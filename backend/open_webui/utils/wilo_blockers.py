@@ -1,4 +1,7 @@
-"""Blockers: what keeps someone from finishing their work, for the leader who can help. Nothing is shared without a tap."""
+"""Blockers: what keeps someone from finishing their work, for the leader who can help. Nothing is shared without a tap.
+
+The head of a division can also ask another division for help. That goes to its head and follows the same rules.
+"""
 
 import logging
 import re
@@ -86,9 +89,17 @@ async def _load(db) -> Company | None:
     return await load_company(db) if await Config.get(BLOCKERS_KEY, db=db) else None
 
 
-def _first_readers(company: Company, user_id: str) -> list[str]:
-    """Someone's supervisors. Without any, the heads of all divisions."""
-    return company.supervisors(user_id) or [id for id in company.heads() if id != user_id]
+def _first_readers(company: Company, author_id: str, to_team: str | None = None) -> list[str]:
+    """Someone's supervisors, or the heads of the division they ask. Without any, the heads of all divisions."""
+    first = company.owners(to_team) if to_team else company.supervisors(author_id)
+    return [id for id in first if id != author_id] or [id for id in company.heads() if id != author_id]
+
+
+def _askable(company: Company, user_id: str) -> list[str]:
+    """The other divisions that this person may ask for help. Only heads can, and never their own division."""
+    if user_id not in company.heads():
+        return []
+    return [id for id in company.order() if len(company.chain(id)) == 2 and company.roles[user_id].get(id) != 'owner']
 
 
 def _unanswered(company: Company, row: WiloBlocker, now: datetime) -> bool:
@@ -99,16 +110,21 @@ def _unanswered(company: Company, row: WiloBlocker, now: datetime) -> bool:
 def _readers(company: Company, row: WiloBlocker, now: datetime) -> set[str]:
     """Who may read it besides its author. Looked up each time, so someone who changes team loses it at once."""
     if row.answered_at is None and row.ended_at is not None:
-        return set(company.supervisors(row.author_id))  # Taken back, or its request closed. It goes no further.
-    first = set(_first_readers(company, row.author_id))
+        # Taken back, or its request closed. It goes no further.
+        return set(company.owners(row.to_team) if row.to_team else company.supervisors(row.author_id)) - {row.author_id}
+    first = set(_first_readers(company, row.author_id, row.to_team))
     if row.answered_at is None and not _unanswered(company, row, now):
         return first
-    return (first | company.leaders(row.author_id) | set(company.heads())) - {row.author_id}
+    above = set() if row.to_team else company.leaders(row.author_id)
+    return (first | above | set(company.heads())) - {row.author_id}
 
 
 def _may_answer(company: Company, row: WiloBlocker, user_id: str, now: datetime) -> bool:
-    """The author's leaders, from the day they may read it. Heads of other divisions only read."""
-    leaders = company.leaders(row.author_id)
+    """The author's leaders, or those of the division that is asked, from the day they may read it. Others only read."""
+    leaders = (
+        {id for id in company.roles if company.leads(id, row.to_team)} - {row.author_id}
+        if row.to_team else company.leaders(row.author_id)
+    )
     return user_id in _readers(company, row, now) and (user_id in leaders or not leaders)
 
 
@@ -116,17 +132,18 @@ def _listed(names: list[str]) -> str:
     return ' dan '.join(filter(None, (', '.join(names[:-1]), names[-1]))) if names else ''
 
 
-def _audience(company: Company, user_id: str, names: dict, now: datetime) -> str | None:
+def _audience(company: Company, user_id: str, names: dict, now: datetime, to_team: str | None = None) -> str | None:
     """Who will read what this person shares, as they see it before they tap Bagikan. None when nobody can."""
-    if not _first_readers(company, user_id):
+    first = _first_readers(company, user_id, to_team)
+    if not first:
         return None
-    if not company.supervisors(user_id):
+    if not (company.owners(to_team) if to_team else company.supervisors(user_id)):
         return 'Semua kepala divisi akan membacanya.'
     until = day_text(company.after(company.counts_from(now), 1), now.date())
     return (
-        f'{_listed(sorted(names[id] for id in company.supervisors(user_id) if id in names))} membacanya dulu. '
-        f'Setelah dijawab, atau kalau belum dijawab sampai {until}, pimpinan di atasnya dan semua kepala divisi '
-        'juga bisa membacanya.'
+        f'{_listed(sorted(names[id] for id in first if id in names))} membacanya dulu. '
+        f'Setelah dijawab, atau kalau belum dijawab sampai {until}, '
+        f'{"" if to_team else "pimpinan di atasnya dan "}semua kepala divisi juga bisa membacanya.'
     )
 
 
@@ -150,9 +167,13 @@ async def blockers_view(user_id: str) -> dict | None:
             item.id: item
             for item in await db.scalars(select(WiloItem).where(WiloItem.id.in_({row.item_id for row in rows})))
         }
+        askable = _askable(company, user_id)
         names = await names_of(db, {
-            *_first_readers(company, user_id),
-            *(id for row in rows for id in (row.author_id, row.answered_by, *_first_readers(company, row.author_id))),
+            *(id for team_id in (None, *askable) for id in _first_readers(company, user_id, team_id)),
+            *(
+                id for row in rows
+                for id in (row.author_id, row.answered_by, *_first_readers(company, row.author_id, row.to_team))
+            ),
         })
 
     shown = []
@@ -161,7 +182,8 @@ async def blockers_view(user_id: str) -> dict | None:
         shown.append({
             'id': row.id,
             'item_id': row.item_id,
-            'reason': REASONS[row.reason],
+            'reason': _reason(company, row),
+            'asked': row.to_team is not None,
             'text': row.text,
             'title': item.title if item else None,
             'url': TASK_URL.format(item.source_key.partition(':')[2]) if item else None,
@@ -171,32 +193,53 @@ async def blockers_view(user_id: str) -> dict | None:
             'status': row.status,
             'open': row.ended_at is None,
             'late': waiting and _unanswered(company, row, now),
-            'waits_for': _listed(sorted(names[id] for id in _first_readers(company, row.author_id) if id in names)),
+            'waits_for': _listed(
+                sorted(names[id] for id in _first_readers(company, row.author_id, row.to_team) if id in names)
+            ),
             'answered_by': names.get(row.answered_by),
             'why': row.why,
             'may_answer': row.ended_at is None and _may_answer(company, row, user_id, now),
         })
     # First what waits for this person's answer, then the other open ones, and what ended last.
     shown.sort(key=lambda row: (not row['open'], not (row['may_answer'] and row['status'] == 'shared')))
-    return {'reasons': REASONS, 'audience': _audience(company, user_id, names, now), 'rows': shown}
+    return {
+        'reasons': REASONS,
+        'audience': _audience(company, user_id, names, now),
+        # The divisions they may ask for help, each with who would read it.
+        'divisions': [
+            {'id': id, 'name': company.teams[id].name, 'audience': _audience(company, user_id, names, now, id)}
+            for id in askable
+        ],
+        'rows': shown,
+    }
 
 
-async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None) -> None:
+def _reason(company: Company, row: WiloBlocker) -> str:
+    if not row.to_team:
+        return REASONS[row.reason]
+    return f'Permintaan ke {company.teams[row.to_team].name if row.to_team in company.teams else "divisi lain"}'
+
+
+async def share_blocker(
+    user_id: str, reason: Reason, text: str, item_id: str | None, audience: str | None, to_team: str | None = None
+) -> None:
     """Save what this person just confirmed, and tell whoever reads it first. audience is what they were told."""
     from open_webui.models.notifications import emit_changes, insert_notifications
 
     text = shareable(text, 'Tulis dulu apa yang macet.')
     row = WiloBlocker(
-        id=str(uuid4()), author_id=user_id, item_id=item_id, reason=reason, text=text, status='shared',
+        id=str(uuid4()), author_id=user_id, item_id=item_id, to_team=to_team, reason=reason, text=text, status='shared',
         shared_at=int(time()),
     )
     async with get_async_db() as db:
         company = await _load(db)
-        readers = _first_readers(company, user_id) if company else []
+        if company and to_team and to_team not in _askable(company, user_id):
+            raise BlockerChanged('Kamu tidak bisa meminta bantuan divisi ini.')
+        readers = _first_readers(company, user_id, to_team) if company else []
         if not readers:
             raise BlockerChanged('Belum ada pimpinan yang bisa membacanya.')
         names = await names_of(db, {user_id, *readers})
-        if audience != _audience(company, user_id, names, datetime.now(WIB)):
+        if audience != _audience(company, user_id, names, datetime.now(WIB), to_team):
             raise BlockerChanged('Yang akan membacanya berubah. Periksa lagi sebelum membagikan.')
         db.add(row)
         try:
@@ -208,7 +251,10 @@ async def share_blocker(user_id: str, reason: Reason, text: str, item_id: str | 
         told = await insert_notifications(
             recipients={id: 'system.announcement' for id in readers},
             event_key=f'wilo.blocker:{row.id}',
-            data={'message': f'Hambatan dari {author}: {REASONS[reason]}. Jawab di Aktivitas Wilo.'},
+            data={'message': (
+                f'{author} minta bantuan {company.teams[to_team].name}.' if to_team
+                else f'Hambatan dari {author}: {REASONS[reason]}.'
+            ) + ' Jawab di Aktivitas Wilo.'},
             db=db,
         )
         await db.commit()
@@ -242,13 +288,17 @@ async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str
             raise BlockerChanged('Hambatan ini sudah dijawab.')
         if not mine:
             leader = (await names_of(db, [user_id])).get(user_id, 'Pimpinan')
+            what, no = (
+                ('permintaanmu', 'tidak bisa membantu permintaanmu') if row.to_team
+                else ('hambatanmu', 'menilai ini bukan hambatan')
+            )
             told = await insert_notifications(
                 recipients={row.author_id: 'system.announcement'},
                 event_key=f'wilo.blocker:{row.id}:{answer}',
                 data={'message': {
-                    'confirmed': f'{leader} mengurus hambatanmu.',
-                    'resolved': f'{leader} menandai hambatanmu selesai.',
-                    'rejected': f'{leader} menilai ini bukan hambatan. Alasannya ada di Aktivitas Wilo.',
+                    'confirmed': f'{leader} mengurus {what}.',
+                    'resolved': f'{leader} menandai {what} selesai.',
+                    'rejected': f'{leader} {no}. Alasannya ada di Aktivitas Wilo.',
                 }[answer]},
                 db=db,
             )
@@ -264,12 +314,13 @@ async def brief_blockers(user_id: str, now: datetime) -> str | None:
     if not rows:
         return None
     lines = [
-        f'- {row["reason"]}, dari {literal_text(row["author"])}, {age_text(row["shared_at"], now)}'
+        f'- {literal_text(row["reason"])}, dari {literal_text(row["author"])}, {age_text(row["shared_at"], now)}'
         for row in rows[:_BRIEF_LINES]
     ]
     if len(rows) > _BRIEF_LINES:
         lines.append(f'- {len(rows) - _BRIEF_LINES} lainnya')
-    return f'Ada {len(rows)} hambatan yang menunggu jawabanmu di Aktivitas:\n\n' + '\n'.join(lines)
+    kinds = sorted({'permintaan' if row['asked'] else 'hambatan' for row in rows})
+    return f'Ada {len(rows)} {" atau ".join(kinds)} yang menunggu jawabanmu di Aktivitas:\n\n' + '\n'.join(lines)
 
 
 async def manage_blocker(
@@ -277,6 +328,7 @@ async def manage_blocker(
     reason: Reason | None = None,
     text: str = '',
     request: str = '',
+    division: str = '',
     tips_read: bool = False,
     __request__=None,
     __user__: dict = None,
@@ -285,21 +337,23 @@ async def manage_blocker(
     """
     See what is blocking the team, or help this person share a blocker (hambatan) with their leader.
     Use view for every question about blockers. It returns only what this person may read.
-    Use share when they are stuck and want their leader to know. It shows them a card with the exact text and who
-    will read it, and nothing is shared until they tap Bagikan there. So do not ask for confirmation yourself.
+    Use share when they are stuck and want their leader to know. The head of a division can also use it to ask another
+    division for help, which goes to that division's head. It shows them a card with the exact text and who will read
+    it, and nothing is shared until they tap Bagikan there. So do not ask for confirmation yourself.
     Write the text as they would, in one or two sentences: what is stuck and what they need. Use only facts they told
     you. Leave out money, bank accounts, phone numbers and remarks about people.
 
     :param method: view or share
-    :param reason: For share. waiting_team, waiting_customer, missing_data, system or other
+    :param reason: For share. waiting_team, waiting_customer, missing_data, system or other. Not needed with division
     :param text: For share. 300 characters at most
     :param request: For share. The number, or words from the title, of their open V3 request if it is about one
+    :param division: For share, only for the head of a division: the other division they ask, by name
     :param tips_read: For share. True after they read the tips from your call before and those did not help
     :return: JSON with the blockers and how many are open per reason, or what happened to the shared one
     """
     try:
         result = await _manage_blocker(
-            method, reason, text, request, tips_read, __request__, __user__['id'], __event_call__
+            method, reason, text, request, division, tips_read, __request__, __user__['id'], __event_call__
         )
     except BlockerError as error:
         result = {'shared': False, 'error': str(error)}
@@ -309,7 +363,7 @@ async def manage_blocker(
     return JSONCodec.dumps(result, ensure_ascii=False)
 
 
-async def _manage_blocker(method, reason, text, request, tips_read, http_request, user_id, ask) -> dict:
+async def _manage_blocker(method, reason, text, request, division, tips_read, http_request, user_id, ask) -> dict:
     from open_webui.utils.models import get_available_wilo_model
     from open_webui.utils.wilo_tips import known_tips
     from open_webui.utils.wilo_work import requests_view
@@ -331,6 +385,8 @@ async def _manage_blocker(method, reason, text, request, tips_read, http_request
                 for row in view['rows'][:_VIEW_ROWS]
             ],
         }
+    if method == 'share' and division.strip():
+        return await _ask_division(view, division.strip().casefold(), text, user_id, ask)
     if method != 'share' or reason not in REASONS:
         return {'error': f'Use view, or share with one of these reasons: {", ".join(REASONS)}.'}
 
@@ -363,20 +419,39 @@ async def _manage_blocker(method, reason, text, request, tips_read, http_request
                     'If they do not help, use share again with tips_read set to true.',
         }
     about = f'Permintaan: “{item["title"]}”, judulnya ikut terlihat. ' if item else ''
+    if refusal := await _confirm(ask, 'Bagikan hambatan', f'{REASONS[reason]}: “{text}” {about}{view["audience"]}'):
+        return refusal
+    # The card can stay open for minutes. The request may be closed by now, or their ERP sign-in over.
+    if item and not any(row['id'] == item['id'] for row in await open_requests()):
+        raise BlockerChanged('Permintaan ini sudah tidak ada di daftarmu.')
+    await share_blocker(user_id, reason, text, item['id'] if item else None, view['audience'])
+    return {'shared': True, 'readers': view['audience']}
+
+
+async def _confirm(ask, header: str, question: str) -> dict | None:
+    """Show the exact text and who will read it. None when they tapped Bagikan, or else what the model hears."""
     # The card cuts off the text next to a button, so who will read it is part of the question.
     choice = await tapped(ask, confirm_card(
-        'Bagikan hambatan',
-        f'{REASONS[reason]}: “{text}” {about}{view["audience"]}',
-        ('Bagikan', 'Langsung dikirim.'),
-        ('Ubah', 'Tulis apa yang perlu diubah.'),
+        header, question, ('Bagikan', 'Langsung dikirim.'), ('Ubah', 'Tulis apa yang perlu diubah.'),
         ('Jangan', 'Tidak ada yang dibagikan.'),
     ))
     if choice == 'Ubah':
         return {'shared': False, 'next': 'They want other words. Ask what to change, then use share again.'}
     if choice != 'Bagikan':
         return {'shared': False, 'reason': 'They did not tap Bagikan. Nothing was shared.'}
-    # The card can stay open for minutes. The request may be closed by now, or their ERP sign-in over.
-    if item and not any(row['id'] == item['id'] for row in await open_requests()):
-        raise BlockerChanged('Permintaan ini sudah tidak ada di daftarmu.')
-    await share_blocker(user_id, reason, text, item['id'] if item else None, view['audience'])
-    return {'shared': True, 'readers': view['audience']}
+
+
+async def _ask_division(view: dict, name: str, text: str, user_id: str, ask) -> dict:
+    text = shareable(text, 'Tulis dulu apa yang kamu minta.')
+    if not view['divisions']:
+        return {'shared': False, 'error': 'Only the head of a division can ask another division. Suggest asking their own head.'}
+    chosen = next((row for row in view['divisions'] if row['name'].casefold() == name), None)
+    if not chosen:
+        names = ', '.join(row['name'] for row in view['divisions'])
+        return {'shared': False, 'error': f'Ask which division they mean: {names}.'}
+    if ask is None:
+        return {'shared': False, 'error': 'Sharing this needs the chat to be open in a browser.'}
+    if refusal := await _confirm(ask, f'Minta bantuan {chosen["name"]}', f'“{text}” {chosen["audience"]}'):
+        return refusal
+    await share_blocker(user_id, 'waiting_team', text, None, chosen['audience'], chosen['id'])
+    return {'shared': True, 'readers': chosen['audience']}
