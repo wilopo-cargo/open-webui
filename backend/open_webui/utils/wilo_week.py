@@ -77,21 +77,31 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
     return '\n\n'.join(parts), facts if theirs or attention else None
 
 
+async def _read_week(user_id: str, now: datetime) -> tuple[str, dict | None] | None:
+    """The summary as this person may read it right now. None while blockers are switched off."""
+    if (view := await blockers_view(user_id)) is None:
+        return None
+    return await week_summary(user_id, view['rows'], now) or ('', None)
+
+
 async def week_brief(request, user, chat_id: str, now: datetime, activity: dict) -> str | None:
     """The summary once a week: on Monday, or in the first brief after it. Remembers in activity that it was given."""
     monday = (now.date() - DAY * now.weekday()).isoformat()
     if activity.get('week') == monday:
         return None
+    note = None
     try:
-        if (view := await blockers_view(user.id)) is None:
-            return None  # Switched off. The first brief after it is switched on has the summary.
-        summary = await week_summary(user.id, view['rows'], now)
+        week = await _read_week(user.id, now)
+        if week and week[1]:
+            note = await week_note(request, user, chat_id, week[1])
+            # The model can take a while. This leader may have lost the team by now, or a blocker may have ended.
+            if (again := await _read_week(user.id, now)) != week:
+                week, note = again, None
     except Exception:
         log.warning('Wilo week summary failed')
         return None
+    if week is None:
+        return None  # Switched off. The first brief after it is switched on has the summary.
     activity['week'] = monday
-    if not summary:
-        return None
-    lines, facts = summary
-    note = await week_note(request, user, chat_id, facts) if facts else None
-    return f'{lines}\n\nCatatan Wilo: {note}' if note else lines
+    lines = week[0]
+    return f'{lines}\n\nCatatan Wilo: {note}' if note else lines or None

@@ -655,6 +655,22 @@ async def _check_week():
             'Hambatan yang masih terbuka: Menunggu tim lain (1). Isinya ada di Aktivitas.', [],
         )
 
+        # The model can take a while. Everything is read again after it, also when the note failed.
+        async def meanwhile(change, answer):
+            async def generate(*_args, **_kwargs):
+                await change
+                return await answer()
+
+            return (await week('dina', answer=AsyncMock(side_effect=generate)))[0]
+
+        for answer in (says('Bantu Import Ops dulu.'), AsyncMock(side_effect=ValueError)):
+            assert await meanwhile(w.set_role('imp', 'dina', 'member'), answer) is None
+            await w.set_role('imp', 'dina', 'owner')
+        assert (await w.call('bob', reason='missing_data', text='Belum ada foto'))[0]['shared']
+        assert await meanwhile(w.answer('bob', 'Belum ada foto', 'resolved'), says('Minta fotonya hari ini.')) == (
+            f'{lines}\n\nHambatan yang masih terbuka: Menunggu tim lain (2). Isinya ada di Aktivitas.'
+        )
+
         # Once a week, also when Monday's brief was missed. Switched on later, it comes with the next brief.
         activity = {}
         await Config.upsert({'wilo.blockers': False})
