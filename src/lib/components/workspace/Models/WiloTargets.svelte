@@ -14,12 +14,14 @@
 	let teams: Team[] = [];
 	let teamId = '';
 	let holidays = '';
+	let blockers = false;
 	let uncounted: string[] = [];
 	let status: 'busy' | 'ready' | 'load-error' | 'date-error' | 'save-error' | 'saved' = 'busy';
 
 	const show = (saved: WiloTargetsConfig) => {
 		teamId = saved.team_id;
 		holidays = saved.holidays.join('\n');
+		blockers = saved.blockers;
 		uncounted = saved.uncounted;
 	};
 
@@ -39,7 +41,7 @@
 		status = 'busy';
 		try {
 			const days = holidays.split(/\s+/).filter(Boolean);
-			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days }));
+			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers }));
 			status = 'saved';
 		} catch (error) {
 			status = error instanceof Error && error.cause === 422 ? 'date-error' : 'save-error';
@@ -109,6 +111,27 @@
 			bind:value={holidays}
 			on:input={() => (status = 'ready')}
 		></textarea>
+		<label
+			for={`${formId}-wilo-blockers`}
+			class="block text-xs font-medium text-base-900 dark:text-base-100"
+		>
+			{$i18n.t('Blockers')}
+		</label>
+		<p id={`${formId}-wilo-blockers-description`} class="text-xs text-base-600 dark:text-base-400">
+			{$i18n.t(
+				'People can share what keeps them from finishing a request. Their leader reads it first. After an answer, or one working day without one, the leaders above and all division heads can read it too. Works only when a team is chosen for targets.'
+			)}
+		</p>
+		<SettingsSelect
+			id={`${formId}-wilo-blockers`}
+			aria-describedby={`${formId}-wilo-blockers-description`}
+			bind:value={blockers}
+			disabled={status === 'busy'}
+			on:change={() => (status = 'ready')}
+		>
+			<option value={false}>{$i18n.t('Off')}</option>
+			<option value={true}>{$i18n.t('On')}</option>
+		</SettingsSelect>
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"

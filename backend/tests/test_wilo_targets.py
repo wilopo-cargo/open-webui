@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_wilo_work import DAY, HOUR, MODEL, NEXT, SIGNED_IN, START, WIB, World  # noqa: E402
 
 MONDAY = datetime(2027, 1, 11, 9, 0, tzinfo=WIB)
-SAVE = {'status': 'answered', 'answers': {'target': {'type': 'option', 'option_index': 0, 'label': 'Simpan'}}}
+SAVE = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 0, 'label': 'Simpan'}}}
 # Team: its parent, owners and members. Open WebUI also adds everyone to the teams above theirs.
 TEAMS = {
     'co': (None, 'Contoh Group', ['eka'], ['dina', 'fitri', 'gita', 'alice', 'bob', 'carol']),
@@ -83,6 +83,18 @@ class Office(World):
                 method, **values, __user__={'id': user}, __event_call__=tap if ask else None
             )
         return json.loads(result), cards[0] if cards else None
+
+    async def offered(self, name, user, chat_id):
+        """The tool as the model gets it in this chat, or None."""
+        from open_webui.utils.tools import get_builtin_tools
+
+        request = SimpleNamespace(state=SimpleNamespace(), app=self.app)
+        tools = await get_builtin_tools(
+            request, {'__user__': {'id': user, 'name': user, 'email': f'{user}@example.test', 'role': 'user',
+                                   'last_active_at': 1, 'created_at': 1, 'updated_at': 1},
+                      '__metadata__': {'chat_id': chat_id}}, {}, MODEL,
+        )
+        return tools.get(name)
 
     async def versions(self):
         from open_webui.models.wilo import WiloTarget
@@ -240,7 +252,7 @@ async def _check_people():
             db.add(TeamMember(id='y', team_id='fin', user_id='bob', role='owner', status='invited', created_at=1, updated_at=1))
             await db.commit()
         settings = (await w.request('GET', '/configs/wilo/targets', 'admin')).json()
-        assert settings == {'team_id': 'co', 'holidays': [], 'uncounted': ['alice']}
+        assert settings == {'team_id': 'co', 'holidays': [], 'blockers': False, 'uncounted': ['alice']}
         assert not (await w.company()).leads('bob', 'fin')
         # An archived team has no leader and no people. Without the company there are no targets.
         await w.edit_team('fin', archived_at=1)
@@ -296,8 +308,8 @@ async def _check_saving():
             assert result['error'] == 'Ask which team. They lead: Import Ops.' and card is None
 
         # Anything but Simpan changes nothing. Neither does a chat without a browser.
-        no = {'status': 'answered', 'answers': {'target': {'type': 'option', 'option_index': 1, 'label': 'Jangan'}}}
-        typed = {'status': 'answered', 'answers': {'target': {'type': 'other', 'text': 'Simpan'}}}
+        no = {'status': 'answered', 'answers': {'confirm': {'type': 'option', 'option_index': 1, 'label': 'Jangan'}}}
+        typed = {'status': 'answered', 'answers': {'confirm': {'type': 'other', 'text': 'Simpan'}}}
         for answer in (no, typed, {'status': 'cancelled', 'answers': {}}, {'error': 'Client session disconnected.'}, None, True):
             result, card = await w.tool('dina', due_days=1, goal=90, answer=answer)
             assert result['saved'] is False and card, answer
@@ -601,26 +613,16 @@ async def _check_tool():
     """The tool exists only in someone's own Wilo chat, and view answers from the same numbers."""
     from open_webui.models.chats import _wilo_chat_id
     from open_webui.models.config import Config
-    from open_webui.utils.tools import get_builtin_tools
 
     async with Office() as w:
-        async def offered(user, chat_id):
-            request = SimpleNamespace(state=SimpleNamespace(), app=w.app)
-            tools = await get_builtin_tools(
-                request, {'__user__': {'id': user, 'name': user, 'email': f'{user}@example.test', 'role': 'user',
-                                       'last_active_at': 1, 'created_at': 1, 'updated_at': 1},
-                          '__metadata__': {'chat_id': chat_id}}, {}, MODEL,
-            )
-            return tools.get('manage_target')
-
-        tool = await offered('alice', _wilo_chat_id('alice'))
+        tool = await w.offered('manage_target', 'alice', _wilo_chat_id('alice'))
         properties = tool['spec']['parameters']['properties']
         assert set(properties) == {'method', 'team', 'due_days', 'goal', 'period'}
         assert properties['method']['enum'] == ['view', 'set', 'stop']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
-            assert await offered('alice', chat_id) is None
+            assert await w.offered('manage_target', 'alice', chat_id) is None
         await Config.upsert({'wilo.team': ''})
-        assert await offered('alice', _wilo_chat_id('alice')) is None
+        assert await w.offered('manage_target', 'alice', _wilo_chat_id('alice')) is None
         await Config.upsert({'wilo.team': 'co'})
 
         w.erp.assign(1, '101', START, 'Belum ditutup')

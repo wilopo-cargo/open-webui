@@ -35,6 +35,11 @@ def day_text(day: date, today: date) -> str:
     return f'{day.day} {_MONTHS[day.month - 1]}' + (f' {day.year}' if day.year != today.year else '')
 
 
+def age_text(at: float, now: datetime) -> str:
+    days = (now.date() - datetime.fromtimestamp(at, WIB).date()).days
+    return 'baru hari ini' if days == 0 else 'sejak kemarin' if days == 1 else f'sudah {days} hari'
+
+
 def period_range(day: date, period: Period) -> tuple[date, date]:
     """The first and last day of the week or month around this day."""
     if period == 'month':
@@ -68,6 +73,16 @@ class Company:
     versions: list[WiloTarget]
     holidays: frozenset[str]
 
+    def counts_from(self, at: datetime) -> date:
+        """The working day a deadline counts from: the next one when something comes in after 17.00 or on a day off."""
+        return self._working(at.date() + DAY * (at.hour >= 17))
+
+    def after(self, day: date, days: int) -> date:
+        """The day that many working days later."""
+        for _ in range(days):
+            day = self._working(day + DAY)
+        return day
+
     def chain(self, team_id: str | None) -> list[str]:
         """A team and the teams above it."""
         chain = []
@@ -83,6 +98,22 @@ class Company:
     def leads(self, user_id: str, team_id: str) -> bool:
         """Owners of a team and of every team above it. Being an admin is not enough."""
         return any(self.roles.get(user_id, {}).get(id) == 'owner' for id in self.chain(team_id))
+
+    def owners(self, team_id: str) -> list[str]:
+        return [id for id, roles in self.roles.items() if roles.get(team_id) == 'owner']
+
+    def supervisors(self, user_id: str) -> list[str]:
+        """The leaders of someone's team. For someone who leads that team, those of the team above it."""
+        for team_id in self.chain(self.home(user_id)):
+            owners = self.owners(team_id)
+            if owners and user_id not in owners:
+                return owners
+        return []
+
+    def heads(self) -> list[str]:
+        """The leaders of the company and of the divisions right below it."""
+        divisions = {id for id in self.teams if len(self.chain(id)) <= 2}
+        return [id for id, roles in self.roles.items() if any(roles.get(team) == 'owner' for team in divisions)]
 
     def home(self, user_id: str) -> str | None:
         """The team someone's requests count for: the lowest one they lead, or else the lowest one they are a member of.
@@ -142,13 +173,10 @@ class Company:
         for item in items:
             if not item.source_key.startswith(f'{SOURCE}:'):
                 continue
-            at = datetime.fromtimestamp(item.started_at, WIB)
-            # The clock starts on the next working day when a request comes in after 17.00 or on a day off.
-            due = self._working(at.date() + DAY * (at.hour >= 17))
-            if not (target := self.target(team_id, due)):
+            start = self.counts_from(datetime.fromtimestamp(item.started_at, WIB))
+            if not (target := self.target(team_id, start)):
                 continue
-            for _ in range(target.due_days):
-                due = self._working(due + DAY)
+            due = self.after(start, target.due_days)
             over = datetime.combine(due + DAY, datetime.min.time(), WIB).timestamp()
             if item.status == 'done':
                 state = 'on_time' if item.done_at < over else 'late'
@@ -217,9 +245,14 @@ async def uncounted_people() -> list[str]:
         return list(await db.scalars(select(User.name).where(User.id.in_(ids)).order_by(User.name)))
 
 
+async def names_of(db, user_ids) -> dict[str, str]:
+    """Accounts that no longer exist are left out."""
+    return dict((await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))).all())
+
+
 async def _load_people(db, user_ids) -> tuple[dict, dict, dict]:
     """Their names, last checks and received requests. Accounts that no longer exist are left out."""
-    names = dict((await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))).all())
+    names = await names_of(db, user_ids)
     employees = {row.user_id: row for row in await db.scalars(select(WiloEmployee).where(WiloEmployee.user_id.in_(names)))}
     items = defaultdict(list)
     for item in await db.scalars(
@@ -310,8 +343,35 @@ async def target_news(db, company: Company, user_id: str, since: float, today: d
     """Targets confirmed since then that decide this person's requests. For each start day, the last word counts."""
     last = {(row.team_id, row.starts_on): row for row in company.versions}
     news = [row for row in last.values() if row.confirmed_at >= since and user_id in company.affected(row)]
-    names = dict((await db.execute(select(User.id, User.name).where(User.id.in_({row.confirmed_by for row in news})))).all())
+    names = await names_of(db, {row.confirmed_by for row in news})
     return [announcement(company, row, names.get(row.confirmed_by, 'Pimpinan tim'), today) for row in news]
+
+
+def confirm_card(header: str, question: str, yes: tuple[str, str], otherwise: str) -> dict:
+    """A card with one question. Nothing happens unless the person taps its first button."""
+    return {
+        'questions': [{
+            'id': 'confirm',
+            'header': header,
+            'question': question,
+            'options': [
+                {'label': yes[0], 'description': yes[1]},
+                {'label': 'Jangan', 'description': otherwise},
+            ],
+            'allow_other': False,
+            'recommended': False,  # The person decides. Wilo only shows what would happen.
+        }],
+        'allow_other': False,
+        'timeout_ms': 240_000,
+    }
+
+
+async def tapped(ask, card: dict) -> bool:
+    """Show the card and wait. Only a tapped button has an index, so typed text never counts as a yes."""
+    answer = await ask({'type': 'request:user_input', 'data': card})
+    answers = answer.get('answers') if isinstance(answer, dict) and answer.get('status') == 'answered' else None
+    choice = (answers or {}).get('confirm')
+    return isinstance(choice, dict) and choice.get('option_index') == 0
 
 
 async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
@@ -342,27 +402,11 @@ async def _card(company: Company, db, row: WiloTarget, today: date) -> dict:
                 f'Dengan target ini, {states["on_time"]} dari {total} permintaan yang sudah tercatat tepat waktu '
                 f'({100 * states["on_time"] // total}%).'
             )
-    return {
-        'questions': [{
-            'id': 'target',
-            'header': f'Target tim {team}',
-            'question': ' '.join(parts),
-            'options': [
-                {
-                    'label': 'Simpan',
-                    'description': (
-                        f'Berlaku untuk {others} orang lain. Wilo memberi tahu mereka.' if others
-                        else 'Belum ada orang lain yang ikut target ini.'
-                    ),
-                },
-                {'label': 'Jangan', 'description': 'Tidak ada yang berubah.'},
-            ],
-            'allow_other': False,
-            'recommended': False,  # The leader decides. Wilo only shows what would change.
-        }],
-        'allow_other': False,
-        'timeout_ms': 240_000,
-    }
+    told = (
+        f'Berlaku untuk {others} orang lain. Wilo memberi tahu mereka.' if others
+        else 'Belum ada orang lain yang ikut target ini.'
+    )
+    return confirm_card(f'Target tim {team}', ' '.join(parts), ('Simpan', told), 'Tidak ada yang berubah.')
 
 
 async def _save_target(user_id: str, row: WiloTarget) -> set[str] | None:
@@ -486,11 +530,7 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
     if ask is None:
         return {'error': 'Changing a target needs the chat to be open in a browser.'}
 
-    answer = await ask({'type': 'request:user_input', 'data': card})
-    answers = answer.get('answers') if isinstance(answer, dict) and answer.get('status') == 'answered' else None
-    choice = (answers or {}).get('target')
-    # Only a tapped option has an index, and Simpan is the first one.
-    if not isinstance(choice, dict) or choice.get('option_index') != 0:
+    if not await tapped(ask, card):
         return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
     if (told := await _save_target(user_id, row)) is None:
         return {'saved': False, 'reason': 'Something changed while the card was open. Look at the target again first.'}

@@ -1,15 +1,20 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import {
+		answerWiloBlocker,
 		getWiloActivity,
+		shareWiloBlocker,
 		updateWiloActivity,
 		type WiloActivity,
 		type WiloActivityUpdate,
+		type WiloBlocker,
+		type WiloBlockers,
 		type WiloFollowUp,
 		type WiloScore,
 		type WiloTarget
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
+	import SettingsSelect from '../common/SettingsSelect.svelte';
 
 	export let pausePending = false;
 
@@ -54,6 +59,17 @@
 		]
 			.filter(Boolean)
 			.join(', ') || 'belum ada yang jatuh tempo';
+	const blockerState = (row: WiloBlocker) =>
+		({
+			shared: row.late
+				? `Lebih dari satu hari kerja belum dijawab ${row.waits_for}`
+				: `Menunggu jawaban ${row.waits_for}`,
+			confirmed: `Sedang diurus ${row.answered_by ?? 'pimpinan'}`,
+			rejected: `Bukan hambatan menurut ${row.answered_by ?? 'pimpinan'}: ${row.why}`,
+			resolved: 'Selesai'
+		})[row.status];
+	const inputClass =
+		'min-w-0 flex-1 rounded-lg border border-base-300 bg-transparent px-2 py-1.5 focus-visible:outline-2 dark:border-base-700';
 	const buttonClass =
 		'cursor-pointer rounded-lg px-2 py-1.5 text-xs font-medium hover:bg-base-100 dark:hover:bg-base-800 focus-visible:outline-2 focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -67,6 +83,9 @@
 	let saving = false;
 	let destroyed = false;
 	let listed = false;
+	let writing = ''; // The request to share a blocker about, or the blocker to reject.
+	let reason = '';
+	let words = '';
 	let token = '';
 	let read: AbortController | null = null;
 	let poll: ReturnType<typeof setInterval> | undefined;
@@ -74,6 +93,8 @@
 	$: listed = !!activity?.requests?.listed;
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
+	$: blockers = activity?.blockers ?? null;
+	$: blocked = new Set(blockers?.rows.filter((row) => row.mine && row.open).map((row) => row.item_id));
 	$: trimmed = text.trim();
 	$: tooLong = /^.{201}/su.test(trimmed);
 
@@ -92,7 +113,7 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				activity = { ...latest, teams: latest.teams ?? activity?.teams };
+				activity = { teams: activity?.teams, blockers: activity?.blockers, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -115,7 +136,7 @@
 		if (token !== localStorage.token) {
 			if (saving) return;
 			token = localStorage.token;
-			text = '';
+			text = writing = '';
 		}
 		if (!saving) activity = null;
 		loadError = saveError = '';
@@ -151,6 +172,47 @@
 			if (!destroyed && saveError) void refresh();
 		}
 	}
+
+	function write(id: string) {
+		writing = writing === id ? '' : id;
+		reason = words = saveError = '';
+	}
+
+	// The lists scroll. People have to see who will read it before they send it, and why it was refused.
+	function reveal(part: HTMLElement) {
+		part.scrollIntoView({ block: 'nearest' });
+		part.querySelector<HTMLElement>('select, textarea')?.focus({ preventScroll: true });
+	}
+
+	async function send(request: () => Promise<WiloBlockers | null>) {
+		if (!activity || !show || saving) return;
+		if (token !== localStorage.token) return close();
+		cancelRead();
+		saving = true;
+		saveError = '';
+		try {
+			const latest = await request();
+			if (destroyed) return;
+			activity = { ...activity, blockers: latest };
+			writing = '';
+		} catch (error) {
+			if (destroyed) return;
+			// Someone else may have answered it, or the request is closed by now. Read everything again.
+			if (lostAccess(error)) activity = null;
+			saveError =
+				error instanceof Error && (error.cause === 400 || error.cause === 409)
+					? error.message
+					: 'Belum terkirim. Periksa aktivitas sebelum mencoba lagi.';
+		} finally {
+			saving = false;
+			if (!destroyed && !activity) void refresh();
+		}
+	}
+
+	const share = (id: string) =>
+		send(() => shareWiloBlocker(token, { item_id: id, reason, text: words }));
+	const answer = (row: WiloBlocker, answer: 'confirmed' | 'rejected' | 'resolved') =>
+		send(() => answerWiloBlocker(token, row.id, { answer, why: words }));
 
 	function add() {
 		if (trimmed && !tooLong && openItems.length < limit) void save({ text: trimmed });
@@ -190,7 +252,7 @@
 		{:else if !activity}
 			<p role="status">Memuat aktivitas…</p>
 		{/if}
-		{#if saveError}<p role="alert">{saveError}</p>{/if}
+		{#if saveError && !writing}<p role="alert">{saveError}</p>{/if}
 
 		{#if activity}
 			<div class="rounded-xl bg-base-50 p-3 dark:bg-base-850" aria-live="polite">
@@ -234,7 +296,7 @@
 					{#if activity.requests.open.length}
 						<ul class="max-h-72 space-y-1 overflow-y-auto">
 							{#each activity.requests.open as item (item.id)}
-								{@render request(item, item.person ? `Dari ${item.person}, masuk` : 'Masuk', item.since)}
+								{@render request(item, item.person ? `Dari ${item.person}, masuk` : 'Masuk', item.since, true)}
 							{/each}
 						</ul>
 					{:else if listed}
@@ -276,6 +338,15 @@
 						</ul>
 					</div>
 				{/if}
+			{/if}
+
+			{#if blockers?.rows.length}
+				<div class="space-y-2" data-testid="wilo-blockers">
+					<h3 class="font-medium">Hambatan ({blockers.rows.filter((row) => row.open).length})</h3>
+					<ul class="max-h-96 space-y-1 overflow-y-auto">
+						{#each blockers.rows as row (row.id)}{@render blocker(row)}{/each}
+					</ul>
+				</div>
 			{/if}
 
 			{#if activity.teams?.length}
@@ -358,7 +429,7 @@
 						<input
 							id="wilo-follow-up-text"
 							data-testid="wilo-follow-up-text"
-							class="min-w-0 flex-1 rounded-lg border border-base-300 bg-transparent px-2 py-1.5 focus-visible:outline-2 dark:border-base-700"
+							class={inputClass}
 							bind:value={text}
 							aria-invalid={tooLong}
 							readonly={saving}
@@ -426,8 +497,8 @@
 	</p>
 {/snippet}
 
-{#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number)}
-	<li class="flex items-center justify-between gap-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
+{#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number, own = false)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
 		<div class="min-w-0 flex-1">
 			<div class="break-words text-sm text-base-800 dark:text-base-100" id="wilo-request-{item.id}">{item.title}</div>
 			<div class="text-xs text-base-600 dark:text-base-300">
@@ -440,14 +511,107 @@
 				{/if}
 			</div>
 		</div>
-		<a
-			class="{buttonClass} shrink-0"
-			href={item.url}
-			target="_blank"
-			rel="noopener noreferrer"
-			aria-describedby="wilo-request-{item.id}"
-		>Buka di V3</a>
+		<div class="flex flex-wrap items-center">
+			{#if own && blockers && !blocked.has(item.id)}
+				<button
+					type="button"
+					class={buttonClass}
+					aria-describedby="wilo-request-{item.id}"
+					aria-expanded={writing === item.id}
+					data-testid="wilo-blocker-write"
+					disabled={saving}
+					on:click={() => write(item.id)}
+				>Ada kendala</button>
+			{/if}
+			<a
+				class="{buttonClass} shrink-0"
+				href={item.url}
+				target="_blank"
+				rel="noopener noreferrer"
+				aria-describedby="wilo-request-{item.id}"
+			>Buka di V3</a>
+		</div>
+		{#if own && blockers && writing === item.id}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-blocker-form" on:submit|preventDefault={() => share(item.id)}>
+				<SettingsSelect ariaLabel="Kenapa macet?" bind:value={reason} disabled={saving}>
+					<option value="" disabled>Kenapa macet?</option>
+					{#each Object.entries(blockers.reasons) as [value, label] (value)}<option {value}>{label}</option>{/each}
+				</SettingsSelect>
+				<div class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					{blockers.audience} Judul permintaan ini ikut terlihat.
+				</div>
+				{@render sentence('Apa yang macet, dan kamu butuh apa?', 'Bagikan', !reason)}
+			</form>
+		{/if}
 	</li>
+{/snippet}
+
+{#snippet sentence(label: string, action: string, incomplete = false)}
+	<textarea
+		class="{inputClass} block w-full resize-none text-sm"
+		rows="2"
+		aria-label={label}
+		placeholder={label}
+		maxlength="300"
+		data-testid="wilo-blocker-text"
+		bind:value={words}
+		readonly={saving}
+	></textarea>
+	<div class="flex items-center gap-2">
+		<button
+			type="submit"
+			class="{buttonClass} shrink-0 border border-base-200 dark:border-base-700"
+			data-testid="wilo-blocker-send"
+			disabled={saving || incomplete || !words.trim()}
+		>{action}</button>
+		<button type="button" class="{buttonClass} shrink-0" disabled={saving} on:click={() => write('')}>Batal</button>
+	</div>
+	{#if saveError}<div use:reveal role="alert" class="text-xs">{saveError}</div>{/if}
+{/snippet}
+
+{#snippet blocker(row: WiloBlocker)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-blocker">
+		<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-blocker-{row.id}">
+			<div class="break-words text-sm text-base-800 dark:text-base-100">{row.reason}: {row.text}</div>
+			{#if row.title}
+				<div class="break-words">
+					Permintaan <a class="underline" href={row.url} target="_blank" rel="noopener noreferrer">{row.title}</a>
+				</div>
+			{/if}
+			<div>{row.mine ? 'Dari kamu' : `Dari ${row.author}`}, {@render time(row.shared_at, '')}</div>
+			<div class="break-words {row.late ? 'text-red-600 dark:text-red-400' : ''}">{blockerState(row)}</div>
+		</div>
+		<div class="flex flex-wrap items-center">
+			{#if row.may_answer && row.status === 'shared'}
+				{@render reply(row, 'Saya urus', () => answer(row, 'confirmed'))}
+			{/if}
+			{#if row.open && (row.may_answer || row.mine)}
+				{@render reply(row, row.mine ? 'Sudah beres' : 'Selesai', () => answer(row, 'resolved'))}
+			{/if}
+			{#if row.may_answer && row.status === 'shared'}
+				{@render reply(row, 'Bukan hambatan', () => write(row.id))}
+			{/if}
+		</div>
+		{#if row.may_answer && row.status === 'shared' && writing === row.id}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-blocker-reject" on:submit|preventDefault={() => answer(row, 'rejected')}>
+				<div class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					{row.author}, pimpinan di atasnya dan semua kepala divisi bisa membaca alasan ini.
+				</div>
+				{@render sentence('Kenapa ini bukan hambatan?', 'Kirim')}
+			</form>
+		{/if}
+	</li>
+{/snippet}
+
+{#snippet reply(row: WiloBlocker, label: string, act: () => void)}
+	<button
+		type="button"
+		class={buttonClass}
+		aria-describedby="wilo-blocker-{row.id}"
+		data-testid="wilo-blocker-reply"
+		disabled={saving}
+		on:click={act}
+	>{label}</button>
 {/snippet}
 
 {#snippet followUp(item: WiloFollowUp)}

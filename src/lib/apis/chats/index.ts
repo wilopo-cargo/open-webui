@@ -102,6 +102,31 @@ export type WiloTeam = {
 	}[];
 	late: { id: string; title: string; person: string; due: string; url: string }[];
 };
+export type WiloBlocker = {
+	id: string;
+	item_id: string | null;
+	reason: string;
+	text: string;
+	title: string | null;
+	url: string | null;
+	mine: boolean;
+	author: string;
+	shared_at: number;
+	status: 'shared' | 'confirmed' | 'rejected' | 'resolved';
+	open: boolean;
+	late: boolean; // One working day passed without an answer.
+	waits_for: string;
+	answered_by: string | null;
+	why: string | null;
+	may_answer: boolean;
+};
+export type WiloBlockers = {
+	reasons: Record<string, string>;
+	audience: string; // Who will read what this person shares.
+	rows: WiloBlocker[];
+};
+type WiloBlockerShare = { item_id: string; reason: string; text: string };
+type WiloBlockerAnswer = { answer: 'confirmed' | 'rejected' | 'resolved'; why?: string };
 export type WiloActivity = {
 	requests: {
 		signed_in: boolean;
@@ -115,6 +140,7 @@ export type WiloActivity = {
 		cases: (WiloRequest & { state: 'on_time' | 'late' | 'unknown' })[];
 	} | null;
 	teams?: WiloTeam[]; // Only when asked for.
+	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -132,7 +158,7 @@ async function wiloRequest<T>(
 	token: string,
 	path: string,
 	method: 'GET' | 'POST',
-	body?: { enabled: boolean } | WiloActivityUpdate,
+	body?: { enabled: boolean } | WiloActivityUpdate | WiloBlockerShare | WiloBlockerAnswer,
 	signal?: AbortSignal
 ): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
@@ -142,7 +168,12 @@ async function wiloRequest<T>(
 		cache: 'no-store',
 		signal
 	});
-	if (!response.ok) throw new Error('Wilo unavailable', { cause: response.status });
+	if (!response.ok) {
+		const detail = (await response.json().catch(() => null))?.detail;
+		throw new Error(typeof detail === 'string' ? detail : 'Wilo unavailable', {
+			cause: response.status
+		});
+	}
 	return response.json();
 }
 
@@ -160,6 +191,17 @@ export const updateWiloActivity = (
 	update: WiloActivityUpdate,
 	signal: AbortSignal
 ) => wiloRequest<Omit<WiloActivity, 'requests' | 'teams'>>(token, 'activity', 'POST', update, signal);
+
+export const shareWiloBlocker = (token: string, blocker: WiloBlockerShare) =>
+	wiloRequest<WiloBlockers | null>(token, 'blockers', 'POST', blocker, AbortSignal.timeout(10000));
+export const answerWiloBlocker = (token: string, id: string, answer: WiloBlockerAnswer) =>
+	wiloRequest<WiloBlockers | null>(
+		token,
+		`blockers/${encodeURIComponent(id)}`,
+		'POST',
+		answer,
+		AbortSignal.timeout(10000)
+	);
 
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {

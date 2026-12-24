@@ -76,6 +76,9 @@ from open_webui.utils.wilo import (
     NS, WILO_AUTH_URLS, brief_state, idle_wilo_leaf, interactive_connections, next_wilo_brief_ns,
     reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
+from open_webui.utils.wilo_blockers import (
+    Answer, BlockerError, Reason, answer_blocker, blockers_view, share_blocker,
+)
 from open_webui.utils.wilo_targets import teams_view
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
@@ -1071,8 +1074,53 @@ async def get_wilo_activity(
 ):
     chat, model = await _wilo_access(request, response, user)
     activity = {**_activity_view(chat), 'requests': await requests_view(user, model)}
+    if not teams:
+        return activity
     # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
-    return {**activity, 'teams': await teams_view(user.id)} if teams else activity
+    return {**activity, 'teams': await teams_view(user.id), 'blockers': await blockers_view(user.id)}
+
+
+class WiloBlockerForm(BaseModel):
+    item_id: str
+    reason: Reason
+    text: str
+
+
+class WiloBlockerAnswerForm(BaseModel):
+    answer: Answer
+    why: str = ''
+
+
+@router.post('/wilo/blockers')
+async def share_wilo_blocker(
+    form_data: WiloBlockerForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    _, model = await _wilo_access(request, response, user)
+    lists = await requests_view(user, model)
+    if not lists or not any(row['id'] == form_data.item_id for row in lists['open']):
+        raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
+    try:
+        await share_blocker(user.id, form_data.reason, form_data.text, form_data.item_id)
+    except BlockerError as error:
+        raise _wilo_error(400, detail=str(error)) from None
+    return await blockers_view(user.id)
+
+
+@router.post('/wilo/blockers/{blocker_id}')
+async def answer_wilo_blocker(
+    blocker_id: str,
+    form_data: WiloBlockerAnswerForm,
+    request: Request,
+    response: Response,
+    user=Depends(get_verified_user),
+):
+    await _wilo_access(request, response, user)
+    try:
+        if not await answer_blocker(user.id, blocker_id, form_data.answer, form_data.why):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    except BlockerError as error:
+        raise _wilo_error(400, detail=str(error)) from None
+    return await blockers_view(user.id)
 
 
 @router.post('/wilo/activity')
