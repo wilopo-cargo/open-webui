@@ -137,6 +137,21 @@ export type WiloTeam = {
 	late: WiloCase[]; // Past the deadline and still open.
 	settled: WiloCase[]; // Finished too late, or taken out of the score. This period and the one before.
 };
+// Work from another place in V3, such as overdue invoices. The texts are ready to show.
+export type WiloWork = {
+	id: string;
+	title: string;
+	note: string;
+	url: string;
+	verdict: 'right' | 'wrong' | null; // What this person said about it.
+};
+export type WiloSource = {
+	source: string;
+	title: string;
+	testing: boolean; // Only the people who test it see it.
+	count: number;
+	rows: WiloWork[];
+};
 type WiloExclusion = { excluded_by: string | null; why: string | null };
 export type WiloCase = WiloExclusion & {
 	id: string;
@@ -231,6 +246,7 @@ export type WiloActivity = {
 		made: WiloRequest[];
 		target: WiloTarget | null;
 		cases: (WiloRequest & WiloExclusion & { state: 'on_time' | 'late' | 'unknown' | 'excluded' })[];
+		sources: WiloSource[];
 	} | null;
 	teams?: WiloTeam[]; // Only when asked for.
 	numbers?: WiloNumber[]; // Comes with the teams.
@@ -263,6 +279,7 @@ async function wiloRequest<T>(
 		| WiloTipChange
 		| { text: string }
 		| { answer: 'confirmed' | 'rejected' }
+		| { verdict: 'right' | 'wrong'; why: string }
 		| { team_id: string; reader: string; reads: boolean },
 	signal?: AbortSignal
 ): Promise<T> {
@@ -334,6 +351,20 @@ export const changeWiloTip = (token: string, id: string, change: WiloTipChange) 
 		`tips/${encodeURIComponent(id)}`,
 		'POST',
 		change,
+		AbortSignal.timeout(10000)
+	);
+
+export const judgeWiloWork = (
+	token: string,
+	id: string,
+	verdict: 'right' | 'wrong',
+	why: string
+) =>
+	wiloRequest<Pick<WiloActivity, 'requests'>>(
+		token,
+		`items/${encodeURIComponent(id)}`,
+		'POST',
+		{ verdict, why },
 		AbortSignal.timeout(10000)
 	);
 

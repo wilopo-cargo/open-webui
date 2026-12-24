@@ -19,6 +19,7 @@ from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem, WiloTip
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_numbers import waiting_proposals
+from open_webui.utils.wilo_sources import brief_sources, read_sources, save_sources, source_modes, sources_view
 from open_webui.utils.wilo_targets import (
     DAY,
     SOURCE,
@@ -254,16 +255,25 @@ async def _check_requests(request, user_id: str) -> None:
         client, specs = connected
         try:
             # ERP lists only the tools this employee's V3 permissions allow.
-            if not any(spec['name'] == 'task_list' for spec in specs):
-                raise _Refused
-            employee_id, opened = await _read_tasks(client, 'created', started_at)
-            closed_id, closed = await _read_tasks(client, 'resolved', changed_at)
+            tasks = any(spec['name'] == 'task_list' for spec in specs)
+            employee_id, opened = await _read_tasks(client, 'created', started_at) if tasks else (None, [])
+            closed_id, closed = await _read_tasks(client, 'resolved', changed_at) if tasks else (None, [])
+            try:
+                work = await read_sources(client, specs, user_id)
+            except Exception as error:
+                # The requests are fine, so keep those. The next check asks again.
+                log.warning('Wilo could not read the other sources: %s', type(error).__name__)
+                work = None
         finally:
             await client.disconnect()
+    if not tasks and not work:
+        raise _Refused
     if closed_id != employee_id:
         raise ValueError('ERP answered for two employees')
     # A request closed between the two reads is in both lists, and closed is the newer answer.
-    await _save(user_id, employee_id, [*opened, *closed], started_at, now)
+    await _save(user_id, employee_id or work.employee_id, [*opened, *closed], started_at, now)
+    if work:
+        await save_sources(user_id, work, now)
 
 
 async def _read_tasks(client, status: str, since: int) -> tuple[str, list[_Task]]:
@@ -335,7 +345,11 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         if holder:
             await _start_over(db, holder)  # An account nobody uses any more gives it up.
 
-        saved = {item.source_key: item for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id))}
+        requests = or_(*(WiloItem.source_key.startswith(f'{source}:') for source in (SOURCE, 'v3_made')))
+        saved = {
+            item.source_key: item
+            for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id, requests))
+        }
         seen = set()
         for task in tasks:
             # A request they gave to someone else waits from the moment they made it.
@@ -405,7 +419,7 @@ async def requests_view(user, model) -> dict | None:
         view = {
             'signed_in': bool(signed_in_at), 'listed': listed, 'checked_at': checked_at,
             'since': employee.started_at if employee else None,
-            'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [],
+            'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [], 'sources': [],
         }
         if not listed:
             return view
@@ -436,6 +450,7 @@ async def requests_view(user, model) -> dict | None:
         'open': opened,
         'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
         'made': [_row(item) for item in made],
+        'sources': sources_view(items, await source_modes(user.id), now),
         'target': company.score(team_id, cases.values(), now.date()) if company else None,
         # Every request behind this period's score, and those a leader left out of any score.
         'cases': [
@@ -536,4 +551,5 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
                 for item in waiting
             ],
         ))
-    return '\n\n'.join(parts) or None
+    parts.append(await brief_sources(user.id, now, activity))
+    return '\n\n'.join(filter(None, parts)) or None

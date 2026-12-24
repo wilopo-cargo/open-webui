@@ -481,6 +481,7 @@ async def _owner_model(request, owner):
 
 async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     from open_webui.utils.automations import _build_request
+    from open_webui.utils.wilo_sources import mark_told
     from open_webui.utils.wilo_summary import summarize
     from open_webui.utils.wilo_week import week_brief
     from open_webui.utils.wilo_work import brief_requests
@@ -613,6 +614,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             log.warning('Wilo request list failed')
             # None of it was posted, so the next brief has it.
             activity |= {key: previous.get(key) for key in ('week', 'targets_at', 'requests_at', 'tips_at')}
+            activity.pop('telling', None)
         if defer:
             return
     message_id = None
@@ -629,6 +631,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             if leaf is False or (leaf and leaf['id']) != parent_id:
                 return
             message_id = await Chats.append_wilo_message(db, chat, leaf, content, now_ns // NS)
+            await mark_told(db, owner, activity)
         activity['last_at'] = now_ns // NS
         chat.meta = {**chat.meta, 'wilo_activity': activity}
         # A list without a Google summary must not use up the first brief that Google's connection starts.

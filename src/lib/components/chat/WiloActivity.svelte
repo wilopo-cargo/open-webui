@@ -8,6 +8,7 @@
 		findWiloTips,
 		getKnownWiloTips,
 		getWiloActivity,
+		judgeWiloWork,
 		setWiloTipReader,
 		shareWiloBlocker,
 		shareWiloTip,
@@ -22,7 +23,8 @@
 		type WiloNumber,
 		type WiloScore,
 		type WiloTarget,
-		type WiloTip
+		type WiloTip,
+		type WiloWork
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
 	import SettingsSelect from '../common/SettingsSelect.svelte';
@@ -305,6 +307,8 @@
 		if (found) activity = { ...activity, tips: found };
 		else saveError = 'Tips belum bisa dicari.';
 	}
+	const judge = (item: WiloWork, verdict: 'right' | 'wrong') =>
+		send(item.id, () => judgeWiloWork(token, item.id, verdict, words));
 	const decide = (row: WiloNumber, answer: 'confirmed' | 'rejected') =>
 		send('', () => answerWiloProposal(token, row.id, answer));
 	const exclude = (item: WiloCase, why: string | null) =>
@@ -440,6 +444,23 @@
 					</div>
 				{/if}
 			{/if}
+
+			{#each activity.requests?.sources ?? [] as part (part.source)}
+				<div class="space-y-2" data-testid="wilo-source">
+					<h3 class="font-medium">{part.title} ({part.count})</h3>
+					{#if part.testing}
+						<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+							Daftar ini masih diuji, jadi baru kamu dan penguji lain yang melihatnya. Cek di V3, lalu pilih Benar atau Salah.
+						</p>
+					{/if}
+					<ul class="max-h-72 space-y-1 overflow-y-auto">
+						{#each part.rows as item (item.id)}{@render work(item, part.testing)}{/each}
+					</ul>
+					{#if part.count > part.rows.length}
+						<p class="text-xs text-base-600 dark:text-base-300">{part.count - part.rows.length} lainnya ada di V3.</p>
+					{/if}
+				</div>
+			{/each}
 
 			{#if blockers?.rows.length || blockers?.divisions.length}
 				<div class="space-y-2" data-testid="wilo-blockers">
@@ -825,6 +846,36 @@
 		<button type="button" class="{buttonClass} shrink-0" disabled={saving} on:click={() => write('')}>Batal</button>
 	</div>
 	{#if formError}<div use:reveal role="alert" class="text-xs">{formError}</div>{/if}
+{/snippet}
+
+{#snippet work(item: WiloWork, testing: boolean)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-work">
+		<div class="min-w-0 flex-1 basis-48 break-words" id="wilo-work-{item.id}">
+			<div class="text-sm text-base-800 dark:text-base-100">{item.title}</div>
+			<div class="text-xs text-base-600 dark:text-base-300">{item.note}{item.verdict === 'right' ? ', kamu bilang benar' : ''}</div>
+		</div>
+		<div class="flex flex-wrap items-center">
+			{#if testing && item.verdict !== 'right'}
+				{@render smallButton(`wilo-work-${item.id}`, 'Benar', () => judge(item, 'right'))}
+			{/if}
+			{@render smallButton(`wilo-work-${item.id}`, 'Salah', (event) => write(item.id, event.currentTarget))}
+			<a
+				class="{buttonClass} shrink-0"
+				href={item.url}
+				target="_blank"
+				rel="noopener noreferrer"
+				aria-describedby="wilo-work-{item.id}"
+			>Buka di V3</a>
+		</div>
+		{#if writing === item.id}
+			<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-work-wrong" on:submit|preventDefault={() => judge(item, 'wrong')}>
+				<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+					Admin membaca alasanmu untuk memperbaiki daftar ini. Baris ini hilang dari daftarmu.
+				</div>
+				{@render sentence('Apa yang salah?', 'Kirim')}
+			</form>
+		{/if}
+	</li>
 {/snippet}
 
 {#snippet number(row: WiloNumber)}

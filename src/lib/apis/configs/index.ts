@@ -55,6 +55,28 @@ export const setWiloTargets = (
 	config: Omit<WiloTargetsConfig, 'uncounted'>
 ): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
 
+type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[] };
+export type WiloSourceReport = WiloSourceSetting & {
+	source: string;
+	title: string;
+	found: number; // In the last 30 days, like the counts below.
+	right: number;
+	wrong: number;
+	reasons: string[];
+};
+export type WiloSourcesConfig = {
+	sources: WiloSourceReport[];
+	people: { id: string; name: string }[]; // Who can test a source.
+};
+
+export const getWiloSources = (token: string): Promise<WiloSourcesConfig> =>
+	requestWiloConfig(token, 'sources');
+
+export const setWiloSources = (
+	token: string,
+	config: Record<string, WiloSourceSetting>
+): Promise<WiloSourcesConfig> => requestWiloConfig(token, 'sources', config);
+
 const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
 	const result = await requestWiloConfig(
 		token,
