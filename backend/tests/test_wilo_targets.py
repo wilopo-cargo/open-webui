@@ -116,6 +116,16 @@ class Office(World):
                 setattr(await db.get(Team, id), name, value)
             await db.commit()
 
+    async def set_role(self, team_id, user, role):
+        from open_webui.models.teams import TeamMember
+        from sqlalchemy import update
+
+        async with self.db() as db:
+            await db.execute(
+                update(TeamMember).where(TeamMember.team_id == team_id, TeamMember.user_id == user).values(role=role)
+            )
+            await db.commit()
+
     async def company(self):
         async with self.db() as db:
             return await self.targets.load_company(db)
@@ -563,19 +573,22 @@ async def _check_excluding():
             w.erp.assign(number, employee, START, title)
         w.erp.close(3, START + HOUR)
         await w.check()
-        assert (await exclude('dina', 1, 'Belum lewat batas')).status_code == 404
+        assert (await exclude('dina', 1, 'Belum lewat batas')).status_code == 409
         w.erp.close(2, START + DAY)
         # After the deadline but before a check nobody knows, so there is nothing to take out yet.
         w.clock.set(START + DAY)
-        assert (await exclude('dina', 1, 'Belum pasti')).status_code == 404
+        assert (await exclude('dina', 1, 'Belum pasti')).status_code == 409
         await w.check(START + DAY)
         assert counts((await w.activity())['target']['now']) == (1, 2, 0)
 
         for user in ('alice', 'bob', 'carol', 'gita', 'admin'):
             assert (await exclude(user, 1, 'Bukan urusanku')).status_code == 404, user
-        assert (await exclude('dina', 3, 'Tepat waktu')).status_code == 404
-        # Nobody takes out their own. The leader above can.
+        assert (await exclude('dina', 3, 'Tepat waktu')).status_code == 409
+        # Nobody takes out their own, and neither does someone who leads the same team. The leader above can.
         assert (await exclude('dina', 4, 'Punyaku sendiri', owner='dina')).status_code == 404
+        await w.set_role('imp', 'bob', 'owner')
+        assert (await exclude('bob', 4, 'Rekan sendiri', owner='dina')).status_code == 404
+        await w.set_role('imp', 'bob', 'member')
         assert [row['may_exclude'] for row in (await w.teams('dina'))['Import Ops']['late']] == [True, False]
         assert (await exclude('fitri', 4, 'Libur setempat', owner='dina')).status_code == 200
         for why in ('  ', 'Transfer Rp 500.000 belum masuk'):
@@ -605,13 +618,25 @@ async def _check_excluding():
 
         # Any leader above can count it again, once.
         assert (await exclude('fitri', 1, None)).status_code == 200
-        assert (await exclude('fitri', 1, None)).status_code == 404
+        assert (await exclude('fitri', 1, None)).status_code == 409
         assert ((await state(1))['state'], (await state(1))['excluded_by']) == ('late', None)
-        # Last week stays open for corrections this week. After that it is history.
-        w.clock.set(MONDAY)
+        # Two leaders decide at the same moment. The first reason counts, and the other leader hears that it changed.
+        responses = await asyncio.gather(exclude('dina', 1, 'Alasan Dina'), exclude('fitri', 1, 'Alasan Fitri'))
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        winner = 'Dina' if responses[0].status_code == 200 else 'Fitri'
+        assert ((await state(1))['excluded_by'], (await state(1))['why']) == (winner, f'Alasan {winner}')
+
+        # Last week can still be corrected this week, and its owner reads that too. After that only open ones stay.
+        await w.check(MONDAY)
         assert len((await w.teams('dina'))['Import Ops']['settled']) == 3
-        w.clock.set(MONDAY + 7 * DAY)
-        assert (await w.teams('dina'))['Import Ops']['settled'] == []
+        assert (await exclude('dina', 2, 'Koreksi hari Senin')).status_code == 200
+        assert (await state(2))['why'] == 'Koreksi hari Senin' and (await state(1))['state'] == 'excluded'
+        await w.check(MONDAY + 7 * DAY)
+        assert [row['title'] for row in (await w.teams('dina'))['Import Ops']['settled']] == ['Milik Dina']
+        # V3 gives it to her again. That is a new deadline, so what a leader decided before no longer counts.
+        w.erp.assign(1, '101', MONDAY + 7 * DAY, 'Masih terbuka')
+        await w.check(MONDAY + 7 * DAY + NEXT)
+        assert await state(1) is None and (await w.items('alice'))['1'].excluded_by is None
 
 
 async def _check_lock():

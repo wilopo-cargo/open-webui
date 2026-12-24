@@ -1141,8 +1141,10 @@ async def exclude_wilo_case(
         why = None if form_data.why is None else shareable(form_data.why, 'Tulis alasannya dulu.')
     except BlockerError as error:
         raise _blocker_error(error) from None
-    if not await exclude_case(user.id, item_id, why):
+    if (changed := await exclude_case(user.id, item_id, why)) is None:
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    if not changed:
+        raise _wilo_error(409, detail='Permintaan ini sudah berubah. Periksa lagi daftarnya.')
     return await teams_view(user.id)
 
 

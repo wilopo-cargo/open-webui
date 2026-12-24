@@ -274,8 +274,7 @@ async def _check_moving_up():
         assert await w.answerers('Butuh keputusan bersama') == {'fitri', 'gita'}
 
         # Leaders cannot answer their own blocker, and neither can someone who leads the same team.
-        await w.leave('bob', 'imp')
-        await w.join('imp', 'bob', 'owner')
+        await w.set_role('imp', 'bob', 'owner')
         assert (await w.call('dina', reason='other', text='Milik Dina'))[0]['shared']
         w.clock.set(MONDAY + 2 * DAY)
         assert await w.readers('Milik Dina') == {'dina', 'fitri', 'eka', 'gita'}
@@ -574,7 +573,7 @@ async def _check_week():
     from open_webui.models.chat_messages import ChatMessages
     from open_webui.models.chats import Chat, _wilo_chat_id
     from open_webui.models.config import Config
-    from open_webui.utils import chat as model, wilo, wilo_week
+    from open_webui.utils import chat as model, wilo, wilo_summary, wilo_week
 
     def says(text):
         return AsyncMock(return_value={'choices': [{'message': {'role': 'assistant', 'content': text}}]})
@@ -596,6 +595,11 @@ async def _check_week():
         w.erp.close(2, START + DAY)
         await w.check()
         monday = MONDAY.replace(hour=7)
+        # V3 is down on Monday, so nobody knows about the open one yet.
+        w.clock.set(monday.replace(minute=30))
+        assert (await week('dina'))[0].splitlines()[2] == (
+            '- Import Ops: 1 dari 2 tepat waktu (50%), targetnya 90%. 1 belum pasti.'
+        )
         await w.check(monday)
         w.clock.set(monday.replace(minute=30))
         lines = (
@@ -614,10 +618,19 @@ async def _check_week():
         for user in ('alice', 'gita'):
             assert await week(user) == (None, [])
         # The numbers stand alone when the model fails, uses a number of its own, or writes a link.
+        async def slow(*_args, **_kwargs):
+            await asyncio.sleep(0.5)
+            return says('Catatan yang terlambat.').return_value
+
+        with patch.object(wilo_summary, '_NOTE_SECONDS', 0.05):
+            assert (await week('dina', answer=AsyncMock(side_effect=slow)))[0] == lines
         for answer in (
-            AsyncMock(side_effect=TimeoutError), says('Ada 2 yang telat.'), says('Buka https://jahat.test'), says(''), says('a' * 701),
+            AsyncMock(side_effect=ValueError), says('Ada 2 yang telat.'), says('Buka https://jahat.test'), says(''), says('a' * 701),
         ):
             assert (await week('dina', answer=answer))[0] == lines
+        # A digit in a name is no number, and formatting is removed.
+        text, _ = await week('dina', answer=says('**V3** lambat di Import Ops. Tanya IT & gudang.'))
+        assert text == f'{lines}\n\nCatatan Wilo: V3 lambat di Import Ops. Tanya IT \\& gudang.'
 
         # Blockers count by cause, with their text only for the note. She does not read her own as her team's.
         assert (await w.share('alice', 3, 'Tunggu konfirmasi dari Finance')).status_code == 200
@@ -629,6 +642,11 @@ async def _check_week():
         assert blockers[0] == {
             'reason': 'Menunggu tim lain', 'text': 'Tunggu konfirmasi dari Finance', 'answered': False, 'days_open': 0,
         }
+        # The head of Finance reads them once they are answered. The note leaves them to the leaders who can act.
+        assert (await w.answer('dina', 'Tunggu gudang', 'confirmed')).status_code == 200
+        assert await week('gita') == (
+            'Hambatan yang masih terbuka: Menunggu tim lain (1). Isinya ada di Aktivitas.', [],
+        )
 
         # Once a week, also when Monday's brief was missed. Switched on later, it comes with the next brief.
         activity = {}
@@ -650,9 +668,21 @@ async def _check_week():
         assert await week('dina', activity) == (
             'Minggu lalu di tim kamu:\n\n- Import Ops: 1 dari 1 tepat waktu (100%), targetnya 90%. Minggu sebelumnya 33%.', [],
         )
-        # What a leader took out stays visible. A month is named, and counts up to last Sunday's month.
+        # What a leader left out stays visible, also in the week before.
         item = (await w.items('alice'))['3']
         assert (await w.request('POST', f'/chats/wilo/cases/{item.id}', 'dina', json={'why': 'Sistem mati'})).status_code == 200
+        assert (await week('dina', {}))[0] == (
+            'Minggu lalu di tim kamu:\n\n- Import Ops: 1 dari 1 tepat waktu (100%), targetnya 90%. '
+            'Minggu sebelumnya 50%, 1 tidak dihitung.'
+        )
+        w.clock.set(monday)
+        await w.check()
+        w.clock.set(monday.replace(minute=30))
+        assert (await week('dina', {}))[0].splitlines()[2] == (
+            '- Import Ops: 1 dari 2 tepat waktu (50%), targetnya 90%. 1 tidak dihitung.'
+        )
+        w.clock.set(monday + 7 * DAY)
+        # A month is named, and counts up to last Sunday's month.
         await w.tool('gita', due_days=0, goal=80, period='month')
         w.erp.employees['carol'] = '103'
         from open_webui.models.oauth_sessions import OAuthSessions
@@ -666,28 +696,64 @@ async def _check_week():
             'Minggu lalu di tim kamu:\n\n- Finance: 1 dari 1 tepat waktu di bulan Jan (100%), targetnya 80%.'
         )
 
-        # The real brief: the leader's own lines first, then the week, in one message.
+        # The real brief, in one message: the leader's own lines, then the week, then the Google summary.
         chat_id = _wilo_chat_id('dina')
         assert (await w.call('bob', reason='other', text='Butuh arahan'))[0]['shared']
-        w.clock.set(datetime(2027, 2, 1, 7, 30, 5, tzinfo=WIB))
-        async with w.db() as db:
-            (await db.get(Chat, chat_id)).wilo_next_brief_at = w.clock.time_ns() - NS
-            await db.commit()
-        claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
-        with (
-            patch.object(wilo, 'wilo_connections', return_value={}),
-            patch.object(model, 'generate_chat_completion', says('Jawab hambatan yang masih menunggu.')),
-        ):
-            await wilo.execute_wilo_brief(w.app, chat_id, claims[chat_id])
-        messages = (await ChatMessages.get_messages_map_by_chat_id(chat_id)).values()
-        [posted] = [message['content'] for message in messages if not message['content'].startswith('Halo dina')]
+
+        async def brief(day, note):
+            """That day's brief with Google connected. Returns the new message, if any, and what Wilo remembers."""
+            async def summarized(*_args, activity, **_kwargs):
+                activity['result'] = 'posted'
+                return 'Balas email vendor.'
+
+            w.clock.set(datetime(2027, 2, day, 7, 30, 5, tzinfo=WIB))
+            before = set(await ChatMessages.get_messages_map_by_chat_id(chat_id))
+            async with w.db() as db:
+                (await db.get(Chat, chat_id)).wilo_next_brief_at = w.clock.time_ns() - NS
+                await db.commit()
+            claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
+            with (
+                patch.object(wilo, 'wilo_connections', return_value={'gmail': {'access_token': 'fixture', 'client_id': 'mcp:gmail'}}),
+                patch.object(wilo_summary, 'summarize', side_effect=summarized),
+                patch.object(model, 'generate_chat_completion', note),
+            ):
+                await wilo.execute_wilo_brief(w.app, chat_id, claims[chat_id])
+            new = [row['content'] for key, row in (await ChatMessages.get_messages_map_by_chat_id(chat_id)).items() if key not in before]
+            async with w.db() as db:
+                return new[0] if new else None, (await db.get(Chat, chat_id)).meta['wilo_activity']
+
+        # Access ends while the model writes the note: nothing is posted, also not the Google summary from before.
+        async def removed(*_args, **_kwargs):
+            w.grants['dina'] = None
+            return says('Jawab hambatan.').return_value
+
+        grant = w.grants['dina']
+        posted, activity = await brief(1, AsyncMock(side_effect=removed))
+        assert posted is None and activity.get('week') is None
+        w.grants['dina'] = grant
+        # The list fails after the note. The summary was not posted, so the next brief has it.
+        with patch('open_webui.utils.wilo_work.brief_requests', side_effect=ValueError):
+            posted, activity = await brief(1, says('Jawab hambatan.'))
+        assert posted == 'Balas email vendor.' and activity.get('week') is None
+        posted, activity = await brief(2, says('Jawab hambatan yang masih menunggu.'))
         assert posted == (
-            'Ada 1 hambatan yang menunggu jawabanmu di Aktivitas:\n\n- Lainnya, dari bob, baru hari ini\n\n'
+            'Ada 1 hambatan yang menunggu jawabanmu di Aktivitas:\n\n- Lainnya, dari bob, sejak kemarin\n\n'
             'Hambatan yang masih terbuka: Lainnya (1). Isinya ada di Aktivitas.\n\n'
-            'Catatan Wilo: Jawab hambatan yang masih menunggu.'
+            'Catatan Wilo: Jawab hambatan yang masih menunggu.\n\nBalas email vendor.'
+        ) and activity['week'] == '2027-02-01'
+
+        # From March, Finance counts per week. The month before keeps its own name, and a team name shows as typed.
+        await w.tool('gita', due_days=0, goal=80, period='week')
+        await w.edit_team('fin', name='Finance *Pusat*')
+        for number, month in ((6, 2), (7, 3)):
+            at = datetime(2027, month, 3, 9, 0, tzinfo=WIB)
+            w.erp.assign(number, '103', at, 'Milik Carol')
+            w.erp.close(number, at + HOUR)
+            await w.check(at + 2 * HOUR)
+        w.clock.set(datetime(2027, 3, 8, 7, 30, tzinfo=WIB))
+        assert (await week('gita', {}))[0].splitlines()[2] == (
+            '- Finance \\*Pusat\\*: 1 dari 1 tepat waktu (100%), targetnya 80%. Bulan sebelumnya 100%.'
         )
-        async with w.db() as db:
-            assert (await db.get(Chat, chat_id)).meta['wilo_activity']['week'] == '2027-02-01'
 
 
 async def _check():

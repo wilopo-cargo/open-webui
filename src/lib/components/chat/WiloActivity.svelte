@@ -396,7 +396,7 @@
 						<details class="rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-team">
 							<summary class="cursor-pointer py-1">
 								{team.name}:
-								{team.target ? percent(team.target.now) || tally(team.target.now) : 'belum ada target'}
+								{team.target ? tally(team.target.now) : 'belum ada target'}
 							</summary>
 							<div class="space-y-2 pb-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
 								{#if team.target}
@@ -531,7 +531,7 @@
 		<span class="font-medium text-base-800 dark:text-base-100">
 			{target.period === 'month' ? 'Bulan' : 'Minggu'} ini {tally(target.now)}.
 		</span>
-		{#if target.before && (percent(target.before) || target.before.unknown)}
+		{#if target.before && (percent(target.before) || target.before.unknown || target.before.excluded)}
 			{target.before.period === 'month' ? 'Bulan' : 'Minggu'} lalu {tally(target.before)}, targetnya {target.before.goal}%.
 		{/if}
 		{#if target.next?.goal}
@@ -549,7 +549,7 @@
 {#snippet request(item: { id: string; title: string; url: string; due: string | null; late?: boolean }, note: string, at?: number, own = false, late?: WiloCase)}
 	{@const audience = own && !blocked.has(item.id) ? blockers?.audience : null}
 	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-request">
-		<div class="min-w-0 flex-1">
+		<div class="min-w-0 flex-1 basis-48">
 			<div class="break-words text-sm text-base-800 dark:text-base-100" id="wilo-request-{item.id}">{item.title}</div>
 			<div class="text-xs text-base-600 dark:text-base-300">
 				{note}

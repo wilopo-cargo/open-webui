@@ -8,7 +8,7 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
@@ -356,32 +356,40 @@ async def teams_view(user_id: str) -> list[dict]:
                 for id in people
             ],
             'late': rows(case for case in own if case.item.status == 'open' and case.state == 'late'),
-            # The other requests that make this score or the one before lower, or that a leader took out of it.
+            # What else makes this score or the one before lower, and what a leader left out. An open request that
+            # was left out stays here, because it is in no other list.
             'settled': rows(
                 case for case in own
-                if since and case.due >= since
+                if case.state == 'excluded' and case.item.status == 'open'
+                or since and case.due >= since
                 and (case.state == 'excluded' or case.state == 'late' and case.item.status == 'done')
             ),
         })
     return teams
 
 
-async def exclude_case(user_id: str, item_id: str, why: str | None) -> bool:
+async def exclude_case(user_id: str, item_id: str, why: str | None) -> bool | None:
     """Take a late request out of the score, with a reason its owner reads. Without a reason it counts again.
 
-    Only for leaders above the owner. False when it is not theirs to decide, or no longer late.
+    None when it is not theirs to decide: only leaders above the owner can. False when it changed meanwhile.
     """
     async with get_async_db() as db:
         company = await load_company(db)
         item = await db.get(WiloItem, item_id) if company else None
         if not item or item.status == 'removed' or user_id not in company.leaders(item.user_id):
-            return False
+            return None
         states = [case.state for case in company.cases(item.user_id, [item], datetime.now(WIB))]
         if states != ['excluded' if why is None else 'late']:
             return False
-        item.excluded_by, item.excluded_why = (None, None) if why is None else (user_id, why)
+        # Two leaders can decide at the same moment. The first one counts.
+        still = WiloItem.excluded_by.is_not(None) if why is None else WiloItem.excluded_by.is_(None)
+        changed = await db.execute(
+            update(WiloItem)
+            .where(WiloItem.id == item_id, still)
+            .values(excluded_by=None if why is None else user_id, excluded_why=why)
+        )
         await db.commit()
-    return True
+    return bool(changed.rowcount)
 
 
 def _promise(due_days: int, goal: int, period: Period) -> str:

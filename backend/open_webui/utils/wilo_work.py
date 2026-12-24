@@ -350,6 +350,8 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
             item = saved[key]
             item.title = ' '.join(task.name.split()) or 'Permintaan tanpa judul'
             item.data = {'person': ' '.join(person.split()), 'kind': task.kind}
+            if item.started_at != int(since.timestamp()):
+                item.excluded_by = item.excluded_why = None  # Given to them again, with a new deadline.
             item.started_at = int(since.timestamp())
             item.last_seen_at = now
             item.status, item.done_at = ('done', done_at) if task.status == 'resolved' else ('open', None)
@@ -429,7 +431,7 @@ async def requests_view(user, model) -> dict | None:
         'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
         'made': [_row(item) for item in made],
         'target': company.score(team_id, cases.values(), now.date()) if company else None,
-        # Every request behind this period's score.
+        # Every request behind this period's score, and those a leader left out of any score.
         'cases': [
             {
                 **_row(case.item, case), 'state': case.state,
@@ -437,7 +439,7 @@ async def requests_view(user, model) -> dict | None:
                 'why': case.item.excluded_why,
             }
             for case in sorted(cases.values(), key=lambda case: case.due)
-            if span and span[1] <= case.due <= span[2] and case.state != 'waiting'
+            if case.state == 'excluded' or span and span[1] <= case.due <= span[2] and case.state != 'waiting'
         ],
     }
 

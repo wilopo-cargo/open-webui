@@ -29,19 +29,23 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
         target, first, last = span
         cases, monthly = led.inside(team_id), target.period == 'month'
         score, before = tally(cases, first, last), led.company.span(team_id, first - DAY)
-        reached, earlier = percent(score), percent(tally(cases, *before[1:])) if before else None
+        past = tally(cases, *before[1:]) if before else None
+        reached, earlier = percent(score), percent(past) if past else None
         still_late = sum(case.state == 'late' and case.item.status == 'open' for case in cases)
         if not still_late and not any(score.values()):
             continue
         name, month = led.company.teams[team_id].name, f'bulan {MONTHS[first.month - 1]}'
+        left_out = f', {past["excluded"]} tidak dihitung' if past and past['excluded'] else ''
         lines.append(f'- {literal_text(name)}: ' + ' '.join(filter(None, (
-            'belum ada yang jatuh tempo.' if reached is None else
+            'belum ada yang jatuh tempo.' if not any(score.values()) else
+            reached is not None and
             f'{score["on_time"]} dari {score["on_time"] + score["late"]} tepat waktu{f" di {month}" if monthly else ""} '
             f'({reached}%), targetnya {target.goal}%.',
-            earlier is not None and f'{"Bulan" if monthly else "Minggu"} sebelumnya {earlier}%.',
-            still_late and f'{still_late} masih lewat batas.',
             score['unknown'] and f'{score["unknown"]} belum pasti.',
             score['excluded'] and f'{score["excluded"]} tidak dihitung.',
+            earlier is not None and
+            f'{"Bulan" if before[0].period == "month" else "Minggu"} sebelumnya {earlier}%{left_out}.',
+            still_late and f'{still_late} masih lewat batas.',
         ))))
         attention |= bool(still_late) or (reached is not None and reached < target.goal)
         teams.append({
@@ -58,6 +62,8 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
             f'Hambatan yang masih terbuka: {", ".join(f"{reason} ({count})" for reason, count in causes)}. '
             'Isinya ada di Aktivitas.'
         )
+    # Division heads also read what other divisions share, but the note is about what they can act on.
+    theirs = [row for row in blockers if row['may_answer']]
     facts = {
         'teams': teams,
         'blockers': [
@@ -65,10 +71,10 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
                 'reason': row['reason'], 'text': row['text'], 'answered': row['status'] == 'confirmed',
                 'days_open': (now.date() - datetime.fromtimestamp(row['shared_at'], WIB).date()).days,
             }
-            for row in blockers[:_BLOCKERS_READ]
+            for row in theirs[:_BLOCKERS_READ]
         ],
     }
-    return '\n\n'.join(parts), facts if blockers or attention else None
+    return '\n\n'.join(parts), facts if theirs or attention else None
 
 
 async def week_brief(request, user, chat_id: str, now: datetime, activity: dict) -> str | None:

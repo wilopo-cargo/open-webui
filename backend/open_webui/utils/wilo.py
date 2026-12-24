@@ -595,16 +595,18 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         try:
             now = datetime.fromtimestamp(time_ns() // NS, WIB)
             week = await week_brief(request, user, chat_id, now, activity) if await still_allowed() else None
+            now = datetime.fromtimestamp(time_ns() // NS, WIB)  # The model may have taken a while for the week.
+            if not await still_allowed():
+                content, activity = None, {**previous, 'result': 'unavailable'}
             # Read it last, so a sign-in that just ended does not post old titles.
-            if await still_allowed() and (
-                lines := '\n\n'.join(filter(None, (await brief_requests(user, model, now, activity), week)))
-            ):
+            elif lines := '\n\n'.join(filter(None, (await brief_requests(user, model, now, activity), week))):
                 content = f'{lines}\n\n{content}' if content else lines
                 if activity['result'] == 'unavailable':
                     tried = any(source.get('action') != 'connect' for source in sources.values())
                     activity['result'] = 'partial' if tried else 'posted'
         except Exception:
             log.warning('Wilo request list failed')
+            activity['week'] = previous.get('week')  # It was not posted, so the next brief has it.
         if defer:
             return
     message_id = None
