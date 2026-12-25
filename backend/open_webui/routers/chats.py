@@ -1258,8 +1258,11 @@ async def answer_wilo_proposal(
     number_id: str, form_data: WiloProposalForm, request: Request, response: Response, user=Depends(get_verified_user)
 ):
     await _wilo_access(request, response, user)
-    if not await answer_proposal(user.id, number_id, form_data.answer):
-        raise _wilo_error(409, detail='Usulan ini baru saja berubah. Periksa lagi.')
+    try:
+        if not await answer_proposal(user.id, number_id, form_data.answer):
+            raise _wilo_error(409, detail='Usulan ini baru saja berubah. Periksa lagi.')
+    except BlockerError as error:
+        raise _blocker_error(error) from None
     return {'numbers': await numbers_view(user.id)}
 
 

@@ -474,8 +474,9 @@ async def week_note(request, user, chat_id, facts: dict) -> str | None:
     # The numbers above it come from code. A note with its own numbers could contradict them. Names may have digits.
     unnamed = text
     asked = (row['reason'].removeprefix('Permintaan ke ') for row in facts['blockers'])
-    numbers = (row[key] for row in facts['missed_numbers'] for key in ('target', 'team'))
-    for name in ('V3', *(team['team'] for team in facts['teams']), *asked, *numbers):
+    numbers = (part[key] for row in facts['missed_numbers'] for part in (row, *row['helped_by']) for key in ('target', 'team'))
+    # The longest first, because one name can be part of another.
+    for name in sorted({'V3', *(team['team'] for team in facts['teams']), *asked, *numbers}, key=len, reverse=True):
         unnamed = unnamed.replace(name, '')
     return literal_text(text) if text and len(text) <= 700 and not re.search(r'\d', unnamed) else None
 

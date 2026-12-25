@@ -46,7 +46,8 @@ class Ledger(Erp):
         return {'structuredContent': {
             'dataset': args['dataset'], 'scope': self.scope, 'total_groups': 1, 'truncated': False,
             'columns': [{'name': args['measures'][0], 'type': 'string', 'label': 'x', 'unit': self.unit}],
-            'rows': [[self.totals.get(span and span['from'])]],
+            # A sum of nothing is 0, and an average of nothing is empty.
+            'rows': [[self.totals.get(span and span['from'], '0')]],
         }}
 
 
@@ -66,7 +67,7 @@ class Desk(Floor):
         from open_webui.utils import wilo_numbers
 
         self.numbers = wilo_numbers
-        for user in ('dina', 'eka', 'fitri', 'gita'):
+        for user in ('carol', 'dina', 'eka', 'fitri', 'gita'):
             await OAuthSessions.create_session(user, 'mcp:erp', SIGNED_IN)
 
         async def eligible(_user, _model, toolkits):
@@ -155,15 +156,20 @@ def _check_cells():
     for text, comma, value, style in (
         ('Rp 1.250.000', None, '1250000', True), ('1,250,000', None, '1250000', False), ('Rp1.250.000,50', None, '1250000.50', True),
         ('32,5%', None, '32.5', True), ('32.5 %', None, '32.5', False), ('1250', None, '1250', None), ('1250', False, '1250', False),
+        ('Rp 1.250.000 IDR', None, '1250000', True), ('1.250.000 rupiah', None, '1250000', True),
         ('1.250', True, '1250', True), ('1.250', False, '1.250', False), ('1,250', False, '1250', False), ('-5', None, '-5', None),
         ('(1.250.000)', None, '-1250000', True), ('Rp -20.000.000', None, '-20000000', True), ('120 unit', None, '120', None),
         ('IDR 5', None, '5', None), ('12,5 m3', None, '12.5', True), (' 0 ', None, '0', None), ('1,234.5', True, '1234.5', False),
     ):
-        assert cell_number(text, comma) == (Decimal(value), style), text
+        assert cell_number(text, comma)[:2] == (Decimal(value), style), text
+    for text, after in (('32,5%', '%'), ('12,5 M3', 'm3'), ('120 Unit', 'unit'), ('Rp 5', '')):
+        assert cell_number(text, None)[2] == after, text
     for text, problem in (
         ('1.250', 'ambiguous'), ('1,250', 'ambiguous'), ('Q4 2026', 'number'), ('', 'number'), ('Belum ada', 'number'),
         ('#REF!', 'number'), ('1.25.000', 'number'), ('12/2026', 'number'), ('5 dari 7', 'number'), ('1.25E+09', 'number'),
-        ('Rp 1,2 M', 'number'), ('12 juta', 'number'), ('3,5jt', 'number'), ('40K', 'number'),
+        ('Rp 1,2 M', 'number'), ('12 juta', 'number'), ('3,5jt', 'number'), ('40K', 'number'), ('1,25 mln', 'number'),
+        ('1,25 mil', 'number'), ('3 mlr', 'number'), ('2 bio', 'number'), ('5 ribuan', 'number'), ('Rp 1,25 xyz', 'number'),
+        ('IDR 40%', 'number'),
     ):
         try:
             cell_number(text, None)
@@ -177,8 +183,8 @@ def _check_cells():
     ):
         assert shown(value, unit) == text, value
     for cell, valid in (
-        ('Ringkasan!B4', True), ("'Laba Rugi'!$C$2:C", True), ('B4', True), ('C2:C40', True), ('B0', False), ('Ringkasan', False),
-        ('B4:', False), ('', False), ('A1!', False), ('=SUM(A1)', False),
+        ('Ringkasan!B4', True), ("'Laba Rugi'!$C$2:C", True), ('Data!C2:C40', True), ('B4', False), ('C2:C', False), ('!B4', False),
+        ('Data!B0', False), ('Ringkasan', False), ('Data!B4:', False), ('', False), ('A1!', False), ('=SUM(A1)', False),
     ):
         assert bool(_CELL.fullmatch(cell)) is valid, cell
     assert _SHEET.fullmatch(SHEET)[1] == '1AbCdEfGhIjKlMnOpQrStUvWxYz012345'
@@ -260,7 +266,7 @@ async def _check_set():
             ('gita', {'goal': True}, 'Ask for the number'), ('gita', {'better': None}, 'whether higher or lower'),
             ('gita', {'period': 'year'}, 'week or month'), ('gita', {'name': 'x' * 61}, 'shorter name'),
             ('gita', {'name': ' '}, 'Tulis dulu nama'), ('gita', {'name': 'Kurang Rp 500.000'}, 'nominal uang'),
-            ('gita', {'ends_on': '2027-01-07'}, 'last day'), ('gita', {'ends_on': 'besok'}, 'last day'),
+            ('gita', {'ends_on': '2027-01-07'}, 'last day'), ('gita', {'ends_on': 'besok'}, 'last day'), ('gita', {'ends_on': '20270107'}, 'last day'),
             ('gita', {'sheet': SHEET, 'cell': 'B4', **INVOICES}, 'either a V3 dataset'), ('gita', {'dataset': ''}, 'either a V3 dataset'),
             ('gita', {'measure': ''}, 'query_metadata'), ('gita', {'filters': [{'field': 'x', 'values': []}]}, 'query_metadata'),
             ('gita', {'filters': ['x']}, 'query_metadata'), ('gita', {'helps': 'Laba'}, 'There are: none'), ('gita', {'ask': False}, 'browser'),
@@ -269,7 +275,8 @@ async def _check_set():
             assert card is None and error in result['error'], (values, result)
         w.erp.asked.clear()
         for change, error in (
-            ({'error': 'not permitted'}, 'does not let this person'), ({'error': 'invalid arguments'}, 'query_metadata'),
+            ({'error': 'not permitted'}, 'does not let this person'), ({'error': 'invalid parameters'}, 'query_metadata'),
+            ({'error': 'unavailable'}, 'ERP could not be read now'),
             ({'tools': [{'name': 'task_list'}]}, 'does not let this person'), ({'refused': PermissionError()}, 'went wrong'),
         ):
             before = {name: getattr(w.erp, name) for name in change}
@@ -304,6 +311,18 @@ async def _check_set():
         assert 'Angkanya 0 sejauh ini minggu ini, dan 0 di minggu 28 Des.' in card['question']
         assert await w.seen_by('Kiriman') == {'dina', 'alice', 'bob', 'fitri', 'eka'}
         assert (await w.shown('alice'))['Kiriman']['partial'] is True
+        # An average of nothing is no number. Zero days would look like a target that was reached.
+        w.erp.totals, w.erp.unit = {'2027-01-01': None, '2026-12-01': '12.5'}, 'hari'
+        result, card = await w.target('dina', name='Lama kirim', goal=10)
+        assert result['saved'] and 'Belum ada angkanya di bulan Jan, dan 12,5 hari di bulan Des.' in card['question']
+        row = (await w.shown('dina'))['Lama kirim']
+        assert (row['now'], row['reached'], row['before']) == (None, None, '12,5 hari di bulan Des')
+        w.erp.totals = {'2027-01-01': None, '2026-12-01': None}
+        assert 'query_metadata' in (await w.target('dina', name='Lama sekali', goal=10))[0]['error']
+        # The day can be written in another way, and it is saved in one.
+        w.erp.totals = {}
+        assert (await w.target('dina', name='Sampai', goal=10, ends_on='20270120'))[0]['saved']
+        assert (await w.shown('dina'))['Sampai']['ends_on'] == '2027-01-20'
 
         # Someone outside the company, or after targets were switched off, sees nothing.
         from open_webui.models.config import Config
@@ -344,6 +363,28 @@ async def _check_versions():
         assert [(row.goal, row.ends_on) for row in await w.saved()] == [('1000', '2027-01-31'), ('700', '2027-02-09')]
         w.clock.set(w.clock.now + 8 * DAY)
         assert await w.shown('gita') == {}
+
+    async with Desk() as w:
+        # A target that was stopped stays stopped. The same name can run again from tomorrow.
+        w.erp.totals = {'2027-01-01': '900'}
+        assert (await w.target('gita', goal=1000))[0]['saved']
+        await w.set_role('fin', 'carol', 'owner')
+
+        async def stopped():
+            assert (await w.target('carol', 'stop'))[0] == {'saved': True}
+
+        assert 'Something changed' in (await w.target('gita', goal=800, answer=stopped))[0]['reason']
+        assert [(row.goal, row.ends_on) for row in await w.saved()] == [('1000', '2027-01-08')]
+        assert (await w.target('gita', goal=800))[0]['starts_on'] == '2027-01-09'
+        # One with an end keeps it, and the next one follows the day after.
+        assert (await w.target('gita', name='Kas', goal=5, ends_on='2027-01-20'))[0]['saved']
+        assert (await w.target('gita', name='Kas', goal=6))[0]['starts_on'] == '2027-01-21'
+        assert [(row.goal, row.ends_on) for row in await w.saved()] == [
+            ('1000', '2027-01-08'), ('5', '2027-01-20'), ('800', None), ('6', None),
+        ]
+        # Two leaders save one new name at the same moment. One of them has to look again.
+        both = [w.target(user, name='Baru', goal=1) for user in ('gita', 'carol')]
+        assert sorted(result['saved'] for result, _ in await asyncio.gather(*both)) == [False, True]
 
 
 async def _check_company():
@@ -390,6 +431,12 @@ async def _check_company():
         assert [(row.goal, row.starts_on, row.ends_on) for row in await w.saved()] == [
             ('1000', rows[0].starts_on, '2027-01-31'), ('1500', '2027-02-01', None),
         ]
+        # The card names the goal that runs now, also when an older proposal was approved after it.
+        assert (await w.target('gita', **{**laba, 'name': 'Stok', 'goal': 5}))[0]['saved']
+        w.clock.set(w.clock.now + HOUR)
+        assert (await w.target('eka', **{**laba, 'name': 'Stok', 'goal': 9}))[0]['saved'] and await w.decide('eka', 'Stok') == 200
+        result, card = await w.target('eka', **{**laba, 'name': 'Stok', 'goal': 7}, answer=NO)
+        assert 'Sekarang targetnya minimal Rp 9. Yang baru mulai 1 Feb.' in card['question']
         # Eka sets one herself, without a proposal. Leaders below a division cannot propose at all.
         assert (await w.target('eka', **{**laba, 'name': 'Kas'}))[0] == {
             'saved': True, 'waits_for_approval': False, 'starts_on': '2027-01-11',
@@ -398,6 +445,34 @@ async def _check_company():
         # Without a leader of the company nobody could approve it.
         await w.set_role('co', 'eka', 'member')
         assert 'Nobody leads the company' in (await w.target('gita', **{**laba, 'name': 'Omzet'}))[0]['error']
+
+    async with Desk() as w:
+        # A proposal that would end before it can start is refused. What runs now goes on.
+        w.erp.totals = {'2027-01-01': '500'}
+        assert (await w.target('eka', **laba))[0]['saved']
+        assert '2027-02-01 or later' in (await w.target('gita', **laba, ends_on='2027-01-31'))[0]['error']
+        assert (await w.target('gita', **{**laba, 'goal': 1500, 'ends_on': '2027-02-10'}))[0]['saved']
+        [_, waiting] = await w.saved()
+        w.clock.set(datetime(2027, 2, 11, 9, tzinfo=WIB))
+        response = await w.request('POST', f'/chats/wilo/numbers/{waiting.id}', 'eka', json={'answer': 'confirmed'})
+        assert response.status_code == 409 and 'berakhir sebelum bisa mulai' in response.json()['detail']
+        assert [(row.goal, row.ends_on, row.confirmed_by) for row in await w.saved()] == [
+            ('1000', None, 'eka'), ('1500', '2027-02-10', None),
+        ]
+        assert await w.decide('eka', 'Laba kotor', 'rejected') == 200
+        # A correction can have other capital letters. Two heads can propose the same name, and one approval counts at a time.
+        for name in ('Omzet', 'OMZET'):
+            assert (await w.target('gita', **{**laba, 'name': name}))[0]['saved']
+        assert (await w.target('fitri', **{**laba, 'name': 'Omzet', 'goal': 7}))[0]['saved']
+        assert [(row.name, row.set_by) for row in await w.saved() if not row.confirmed_by] == [('OMZET', 'gita'), ('Omzet', 'fitri')]
+        assert await asyncio.gather(w.decide('eka', 'OMZET'), w.decide('eka', 'Omzet')) == [200, 200]
+        assert sorted((row.starts_on, row.ends_on) for row in await w.saved() if row.name.casefold() == 'omzet') == [
+            ('2027-02-11', '2027-02-28'), ('2027-03-01', None),
+        ]
+        # Someone who no longer heads a division could not read it, so there is nothing to approve.
+        assert (await w.target('fitri', **{**laba, 'name': 'Kas'}))[0]['saved']
+        await w.set_role('ops', 'fitri', 'member')
+        assert await w.decide('eka', 'Kas') == 409 and await w.decide('eka', 'Kas', 'rejected') == 200
 
 
 async def _check_links():
@@ -440,6 +515,19 @@ async def _check_links():
         assert result == {'saved': True} and 'tidak lagi membantu' in card['question']
         assert (await w.target('gita', 'link'))[0] == {'saved': True}
         assert (await w.shown('eka'))['Laba kotor']['helped_by'] == []
+        assert await w.seen_by('Belum dibayar') == {'gita', 'carol', 'eka'}
+
+        # A new goal keeps the link. When the company target stops, the other heads no longer read what helped it.
+        assert (await w.target('gita', 'link', helps='Laba kotor'))[0] == {'saved': True}
+        result, card = await w.target('gita', goal=900)
+        assert result['saved'] and card['question'].endswith(
+            'Membantu target perusahaan “Laba kotor”. '
+            'Semua orang di tim Finance, pimpinan di atasnya dan semua kepala divisi melihat angkanya.'
+        )
+        w.clock.set(datetime(2027, 3, 2, 9, tzinfo=WIB))
+        assert (await w.shown('carol'))['Belum dibayar']['helps'] == 'Laba kotor' and 'Belum dibayar' in await w.shown('fitri')
+        assert (await w.target('eka', 'stop', 'Laba kotor'))[0] == {'saved': True}
+        w.clock.set(datetime(2027, 3, 3, 9, tzinfo=WIB))
         assert await w.seen_by('Belum dibayar') == {'gita', 'carol', 'eka'}
 
         # The model reads the same things in one place.
@@ -498,7 +586,7 @@ async def _check_reading():
         w.erp.refused = None
         for change, expected in (
             ({'error': 'not permitted'}, 'sudah tidak bisa membaca'), ({'unit': 'CBM'}, 'tidak berisi satu angka lagi'),
-            ({'error': 'timeout'}, 'ERP belum bisa dibaca.'),
+            ({'error': 'unavailable'}, 'ERP belum bisa dibaca.'),
         ):
             for name, value in change.items():
                 setattr(w.erp, name, value)
@@ -515,10 +603,49 @@ async def _check_reading():
         await w.set_role('fin', 'gita', 'owner')
         # It works again, and the problem is gone.
         assert await w.read(now + 4 * HOUR) and (await w.shown('carol'))['Belum dibayar']['problem'] is None
-        # While she pauses Wilo, nothing is read with her access.
+        # While she pauses Wilo, nothing is read with her access. The last number stays, however old.
         assert (await w.request('POST', '/chats/wilo/brief', 'gita', json={'enabled': False})).status_code == 200
         assert await w.read(datetime(2027, 2, 6, 9, tzinfo=WIB)) == []
-        assert (await w.shown('carol'))['Belum dibayar']['problem'] is None
+        assert (await w.shown('carol'))['Belum dibayar']['problem'] == 'Wilo Gita sedang dijeda, jadi angka ini tidak dibaca.'
+        w.clock.set(datetime(2027, 5, 11, 9, tzinfo=WIB))
+        row = (await w.shown('carol'))['Belum dibayar']
+        assert (row['now'], row['before']) == (None, 'Rp 5 di bulan Feb')
+
+    async with Desk() as w:
+        # Nobody could read it from 20 January until 10 February. January closed meanwhile, so it is read again.
+        w.erp.totals = {'2027-01-01': '500'}
+        assert (await w.target('gita', goal=1000))[0]['saved']
+        await w.read(datetime(2027, 1, 20, 9, tzinfo=WIB))
+        w.erp.totals = {'2027-01-01': '1900', '2027-02-01': '3'}
+        w.erp.down = True
+        await w.read(datetime(2027, 2, 9, 9, tzinfo=WIB))
+        w.erp.down = False
+        assert await w.read(datetime(2027, 2, 10, 9, tzinfo=WIB)) == [
+            ('gita', ('2027-02-01', '2027-02-28')), ('gita', ('2027-01-01', '2027-01-31')),
+        ]
+        assert (await w.shown('gita'))['Belum dibayar']['before'] == 'Rp 1.900 di bulan Jan'
+        assert await w.read(datetime(2027, 2, 10, 13, tzinfo=WIB)) == [('gita', ('2027-02-01', '2027-02-28'))]
+        # Her access is gone. Setting it again repairs it today, and not next month.
+        await w.set_role('fin', 'gita', 'member')
+        await w.set_role('fin', 'carol', 'owner')
+        await w.read(datetime(2027, 2, 11, 9, tzinfo=WIB))
+        assert 'perlu menetapkan lagi' in (await w.shown('carol'))['Belum dibayar']['problem']
+        assert (await w.target('carol', goal=1000))[0]['starts_on'] == '2027-02-11'
+        row = (await w.shown('carol'))['Belum dibayar']
+        assert (row['problem'], row['now']) == (None, 'Rp 3 sejauh ini di bulan Feb')
+        assert [(row.set_by, row.ends_on) for row in await w.saved()] == [('gita', '2027-02-10'), ('carol', None)]
+        # Someone who loses the team while others are being read is not read any more.
+        assert (await w.target('carol', name='Lain', goal=1))[0]['saved']
+        real, asked = w.numbers._read_number, []
+
+        async def slow(_request, user, *args, **kwargs):
+            asked.append(user.id)
+            await w.set_role('fin', 'carol', 'member')
+            return await real(_request, user, *args, **kwargs)
+
+        with patch.object(w.numbers, '_read_number', slow):
+            await w.read(datetime(2027, 2, 12, 9, tzinfo=WIB))
+        assert asked == ['carol']
 
     async with Desk() as w:
         # A goal with an end counts until that day, and gets V3's corrections for one more week.
@@ -574,11 +701,25 @@ async def _check_sheet():
         seen = await after(0, [['0,315']])
         assert seen['Biaya makanan'] == ('31,5% sekarang', 'Selnya tidak berisi satu angka lagi.')
         assert (await after(1, [['33%']]))['Biaya makanan'] == ('33% sekarang', None)
+        # A new goal for February is saved now. Until then January goes on, also for the new one.
+        assert (await w.target('gita', name='Biaya makanan', **{**sheet, 'goal': 30}))[0]['starts_on'] == '2027-02-01'
+        w.cells = [['35%']]
+        await w.read(datetime(2027, 1, 30, 9, tzinfo=WIB))
         # In February the sheet has a new row. January keeps its last number.
-        w.cells = [['33%'], ['29%']]
+        w.cells = [['35%'], ['29%']]
         await w.read(datetime(2027, 2, 1, 9, tzinfo=WIB))
         row = (await w.shown('gita'))['Biaya makanan']
-        assert (row['now'], row['before'], row['reached']) == ('29% sekarang', '33% terakhir dibaca', True)
+        assert (row['now'], row['before'], row['goal']) == ('29% sekarang', '35% terakhir dibaca', 'maksimal 30%')
+        # The same amount in a shorter form would look a million times better than it is.
+        w.cells = [['Rp 1.250.000.000 total'.removesuffix(' total')]]
+        assert (await w.target('gita', name='Hutang', **{**sheet, 'goal': 1_000_000_000}))[0]['saved']
+        for hour, cell in enumerate(('Rp 1,25 abc', '1,25 unit', 'Rp 1,25 mlr')):
+            w.cells = [[cell]]
+            await w.read(datetime(2027, 2, 2, 9 + hour, tzinfo=WIB))
+            row = (await w.shown('gita'))['Hutang']
+            assert (row['now'], row['reached'], row['problem']) == (
+                'Rp 1.250.000.000 sekarang', False, 'Selnya tidak berisi satu angka lagi.'
+            ), cell
 
 
 async def _check_week():
@@ -623,6 +764,33 @@ async def _check_week():
         ), text
         assert (await week('dina'))[0].startswith('Minggu lalu di tim kamu:\n\n- Import Ops, Kiriman: 7')
         assert await week('alice') == (None, []) and await week('carol') == (None, [])
+
+        # January ended on a Sunday, so that Monday judges it. February ends on a Sunday too, and March on a Wednesday.
+        w.erp.unit = 'IDR'
+        for first, value in (('2027-02-01', '800'), ('2027-03-01', '600'), ('2027-04-01', '1')):
+            w.erp.totals[first] = value
+        for at, missed in (
+            (datetime(2027, 2, 1), 'Rp 500'), (datetime(2027, 2, 8), None), (datetime(2027, 3, 1), 'Rp 800'),
+            (datetime(2027, 3, 29), None), (datetime(2027, 4, 5), 'Rp 600'), (datetime(2027, 4, 12), None),
+        ):
+            if at.day == 5:  # Set on 2 April, so nobody promised anything for March.
+                w.clock.set(at.replace(day=2, hour=9, tzinfo=WIB))
+                assert (await w.target('eka', name='Kas', goal=1000, better='higher'))[0]['saved']
+            await w.read(at.replace(hour=7, tzinfo=WIB))
+            w.clock.set(at.replace(hour=7, minute=30, tzinfo=WIB))
+            # The names of what helps it can have digits too.
+            text, calls = await week('eka', 'Laba kotor belum tercapai. Bicarakan Belum dibayar 90.')
+            facts = json.loads(calls[0].args[1]['messages'][1]['content']) if calls else {'missed_numbers': []}
+            found = {row['target']: row for row in facts['missed_numbers']}
+            assert found.get('Laba *kotor*', {}).get('number') == missed and 'Kas' not in found, at
+            if missed:
+                assert text.endswith('Catatan Wilo: Laba kotor belum tercapai. Bicarakan Belum dibayar 90.'), text
+                # Fitri reads that name only as something that helps the company.
+                text, [call] = await week('fitri', 'Tanyakan Belum dibayar 90 ke Finance.')
+                facts = json.loads(call.args[1]['messages'][1]['content'])
+                assert [row['target'] for row in facts['missed_numbers'] if row['team'] != 'Import Ops'] == ['Laba *kotor*']
+                assert facts['missed_numbers'][0]['helped_by'][0]['target'] == 'Belum dibayar 90'
+                assert text.endswith('Catatan Wilo: Tanyakan Belum dibayar 90 ke Finance.'), text
 
 
 async def _check_tool():
