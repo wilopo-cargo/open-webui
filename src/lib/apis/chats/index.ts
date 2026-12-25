@@ -153,7 +153,7 @@ export type WiloSource = {
 	rows: WiloWork[];
 };
 // What a browser needs for notifications, and the ones of this person that have them.
-export type WiloAction = { id: string; title: string; status: 'done' | 'refused' | 'unknown'; at: number };
+export type WiloApproved = { id: string; title: string; status: 'done' | 'refused' | 'unknown'; at: number };
 export type WiloPush = { key: string; devices: string[]; chat: string };
 type WiloExclusion = { excluded_by: string | null; why: string | null };
 export type WiloCase = WiloExclusion & {
@@ -256,7 +256,7 @@ export type WiloActivity = {
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
 	tips?: WiloTips | null; // The same.
 	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
-	actions?: WiloAction[]; // Comes with the teams. What they approved in V3 lately.
+	actions?: WiloApproved[]; // Comes with the teams. What they approved in V3 lately.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;

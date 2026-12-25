@@ -250,6 +250,7 @@ async def _check():
     def authenticated(request: Request):
         if (user := optional_user(request)) is None:
             raise HTTPException(401)
+        request.state.auth_type, request.state.claims = 'jwt', {}
         return user
 
     app.dependency_overrides[get_current_user] = authenticated

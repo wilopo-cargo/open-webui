@@ -13,6 +13,7 @@ export type OutputItem = {
 	id?: string;
 	call_id?: string;
 	name?: string;
+	title?: string; // What an approval will do, written by the server.
 	display_label?: string;
 	display_labels?: { running?: string; completed?: string };
 	status?: string;
