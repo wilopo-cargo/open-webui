@@ -395,7 +395,7 @@ async def teams_view(user_id: str) -> list[dict]:
                 {
                     'id': id,
                     'name': names[id],
-                    'checked_at': employees[id].checked_at if id in employees else None,
+                    'checked_at': employees[id].checked_at if id in employees and employees[id].started_at else None,
                     'open': sum(item.status == 'open' for item in items[id]),
                     'score': tally(cases[id], *span[1:]) if span else None,
                 }

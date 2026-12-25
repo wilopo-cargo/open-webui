@@ -59,7 +59,7 @@ type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[] };
 export type WiloSourceReport = WiloSourceSetting & {
 	source: string;
 	title: string;
-	found: number; // In the last 30 days, like the counts below.
+	seen: number; // What people were told about or marked in the last 30 days, like the counts below.
 	right: number;
 	wrong: number;
 	reasons: string[];

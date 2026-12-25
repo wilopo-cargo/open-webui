@@ -12,12 +12,8 @@ self.addEventListener('push', (event) => {
 	);
 });
 
+// A new tab each time. A worker cannot see which chat an open one shows, only the address it was opened with.
 self.addEventListener('notificationclick', (event) => {
 	event.notification.close();
-	event.waitUntil(
-		self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
-			const open = windows.find((client) => new URL(client.url).pathname === chat);
-			return open ? open.focus() : self.clients.openWindow(chat);
-		})
-	);
+	event.waitUntil(self.clients.openWindow(chat));
 });

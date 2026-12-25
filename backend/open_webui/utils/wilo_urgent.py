@@ -15,7 +15,7 @@ import aiohttp
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, exists, or_, select
 
 from open_webui.env import WEBUI_SECRET_KEY
 from open_webui.internal.db import get_async_db
@@ -25,18 +25,20 @@ from open_webui.models.wilo import WiloDevice, WiloItem
 from open_webui.runs import has_active_runs
 from open_webui.utils.session_pool import cleanup_response, get_session
 from open_webui.utils.wilo import WIB, _owner_model, idle_wilo_leaf, reload_wilo_chat
-from open_webui.utils.wilo_sources import mark_told, source_modes, urgent_lines, urgent_sources
+from open_webui.utils.wilo_sources import mark_told, source_modes, urgent_items, urgent_lines, urgent_sources
 from open_webui.utils.wilo_targets import HOLIDAYS_KEY
 from open_webui.utils.wilo_work import requests_view
 
 log = logging.getLogger(__name__)
 
 HOURS = range(8, 17)
-_A_DAY = 3  # The rest waits for the next brief.
+_GAP = 3 * 3600  # So at most three a day, and someone who starts to wait in the afternoon is not left for tomorrow.
 _DEVICES = 10
 _KEEP_SECONDS = 4 * 3600  # How long a push service waits for a device that is off.
 _PUSH_HOSTS = re.compile(
-    r'fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com'
+    # Chrome also uses jmt17: https://chromium.googlesource.com/chromium/src/+/main/components/push_messaging
+    r'fcm\.googleapis\.com|jmt17\.google\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com'
+    r'|[a-z0-9-]+\.notify\.windows\.com'
 )
 _P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 _posting = asyncio.Lock()
@@ -64,45 +66,61 @@ async def post_urgent(app) -> None:
 
 
 async def _waiting(now: int) -> list[str]:
-    """People who did not pause Wilo and have something urgent that it did not mention yet."""
+    """People who have something urgent that Wilo did not mention yet, and whose chat can have a message now."""
     if not (names := [name for name, mode in (await urgent_sources()).items() if mode == 'on']):
         return []
     async with get_async_db() as db:
-        return list(await db.scalars(
-            select(WiloItem.user_id).distinct()
-            .join(Chat, Chat.user_id == WiloItem.user_id)
-            .where(
-                Chat.wilo_next_brief_at > 0, WiloItem.status == 'open', WiloItem.told_at.is_(None),
-                WiloItem.first_seen_at <= now, or_(*(WiloItem.source_key.startswith(f'{name}:') for name in names)),
-            )
-        ))
+        chats = await db.execute(
+            select(Chat.user_id, Chat.wilo_next_brief_at, Chat.meta)
+            .where(Chat.wilo_next_brief_at > 0, exists().where(WiloItem.user_id == Chat.user_id, *urgent_items(names, now)))
+        )
+        return [user_id for user_id, *chat in chats if _may_post(*chat, now)]
+
+
+def _may_post(next_brief_at: int | None, meta: dict, now: float) -> bool:
+    """Not while Wilo is paused, nor while it writes the brief, which will hold this too. And not too often."""
+    last = meta.get('wilo_activity', {}).get('urgent_at', 0)
+    return (next_brief_at or 0) > 0 and 'wilo_claim_id' not in meta and now >= last + _GAP
 
 
 async def _post(request, user_id: str) -> None:
+    from open_webui.models.notifications import emit_changes, insert_notifications
+
+    chat_id = _wilo_chat_id(user_id)
+    if await has_active_runs(request.app.state.redis, chat_id):
+        return
+    async with get_async_db() as db:
+        if await idle_wilo_leaf(db, await db.get(Chat, chat_id)) is False:
+            return  # They are in the middle of something. Asking for their model and sign-in costs much more.
     user, model = await _owner_model(request, user_id)
     view = await requests_view(user, model) if model else None
     if not view or not view['listed']:
         return  # A recent check with their current sign-in has to say that they may read this.
-    chat_id, modes = _wilo_chat_id(user_id), await source_modes(user_id)
-    if await has_active_runs(request.app.state.redis, chat_id):
-        return
+    modes = await source_modes(user_id)
     async with Chats._chat_transaction(chat_id) as (db, chat):
         now = datetime.now(WIB)
-        # Someone may have paused Wilo, or their brief is being written right now and will hold this too.
-        if not is_owner_wilo_chat(chat, user_id) or (chat.wilo_next_brief_at or 0) <= 0 or 'wilo_claim_id' in chat.meta:
-            return
-        activity, today = chat.meta.get('wilo_activity', {}), now.date().isoformat()
-        posted = activity.get('urgent', {})
-        count = posted['count'] if posted.get('day') == today else 0
-        if count >= _A_DAY or (leaf := await idle_wilo_leaf(db, chat)) is False:
+        if (
+            now.hour not in HOURS or not is_owner_wilo_chat(chat, user_id)
+            or not _may_post(chat.wilo_next_brief_at, chat.meta, now.timestamp())
+            or (leaf := await idle_wilo_leaf(db, chat)) is False
+        ):
             return
         telling = {}
         if not (content := await urgent_lines(db, user_id, modes, now, telling)):
             return
         message_id = await Chats.append_wilo_message(db, chat, leaf, content, int(now.timestamp()))
         await mark_told(db, user_id, telling)
-        chat.meta = {**chat.meta, 'wilo_activity': {**activity, 'urgent': {'day': today, 'count': count + 1}}}
+        chat.meta = {
+            **chat.meta, 'wilo_activity': {**chat.meta.get('wilo_activity', {}), 'urgent_at': int(now.timestamp())}
+        }
+        # Also in the inbox, for whoever works in another chat or has no notifications in the browser.
+        told = await insert_notifications(
+            recipients={user_id: 'chat.mentioned'}, event_key=f'wilo.urgent:{message_id}', resource_type='chat',
+            resource_id=chat_id, object_type='chat_message', object_id=f'{chat_id}-{message_id}',
+            data={'model_name': model.get('name') or 'Wilo'}, db=db,
+        )
     await reload_wilo_chat(user_id, chat_id, message_id)
+    await emit_changes(told)
     await push(user_id)
 
 

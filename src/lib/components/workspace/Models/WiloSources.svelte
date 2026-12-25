@@ -10,12 +10,20 @@
 	const i18n: Writable<i18nType> = getContext('i18n');
 
 	let config: WiloSourcesConfig | null = null;
+	let saved: Record<string, string> = {};
 	let status: 'busy' | 'ready' | 'load-error' | 'save-error' | 'saved' = 'busy';
+
+	const settings = (from: WiloSourcesConfig) =>
+		from.sources.map(({ source, mode, testers }) => [source, { mode, testers }] as const);
+	const show = (latest: WiloSourcesConfig) => {
+		config = latest;
+		saved = Object.fromEntries(settings(latest).map(([source, setting]) => [source, JSON.stringify(setting)]));
+	};
 
 	const load = async () => {
 		status = 'busy';
 		try {
-			config = await getWiloSources(localStorage.token);
+			show(await getWiloSources(localStorage.token));
 			status = 'ready';
 		} catch {
 			status = 'load-error';
@@ -26,10 +34,9 @@
 		if (!config) return;
 		status = 'busy';
 		try {
-			config = await setWiloSources(
-				localStorage.token,
-				Object.fromEntries(config.sources.map(({ source, mode, testers }) => [source, { mode, testers }]))
-			);
+			// Only what changed here. Another admin may have switched a source off meanwhile.
+			const changed = settings(config).filter(([source, setting]) => JSON.stringify(setting) !== saved[source]);
+			show(await setWiloSources(localStorage.token, Object.fromEntries(changed)));
 			status = 'saved';
 		} catch {
 			status = 'save-error';
@@ -72,8 +79,8 @@
 						<option value="on">{$i18n.t('On')}</option>
 					</SettingsSelect>
 					<p id={`${formId}-${source.source}-counts`} class="text-xs text-base-600 dark:text-base-400">
-						{$i18n.t('Last 30 days: {{found}} found, {{right}} marked right, {{wrong}} marked wrong', source)}{source.found
-							? ` (${Math.round((100 * source.wrong) / source.found)}%)`
+						{$i18n.t('Last 30 days: {{seen}} mentioned or marked, {{right}} right, {{wrong}} wrong', source)}{source.seen
+							? ` (${Math.round((100 * source.wrong) / source.seen)}%)`
 							: ''}
 					</p>
 					{#if source.reasons.length}
@@ -82,9 +89,11 @@
 						</ul>
 					{/if}
 					{#if source.mode === 'shadow'}
-						<details class="text-xs text-base-600 dark:text-base-400" open={!source.testers.length}>
+						<details class="text-xs text-base-600 dark:text-base-400" open>
 							<summary class="cursor-pointer">
-								{$i18n.t('Testers ({{count}})', { count: source.testers.length })}
+								{$i18n.t('Testers ({{count}})', {
+									count: config.people.filter(({ id }) => source.testers.includes(id)).length
+								})}
 							</summary>
 							<div class="mt-1 max-h-40 space-y-1 overflow-y-auto px-2">
 								{#each config.people as person (person.id)}
