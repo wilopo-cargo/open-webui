@@ -4586,8 +4586,9 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
 
         rules = {'now': 'a rule' if action == 'rule' else None, 'used': []}
 
-        async def act(user_id, client, target, arguments, rule):
+        async def act(user_id, client, target, arguments, call, rule):
             assert (user_id, target[:3]) == (user.id, (server_id, edit_name, connection['url']))
+            assert call == 'approval-message:call-update'
             rules['used'].append(rule)
             return await client.call_tool(edit_name, arguments)
 

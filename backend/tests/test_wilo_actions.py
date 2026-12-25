@@ -28,6 +28,7 @@ class Desk(World):
         from open_webui.utils import wilo_actions
 
         self.actions, self.answer, self.sent, self.proofs = wilo_actions, [{'type': 'text', 'text': 'Tersimpan'}], [], []
+        self.calls = 0
 
         async def send(client, audience, tool, arguments, approval_id, rule=None):
             assert (client, audience) == ('client', 'https://erp.test/mcp')
@@ -49,8 +50,10 @@ class Desk(World):
         async with self.db() as db:
             return {row.id: row for row in await db.scalars(select(WiloAction))}
 
-    async def act(self, tool='task_close', arguments=CLOSE, user='alice', rule=None):
-        return await self.actions.run_action(user, 'client', ('erp', tool, 'https://erp.test/mcp', None), arguments, rule)
+    async def act(self, tool='task_close', arguments=CLOSE, user='alice', rule=None, call=None):
+        self.calls += 1
+        target = ('erp', tool, 'https://erp.test/mcp', None)
+        return await self.actions.run_action(user, 'client', target, arguments, call or f'message:{self.calls}', rule)
 
     async def set_rule(self, tool='task_close', daily_max=2, days=30, user='alice', auth='jwt'):
         body = {'tool': tool, 'daily_max': daily_max, 'days': days}
@@ -134,13 +137,23 @@ async def _check_actions():
         with patch.object(w.work, '_check_by', AsyncMock(side_effect=ValueError)):
             assert await w.act('task_create', {'name': 'Tagih', 'notes': 'x', 'assignee': 'Sari', 'assignee_id': '3'}) == w.answer
 
+        # An old tab wrote the chat back, so the card of something that already ran was there again.
+        await w.act(call='message:call')
+        rows, sent = await w.rows(), len(w.sent)
+        try:
+            await w.act(call='message:call')
+            raise AssertionError('It ran twice')
+        except ERPWriteRefused as heard:
+            assert 'already' in str(heard)
+        assert len(w.sent) == sent and (await w.rows()).keys() == rows.keys()
+
         # The newest ten of the last two weeks.
         for number in range(12):
             w.clock.set(w.clock.now + HOUR / 60)
             await w.act(arguments={**CLOSE, 'task': f'Nomor {number}'})
         assert [title for title, _ in await w.listed()] == [f'Tutup tugas Nomor {number}' for number in range(11, 1, -1)]
         w.clock.set(START + 15 * DAY)
-        assert await w.listed() == [] and len(await w.rows()) == 16
+        assert await w.listed() == [] and len(await w.rows()) == 17
 
         # They go after 120 days, and with the account.
         await w.act()
@@ -200,7 +213,9 @@ async def _check_rules():
         for said, name, named in (
             ('Tutup tugas REVISI yang tadi', 'Revisi  marking', True), ('tutup tugas yang tadi', 'Revisi marking', False),
             ('tugas saya apa saja?', 'Kirim ulang tugas dokumen', False), (None, 'Revisi marking', False),
-            ('tutup yang 102', 'Ubah marking 102/WC-CONTOH ke 103/WC-CONTOH karena pelanggan pindah gudang', True),
+            ('tutup (102/wc-contoh).', 'Ubah marking 102/WC-CONTOH ke 103/WC-CONTOH karena pelanggan pindah gudang', True),
+            # Part of a code can belong to another one.
+            ('tutup yang 102', 'Ubah marking 102/WC-CONTOH', False), ('tutup ABC-104-SEA', 'Klaim XYZ-104-AIR', False),
             ('tutup ubah marking karena pelanggan pindah gudang', 'Ubah marking 102/WC-CONTOH', False),
             ('ada 2 tugas?', 'Klaim 2 pcs', False), ('tutup', '', False), ('oke', 'A1', False),
         ):

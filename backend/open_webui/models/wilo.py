@@ -148,6 +148,7 @@ class WiloAction(Base):
     """Something that a chat did in V3, after this person approved exactly these values."""
 
     __tablename__ = 'wilo_action'
+    __table_args__ = (Index('wilo_action_call', 'call', unique=True),)
 
     id = Column(Text, primary_key=True)  # The approval's ID. ERP accepts it once.
     user_id = Column(Text, nullable=False, index=True)
@@ -156,6 +157,7 @@ class WiloAction(Base):
     status = Column(Text, nullable=False)  # unknown until ERP answers, then done or refused.
     at = Column(BigInteger, nullable=False)
     rule_id = Column(Text, nullable=True)  # Set when a rule allowed it, so nobody was asked.
+    call = Column(Text, nullable=True)  # Message and call it came from. A chat can be written back, this cannot.
 
 
 class WiloRule(Base):

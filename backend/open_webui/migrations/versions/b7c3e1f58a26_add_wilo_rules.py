@@ -24,8 +24,12 @@ def upgrade():
         sa.UniqueConstraint('user_id', 'tool', name='wilo_rule_user_tool'),
     )
     op.add_column('wilo_action', sa.Column('rule_id', sa.Text(), nullable=True))
+    op.add_column('wilo_action', sa.Column('call', sa.Text(), nullable=True))
+    op.create_index('wilo_action_call', 'wilo_action', ['call'], unique=True)
 
 
 def downgrade():
+    op.drop_index('wilo_action_call', table_name='wilo_action')
+    op.drop_column('wilo_action', 'call')
     op.drop_column('wilo_action', 'rule_id')
     op.drop_table('wilo_rule')

@@ -3893,7 +3893,9 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         started = time.perf_counter()
         try:
             if erp_write:
-                result = await run_action(metadata['user_id'], tool['client'], approval_target, params, rule)
+                message_id = metadata.get('message_id') or metadata.get('assistant_message_id')
+                call = f'{message_id}:{tool_call.get("call_id")}'
+                result = await run_action(metadata['user_id'], tool['client'], approval_target, params, call, rule)
             else:
                 function = await get_updated_tool_function(
                     function=tool['callable'],

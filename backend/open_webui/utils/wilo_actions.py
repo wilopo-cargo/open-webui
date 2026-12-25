@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chats import _wilo_chat_id
@@ -26,6 +27,7 @@ RULES_KEY = 'wilo.rules'
 RuleTool = Literal['task_close', 'lead_followup_log']
 RULE_TITLES: dict[RuleTool, str] = {'task_close': 'Tutup tugas', 'lead_followup_log': 'Catat follow-up lead'}
 _RULE_NAMES: dict[str, str] = {'task_close': 'task', 'lead_followup_log': 'lead'}  # The value that names the record.
+_WORD = re.compile(r'\w(?:[\w/.-]*\w)?')  # A code such as 102/WC-A stays in one piece.
 _ENOUGH = 3  # Approvals before someone can skip the question.
 _BRIEF_LINES = 5
 _OUTCOMES = {'done': 'selesai', 'refused': 'ditolak V3', 'unknown': 'belum pasti, cek di V3'}
@@ -51,18 +53,24 @@ def action_title(tool: str, arguments: dict) -> str:
 
 
 async def run_action(
-    user_id: str, client, target: tuple, arguments: dict, rule: WiloRule | None = None
+    user_id: str, client, target: tuple, arguments: dict, call: str, rule: WiloRule | None = None
 ) -> list[dict]:
-    """Do in ERP what this person approved, just now or with a rule. When its answer gets lost, it stays unknown."""
+    """Do in ERP what this person approved, just now or with a rule. When its answer gets lost, it stays unknown.
+
+    Each call runs once. A tab that was left open can write an old state of the chat back, and show its card again.
+    """
     _, tool, audience, _ = target
     action = WiloAction(
         id=str(uuid4()), user_id=user_id, tool=tool, arguments=arguments, status='unknown', at=int(time()),
-        rule_id=rule and rule.id,
+        rule_id=rule and rule.id, call=call,
     )
     proof = rule and {'id': rule.id, 'daily_max': str(rule.daily_max), 'until': rule.until}
     async with get_async_db() as db:
         db.add(action)
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:
+            raise ERPWriteRefused('This was already answered once. What became of it is in Aktivitas.') from None
     try:
         result = await call_approved_write(client, audience, tool, arguments, action.id, proof)
     except ERPWriteRefused:
@@ -117,8 +125,8 @@ async def _used(db, rule: WiloRule) -> int:
 
 
 def _names_it(said: str, name: str) -> bool:
-    """Whether someone's own words name this record: with a code from its name, or else with half of its words."""
-    said, words = (set(re.findall(r'\w{3,}', text.casefold())) for text in (said, name))
+    """Whether someone's own words name this record: with a whole code from its name, or else with half of its words."""
+    said, words = ({word for word in _WORD.findall(text.casefold()) if len(word) > 2} for text in (said, name))
     codes = {word for word in words if any(map(str.isdigit, word))}
     return bool(said & codes) if codes else 0 < len(words) <= 2 * len(said & words)
 
