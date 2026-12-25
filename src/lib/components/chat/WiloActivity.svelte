@@ -121,6 +121,7 @@
 	let poll: ReturnType<typeof setInterval> | undefined;
 
 	$: listed = !!activity?.requests?.listed;
+	$: unread = listed && activity?.requests?.since === null; // V3 shows them no requests, only other work.
 	$: openItems = activity?.items.filter((item) => !item.done) ?? [];
 	$: doneItems = activity?.items.filter((item) => item.done) ?? [];
 	$: blockers = activity?.blockers ?? null;
@@ -218,7 +219,7 @@
 
 	async function refocus() {
 		await tick();
-		(opener?.isConnected ? opener : title)?.focus();
+		(opener?.isConnected ? opener : title)?.focus({ preventScroll: true });
 	}
 
 	// The lists scroll. People have to see who will read it before they send it, and why it was refused.
@@ -309,6 +310,12 @@
 	}
 	const judge = (item: WiloWork, verdict: 'right' | 'wrong') =>
 		send(item.id, () => judgeWiloWork(token, item.id, verdict, words));
+	// Benar disappears after this tap, and Salah next to it stays.
+	const agree = (item: WiloWork, button: HTMLElement) => {
+		opener = button.nextElementSibling as HTMLElement;
+		opener.focus();
+		void judge(item, 'right');
+	};
 	const decide = (row: WiloNumber, answer: 'confirmed' | 'rejected') =>
 		send('', () => answerWiloProposal(token, row.id, answer));
 	const exclude = (item: WiloCase, why: string | null) =>
@@ -377,7 +384,7 @@
 			{#if activity.requests}
 				<div class="space-y-2" data-testid="wilo-requests">
 					<h3 class="font-medium">
-						Permintaan di V3{listed ? ` (${activity.requests.open.length})` : ''}
+						Permintaan di V3{listed && !unread ? ` (${activity.requests.open.length})` : ''}
 					</h3>
 					<p class="text-xs leading-relaxed text-base-600 dark:text-base-300">
 						{#if !activity.requests.signed_in}
@@ -387,20 +394,23 @@
 						{:else if !listed}
 							Daftar ini terisi setelah pengecekan berikutnya, Senin–Sabtu pukul 07.00–18.00 WIB. Kalau besok masih kosong, hubungi IT.
 						{:else}
-							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}. Selesai minggu ini: {activity.requests.done_this_week}.
-							{#if activity.requests.since !== null}
-								Wilo hanya membaca permintaanmu sendiri sejak {day.format(activity.requests.since * 1000)}. Yang lebih lama hanya ada di V3.
+							V3 terakhir dicek {@render time(activity.requests.checked_at, '')}.
+							{#if activity.requests.since === null}
+								Akun V3 kamu tidak punya akses ke daftar permintaan, jadi Wilo tidak bisa menampilkannya.
+							{:else}
+								Selesai minggu ini: {activity.requests.done_this_week}. Wilo hanya membaca permintaanmu sendiri sejak
+								{day.format(activity.requests.since * 1000)}. Yang lebih lama hanya ada di V3.
 							{/if}
 						{/if}
 					</p>
-					{#if activity.requests.target}{@render score(activity.requests.target)}{/if}
+					{#if activity.requests.target && !unread}{@render score(activity.requests.target)}{/if}
 					{#if activity.requests.open.length}
 						<ul class="max-h-72 space-y-1 overflow-y-auto">
 							{#each activity.requests.open as item (item.id)}
 								{@render request(item, item.person ? `Dari ${item.person}, masuk` : 'Masuk', item.since, true)}
 							{/each}
 						</ul>
-					{:else if listed}
+					{:else if listed && !unread}
 						<p class="text-xs text-base-600 dark:text-base-300">Tidak ada yang belum selesai.</p>
 					{/if}
 					{#if activity.requests.cases.length}
@@ -856,7 +866,7 @@
 		</div>
 		<div class="flex flex-wrap items-center">
 			{#if testing && item.verdict !== 'right'}
-				{@render smallButton(`wilo-work-${item.id}`, 'Benar', () => judge(item, 'right'))}
+				{@render smallButton(`wilo-work-${item.id}`, 'Benar', (event) => agree(item, event.currentTarget))}
 			{/if}
 			{@render smallButton(`wilo-work-${item.id}`, 'Salah', (event) => write(item.id, event.currentTarget))}
 			<a

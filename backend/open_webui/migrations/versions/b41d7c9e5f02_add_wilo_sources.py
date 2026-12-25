@@ -12,7 +12,7 @@ down_revision = 'c6e19f4b2a83'
 branch_labels = None
 depends_on = None
 
-COLUMNS = (('told_at', sa.BigInteger), ('verdict', sa.Text), ('verdict_why', sa.Text))
+COLUMNS = (('told_at', sa.BigInteger), ('verdict', sa.Text), ('verdict_why', sa.Text), ('verdict_at', sa.BigInteger))
 
 
 def upgrade():
