@@ -17,6 +17,7 @@
 	let blockers = false;
 	let tips = false;
 	let questions = false;
+	let rules = false;
 	let uncounted: string[] = [];
 	let status: 'busy' | 'ready' | 'load-error' | 'date-error' | 'save-error' | 'saved' = 'busy';
 
@@ -26,6 +27,7 @@
 		blockers = saved.blockers;
 		tips = saved.tips;
 		questions = saved.questions;
+		rules = saved.rules;
 		uncounted = saved.uncounted;
 	};
 
@@ -45,7 +47,7 @@
 		status = 'busy';
 		try {
 			const days = holidays.split(/\s+/).filter(Boolean);
-			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips, questions }));
+			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips, questions, rules }));
 			status = 'saved';
 		} catch (error) {
 			status = error instanceof Error && error.cause === 422 ? 'date-error' : 'save-error';
@@ -166,6 +168,24 @@
 			id={`${formId}-wilo-questions`}
 			aria-describedby={`${formId}-wilo-questions-description`}
 			bind:value={questions}
+			disabled={status === 'busy'}
+			on:change={() => (status = 'ready')}
+		>
+			<option value={false}>{$i18n.t('Off')}</option>
+			<option value={true}>{$i18n.t('On')}</option>
+		</SettingsSelect>
+		<label for={`${formId}-wilo-rules`} class="block text-xs font-medium text-base-900 dark:text-base-100">
+			{$i18n.t('Actions without asking')}
+		</label>
+		<p id={`${formId}-wilo-rules-description`} class="text-xs text-base-600 dark:text-base-400">
+			{$i18n.t(
+				"After someone approved the same kind of change in V3 at least three times, they can let Wilo do it without asking: closing a task, or logging a lead follow-up. It works only in their own chat with Wilo, at most 20 times a day and for at most 90 days. Their next brief says what Wilo did. Switching this off stops it for everyone at once."
+			)}
+		</p>
+		<SettingsSelect
+			id={`${formId}-wilo-rules`}
+			aria-describedby={`${formId}-wilo-rules-description`}
+			bind:value={rules}
 			disabled={status === 'busy'}
 			on:change={() => (status = 'ready')}
 		>

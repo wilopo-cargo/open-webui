@@ -815,7 +815,8 @@ async def create_session_response(
 
 
 def is_human_session(request: Request) -> bool:
-    return request.state.auth_type == 'jwt' and request.state.claims.get('typ', 'session') == 'session'
+    claims = getattr(request.state, 'claims', None) or {}
+    return getattr(request.state, 'auth_type', None) == 'jwt' and claims.get('typ', 'session') == 'session'
 
 
 async def get_human_user(request: Request, user=Depends(get_current_user)):

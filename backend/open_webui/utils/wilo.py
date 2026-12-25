@@ -613,7 +613,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         except Exception:
             log.warning('Wilo request list failed')
             # None of it was posted, so the next brief has it.
-            activity |= {key: previous.get(key) for key in ('week', 'targets_at', 'requests_at', 'tips_at')}
+            activity |= {key: previous.get(key) for key in ('week', 'targets_at', 'requests_at', 'tips_at', 'actions_at')}
             activity.pop('telling', None)
         if defer:
             return

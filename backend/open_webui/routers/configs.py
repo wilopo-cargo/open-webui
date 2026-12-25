@@ -61,6 +61,7 @@ from open_webui.utils.wilo_summary import (
     DEFAULT_BRIEF_GUIDANCE,
     get_brief_guidance,
 )
+from open_webui.utils.wilo_actions import RULES_KEY
 from open_webui.utils.wilo_ask import QUESTIONS_KEY
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY
 from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
@@ -294,6 +295,7 @@ class WiloTargetsForm(BaseModel):
     blockers: bool = False  # Whether people can share a blocker with their leader.
     tips: bool = False  # Whether people can share tips with their division, and Wilo reads quiet chats for them.
     questions: bool = False  # Whether people can ask a colleague something through Wilo.
+    rules: bool = False  # Whether people can let Wilo do some actions in V3 without asking. Off stops all of them.
 
 
 class WiloTargetsResponse(WiloTargetsForm):
@@ -302,11 +304,11 @@ class WiloTargetsResponse(WiloTargetsForm):
 
 @router.get('/wilo/targets', response_model=WiloTargetsResponse)
 async def get_wilo_targets(user=Depends(get_admin_user)):
-    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY)
+    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY)
     return WiloTargetsResponse(
         team_id=config.get(COMPANY_KEY) or '', holidays=config.get(HOLIDAYS_KEY) or [],
         blockers=bool(config.get(BLOCKERS_KEY)), tips=bool(config.get(TIPS_KEY)),
-        questions=bool(config.get(QUESTIONS_KEY)), uncounted=await uncounted_people(),
+        questions=bool(config.get(QUESTIONS_KEY)), rules=bool(config.get(RULES_KEY)), uncounted=await uncounted_people(),
     )
 
 
@@ -319,7 +321,7 @@ async def set_wilo_targets(request: Request, form_data: WiloTargetsForm, user=De
     holidays = sorted({day.isoformat() for day in form_data.holidays})
     values = {
         COMPANY_KEY: form_data.team_id, HOLIDAYS_KEY: holidays, BLOCKERS_KEY: form_data.blockers, TIPS_KEY: form_data.tips,
-        QUESTIONS_KEY: form_data.questions,
+        QUESTIONS_KEY: form_data.questions, RULES_KEY: form_data.rules,
     }
     await Config.upsert(values)
     await publish_event(

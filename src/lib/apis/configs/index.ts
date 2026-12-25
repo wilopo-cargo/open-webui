@@ -45,6 +45,7 @@ export type WiloTargetsConfig = {
 	blockers: boolean;
 	tips: boolean;
 	questions: boolean;
+	rules: boolean;
 	uncounted: string[];
 };
 

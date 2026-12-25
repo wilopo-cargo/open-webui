@@ -63,7 +63,7 @@ from open_webui.runs import (
 from open_webui.utils.access_control import has_permission, validate_access_grants
 from open_webui.utils.access_control.files import get_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_move_access, has_folder_write_access
-from open_webui.utils.auth import bearer_security, get_admin_user, get_current_user, get_verified_user
+from open_webui.utils.auth import bearer_security, get_admin_user, get_current_user, get_human_user, get_verified_user
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
@@ -82,7 +82,7 @@ from open_webui.utils.wilo_blockers import (
 from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_sources import Verdict, judge_item
-from open_webui.utils.wilo_actions import actions_view
+from open_webui.utils.wilo_actions import RuleTool, actions_view, rules_view, set_rule
 from open_webui.utils.wilo_ask import answer as answer_question, questions_view, take_back
 from open_webui.utils.wilo_urgent import push_view, set_device
 from open_webui.utils.wilo_tips import (
@@ -1088,7 +1088,7 @@ async def get_wilo_activity(
     return {
         **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
         'push': await push_view(user.id), 'actions': await actions_view(user.id),
-        'questions': await questions_view(user.id), **await _shared_view(user.id),
+        'rules': await rules_view(user.id), 'questions': await questions_view(user.id), **await _shared_view(user.id),
     }
 
 
@@ -1170,6 +1170,21 @@ async def answer_wilo_question(
     if not done:
         raise _wilo_error(409, detail='Pertanyaan ini sudah dijawab atau dibatalkan.')
     return {'questions': await questions_view(user.id)}
+
+
+class WiloRuleForm(BaseModel):
+    tool: RuleTool
+    daily_max: int | None = Field(default=None, ge=1, le=20)  # None stops the rule.
+    days: int = Field(default=30, ge=1, le=90)
+
+
+@router.post('/wilo/rules')
+async def set_wilo_rule(form_data: WiloRuleForm, request: Request, response: Response, user=Depends(get_human_user)):
+    # Only in someone's own browser session, so the AI cannot allow itself anything.
+    await _wilo_access(request, response, user)
+    if not await set_rule(user.id, form_data.tool, form_data.daily_max, form_data.days):
+        raise _wilo_error(409, detail='Setujui dulu beberapa kali di chat, baru Wilo bisa jalan tanpa tanya.')
+    return {'rules': await rules_view(user.id)}
 
 
 class WiloTipForm(BaseModel):

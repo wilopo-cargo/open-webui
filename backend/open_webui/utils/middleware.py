@@ -112,7 +112,7 @@ from open_webui.utils.context_compaction import (
     split_messages,
 )
 from open_webui.utils.erp_mcp import bind_statement_reconcile_tool, is_erp_write, write_problem
-from open_webui.utils.wilo_actions import action_title, run_action
+from open_webui.utils.wilo_actions import action_title, run_action, usable_rule
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -3327,6 +3327,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         'direct': False,
                     }
                     if original_name in always_ask_tools:
+                        spec['description'] = (
+                            f'{spec.get("description") or ""}\nCall this only when the person asked for this change. '
+                            'The app shows them the exact values and runs it only if they allow it, '
+                            'so do not ask for confirmation yourself.'
+                        ).strip()
                         tool['mcp_approval_target'] = (
                             server_id,
                             original_name,
@@ -3846,14 +3851,20 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
     approval_target = tool.get('mcp_approval_target')
     erp_write = is_erp_write(approval_target)
     if erp_write:
-        problem = write_problem(tool['client'].tool_definitions[approval_target[1]]['inputSchema'], params)
+        definition = tool['client'].tool_definitions[approval_target[1]]
+        problem = write_problem(definition['inputSchema'], params)
         if problem:
             tool_call['status'] = 'failed'
             return params, f'Error: {problem.rstrip(".")}. Correct this before asking again.', tool, tool_type
-        tool_call['title'] = action_title(approval_target[1], params)  # What the person reads above the values.
+        title = action_title(approval_target[1], params)
+        if tool_call.get('title') != title:
+            tool_call['title'] = title  # What the person reads above the values. If it said something else, they answer again.
+            metadata.pop('tool_approval_grant', None)
     grant = metadata.get('tool_approval_grant') if erp_write and saved_resume else None
-    requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
-    if requires_approval or erp_write:
+    # What someone allowed in advance needs no question. An answer they just gave always counts first.
+    rule = await usable_rule(metadata, approval_target[1], definition, params) if erp_write and not saved_resume else None
+    requires_approval = not rule and await requires_tool_approval(form_data, metadata, tool_call, tool, params)
+    if requires_approval or erp_write and not rule:
         can_pause = (
             is_saved_chat_id(metadata.get('chat_id'))
             and (metadata.get('message_id') or metadata.get('assistant_message_id'))
@@ -3882,7 +3893,9 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         started = time.perf_counter()
         try:
             if erp_write:
-                result = await run_action(metadata['user_id'], tool['client'], approval_target, params)
+                message_id = metadata.get('message_id') or metadata.get('assistant_message_id')
+                call = f'{message_id}:{tool_call.get("call_id")}'
+                result = await run_action(metadata['user_id'], tool['client'], approval_target, params, call, rule)
             else:
                 function = await get_updated_tool_function(
                     function=tool['callable'],

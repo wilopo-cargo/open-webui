@@ -114,6 +114,7 @@ from open_webui.utils.erp_mcp import (
     ERP_APPROVAL_REQUIRED_META,
     ERP_WRITE_TOOLS,
     ERPApprovalAuth,
+    approvals_ready,
     validate_saved_mcp_url,
 )
 from open_webui.utils.headers import (
@@ -385,7 +386,7 @@ async def _connect_mcp_server(
             marked = (definition.get('_meta') or {}).get(ERP_APPROVAL_REQUIRED_META) is True
             listed = is_erp and name in ERP_WRITE_TOOLS
             writes = (definition.get('annotations') or {}).get('readOnlyHint') is False
-            return marked != listed or listed and not writes
+            return marked != listed or listed and not (writes and approvals_ready())
 
         for name in [name for name, definition in client.tool_definitions.items() if misplaced(name, definition)]:
             tool_specs = [spec for spec in tool_specs if spec['name'] != name]
