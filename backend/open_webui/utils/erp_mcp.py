@@ -29,6 +29,7 @@ from open_webui.env import (
     AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER,
     AIOHTTP_FILE_STREAM_CHUNK_SIZE,
     ERP_MCP_APPROVAL_SECRET,
+    ERP_MCP_SERVER_ID,
 )
 from open_webui.models.files import Files
 from open_webui.storage.provider import Storage
@@ -47,6 +48,11 @@ ERP_RULE_ALLOWED_META = 'wilopocargo.com/rule-allowed'
 _ERP_APPROVAL_META = 'wilopocargo.com/approval'
 _ERP_UNCHANGED_META = 'wilopocargo.com/unchanged'
 _MAX_WRITE_BYTES = 32 * 1024
+
+
+def is_erp_write(target: tuple | None) -> bool:
+    """Whether this tool is one of ERP's changes, for the server, tool and address that need an approval."""
+    return bool(target and ERP_MCP_SERVER_ID and target[0] == ERP_MCP_SERVER_ID and target[1] in ERP_WRITE_TOOLS)
 
 
 class ERPWriteRefused(ValueError):

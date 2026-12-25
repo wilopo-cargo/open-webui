@@ -202,7 +202,9 @@ async def resolve_tool_call_output(
         if not active:
             if form_data.action == 'approve':
                 resume = 'tools'
-                approval_grant = (form_data.call_id, function_call.get('approval_fingerprint'))
+                # A saved call can be written through the API without saying that it needs a person. Without the
+                # answer of a person there is no grant, so such a call still cannot run.
+                approval_grant = (form_data.call_id, function_call.get('approval_fingerprint')) if human else None
             elif not pending:
                 output.append(tool_continuation())
                 resume = 'model'

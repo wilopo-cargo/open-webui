@@ -111,7 +111,7 @@ from open_webui.utils.context_compaction import (
     estimate_context_breakdown,
     split_messages,
 )
-from open_webui.utils.erp_mcp import ERP_WRITE_TOOLS, bind_statement_reconcile_tool, write_problem
+from open_webui.utils.erp_mcp import bind_statement_reconcile_tool, is_erp_write, write_problem
 from open_webui.utils.wilo_actions import action_title, run_action, usable_rule
 from open_webui.utils.files import (
     convert_markdown_base64_images,
@@ -3844,12 +3844,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {})
         params = {key: value for key, value in params.items() if key in allowed_params}
     approval_target = tool.get('mcp_approval_target')
-    erp_write = (
-        approval_target
-        and ERP_MCP_SERVER_ID
-        and approval_target[0] == ERP_MCP_SERVER_ID
-        and approval_target[1] in ERP_WRITE_TOOLS
-    )
+    erp_write = is_erp_write(approval_target)
     if erp_write:
         definition = tool['client'].tool_definitions[approval_target[1]]
         problem = write_problem(definition['inputSchema'], params)
@@ -4120,7 +4115,10 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
             tool = metadata.get('tools', {}).get(item.get('name'), {})
             if tool.get('mcp_approval_target') and 'approval_fingerprint' not in item:
                 # Calls staged behind another approval have not reached the execution gate yet.
-                await requires_tool_approval(form_data, metadata, item, tool, JSONCodec.loads(item['arguments']))
+                params = JSONCodec.loads(item['arguments'])
+                await requires_tool_approval(form_data, metadata, item, tool, params)
+                if is_erp_write(tool['mcp_approval_target']):
+                    item['title'] = action_title(tool['mcp_approval_target'][1], params)
             if not has_pending_approval:
                 item['status'] = 'pending'
                 has_pending_approval = True

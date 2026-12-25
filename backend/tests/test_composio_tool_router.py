@@ -4541,6 +4541,8 @@ def _set_approval_test_erp_oauth(request):
         ('full', 'dialog', 'customer'),
         ('full', 'robot', 'customer'),
         ('full', 'invalid', 'customer'),
+        ('full', 'queued', 'customer'),
+        ('full', 'forged', 'customer'),
         ('full', 'rule', 'customer'),
     ],
 )
@@ -4695,6 +4697,29 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
                 metadata['chat_id'], metadata['message_id'],
                 tool_approval.ResolveToolCallForm(call_id='call-update', action=decision), user, human=human,
             )
+
+        if action == 'queued':
+            # The second change waits behind the first one. Its card says what it is too.
+            second = {
+                **copy.deepcopy(item), 'id': 'call-2', 'call_id': 'call-2', 'status': 'in_progress',
+                'arguments': json.dumps({**edit_args, 'customer': 'PT Kedua'}),
+            }
+            for field in ('title', 'approval_fingerprint'):
+                del second[field]
+            await middleware.pause_for_tool_approval('approval-chat', 'approval-message', [item, second], form, metadata)
+            assert [(call['status'], call['title']) for call in saved['output']] == [
+                ('pending', 'Ubah data customer PT Contoh'), ('queued', 'Ubah data customer PT Kedua'),
+            ]
+            return
+        if action == 'forged':
+            # Whoever writes the chat through the API can leave out that this needs a person. It still does.
+            del item['requires_explicit_approval']
+            resolution = await resolve('approve', human=False)
+            assert resolution['approval_grant'] is None
+            metadata['tool_approval_grant'] = resolution['approval_grant']
+            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+            assert client.calls == [] and item['status'] == 'pending' and 'approved' not in item
+            return
 
         if action == 'robot':
             with pytest.raises(HTTPException) as refused:
@@ -4974,6 +4999,12 @@ def test_erp_write_is_corrected_before_anyone_approves_it(app_modules, arguments
     assert found is None if problem is None else problem in found
     if problem is None:
         assert app_modules.erp_mcp.write_problem({'type': 'object'}, {'task_id': 23}) == 'Send every value as text.'
+
+
+def test_another_server_can_have_a_tool_with_the_same_name(app_modules):
+    is_erp_write = app_modules.erp_mcp.is_erp_write
+    assert is_erp_write(('wilopo-erp', 'task_close', 'https://erp.test/mcp', None))
+    assert not is_erp_write(('shared', 'task_close', 'https://erp.test/mcp', None)) and not is_erp_write(None)
 
 
 @pytest.mark.asyncio

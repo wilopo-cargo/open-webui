@@ -195,6 +195,13 @@ function parseJSONStringValue(value: unknown): unknown {
 	return parsed;
 }
 
+/** Characters that hide or reorder text could make a value look different from what is sent, so show their code. */
+export const showHidden = (text: string) =>
+	text.replace(/[^\P{C}\n\r\t]|[\p{Zl}\p{Zp}]/gu, (character) => {
+		const code = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+		return `[U+${code}]`;
+	});
+
 export function getToolApprovalFields(raw: unknown): { label: string; value: unknown }[] {
 	const fields: { label: string; value: unknown }[] = [];
 	const args = parseJSONStringValue(raw);
@@ -213,7 +220,7 @@ export function getToolApprovalFields(raw: unknown): { label: string; value: unk
 				return;
 			}
 		}
-		fields.push({ label, value });
+		fields.push({ label, value: typeof value === 'string' ? showHidden(value) : value });
 	};
 
 	append(args, '');

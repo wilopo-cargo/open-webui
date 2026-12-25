@@ -34,13 +34,14 @@ _TITLES = {
     'task_reassign': 'Alihkan tugas {task} ke {assignee}',
     'task_close': 'Tutup tugas {task}',
     'lead_followup_log': 'Catat follow-up {lead}',
-    'revision_draft': 'Buat draf revisi harga {customer}',
+    'revision_draft': 'Buat draf revisi harga {customer}, {items} item',
 }
 
 
 def action_title(tool: str, arguments: dict) -> str:
     """What someone is about to approve, in a few words. ERP refuses it when a name does not belong to its ID."""
     names = defaultdict(str, {key: ' '.join(value.split()) for key, value in arguments.items()})
+    names['items'] = str(len(arguments.get('items', '').splitlines()))
     if tool == 'task_reassign' and not names['assignee']:
         return f'Lepas PIC dari tugas {names["task"]}'
     return _TITLES[tool].format_map(names)
