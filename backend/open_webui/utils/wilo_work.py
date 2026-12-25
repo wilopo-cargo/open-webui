@@ -16,9 +16,18 @@ from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem, WiloTip
+from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_numbers import waiting_proposals
+from open_webui.utils.wilo_sources import (
+    SHOWN_SECONDS,
+    brief_sources,
+    read_sources,
+    save_sources,
+    source_modes,
+    sources_view,
+)
 from open_webui.utils.wilo_targets import (
     DAY,
     SOURCE,
@@ -38,9 +47,8 @@ RequestsMode = Literal['off', 'shadow', 'on']
 CHECK_SECONDS = 30 * 60
 # A failed check at 07.00 must be repaired before the brief at 07.30.
 RETRY_SECONDS = 5 * 60
+SOURCES_SECONDS = 20  # ERP needs at most 15 for all of them.
 LOOKBACK_SECONDS = 7 * 86400
-# Saved titles are hidden this long after the last check. From Saturday 18.00 to Monday 07.00 there is none.
-SHOWN_SECONDS = 2 * 86400
 # Last month's score needs every request that was due in it, and a deadline can be 30 working days.
 KEEP_CLOSED_SECONDS = 120 * 86400
 # A change made while the last check was running is read again.
@@ -254,16 +262,38 @@ async def _check_requests(request, user_id: str) -> None:
         client, specs = connected
         try:
             # ERP lists only the tools this employee's V3 permissions allow.
-            if not any(spec['name'] == 'task_list' for spec in specs):
-                raise _Refused
-            employee_id, opened = await _read_tasks(client, 'created', started_at)
-            closed_id, closed = await _read_tasks(client, 'resolved', changed_at)
+            tasks = any(spec['name'] == 'task_list' for spec in specs)
+            employee_id, opened = await _read_tasks(client, 'created', started_at) if tasks else (None, [])
+            closed_id, closed = await _read_tasks(client, 'resolved', changed_at) if tasks else (None, [])
+            try:
+                async with asyncio.timeout(SOURCES_SECONDS):
+                    work = await read_sources(client, specs, user_id)
+            except Exception as error:
+                if not tasks:
+                    raise
+                # The requests are fine, so keep those. The next check asks again.
+                log.warning('Wilo could not read the other sources: %s', type(error).__name__)
+                work = None
         finally:
             await client.disconnect()
+    if not tasks and (not work or employee.refused_at is None and await _has_requests(user_id)):
+        # Someone whose requests disappear may only have a role that is being changed. The next check decides.
+        raise _Refused
     if closed_id != employee_id:
         raise ValueError('ERP answered for two employees')
     # A request closed between the two reads is in both lists, and closed is the newer answer.
-    await _save(user_id, employee_id, [*opened, *closed], started_at, now)
+    await _save(user_id, employee_id or work.employee_id, [*opened, *closed], started_at if tasks else None, now)
+    if work:
+        await save_sources(user_id, work, now)
+
+
+async def _has_requests(user_id: str) -> bool:
+    async with get_async_db() as db:
+        return bool(await db.scalar(
+            select(WiloItem.id)
+            .where(WiloItem.user_id == user_id, WiloItem.status == 'open', WiloItem.source_key.startswith('v3_', autoescape=True))
+            .limit(1)
+        ))
 
 
 async def _read_tasks(client, status: str, since: int) -> tuple[str, list[_Task]]:
@@ -279,7 +309,7 @@ async def _read_tasks(client, status: str, since: int) -> tuple[str, list[_Task]
             if [part.get('text') for part in result.get('content') or ()] == ['not permitted']:
                 raise _Refused
             raise ValueError('ERP could not list the requests')
-        page = _TaskPage.model_validate(result.get('structuredContent'))
+        page = _TaskPage.model_validate(sanitize_data_for_db(result.get('structuredContent')))
         if any(task.status != status for task in page.items):
             raise ValueError('ERP returned another status')
         tasks.extend(page.items)
@@ -315,7 +345,8 @@ async def _end_blockers(db, user_id: str) -> None:
     )
 
 
-async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: int, now: int) -> None:
+async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: int | None, now: int) -> None:
+    """started_at is None for someone who may not read requests, such as Sales."""
     async with get_async_db() as db:
         employee = await db.get(WiloEmployee, user_id)
         if not employee:
@@ -335,7 +366,11 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         if holder:
             await _start_over(db, holder)  # An account nobody uses any more gives it up.
 
-        saved = {item.source_key: item for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id))}
+        requests = or_(*(WiloItem.source_key.startswith(f'{source}:') for source in (SOURCE, 'v3_made')))
+        saved = {
+            item.source_key: item
+            for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id, requests))
+        }
         seen = set()
         for task in tasks:
             # A request they gave to someone else waits from the moment they made it.
@@ -405,7 +440,7 @@ async def requests_view(user, model) -> dict | None:
         view = {
             'signed_in': bool(signed_in_at), 'listed': listed, 'checked_at': checked_at,
             'since': employee.started_at if employee else None,
-            'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [],
+            'open': [], 'done_this_week': 0, 'made': [], 'target': None, 'cases': [], 'sources': [],
         }
         if not listed:
             return view
@@ -436,6 +471,7 @@ async def requests_view(user, model) -> dict | None:
         'open': opened,
         'done_this_week': sum(item.status == 'done' and item.done_at >= monday for item in received),
         'made': [_row(item) for item in made],
+        'sources': sources_view(items, await source_modes(user.id), now),
         'target': company.score(team_id, cases.values(), now.date()) if company else None,
         # Every request behind this period's score, and those a leader left out of any score.
         'cases': [
@@ -510,7 +546,7 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
             )
         return f'{person}, {when}' if person else when
 
-    since = day_text(datetime.fromtimestamp(view['since'], WIB).date(), now.date())
+    since = view['since'] and day_text(datetime.fromtimestamp(view['since'], WIB).date(), now.date())
     parts = []
     if opened := view['open']:
         late = sum(item['due'] is not None and item['due'] < now.date().isoformat() for item in opened)
@@ -536,4 +572,5 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
                 for item in waiting
             ],
         ))
-    return '\n\n'.join(parts) or None
+    parts.append(await brief_sources(user.id, now, activity))
+    return '\n\n'.join(filter(None, parts)) or None

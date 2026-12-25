@@ -57,6 +57,7 @@
 	import AdvancedParams from '$lib/components/chat/Settings/Advanced/AdvancedParams.svelte';
 	import ReasoningEffortSelect from '$lib/components/common/ReasoningEffortSelect.svelte';
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
+	import WiloSources from './WiloSources.svelte';
 	import WiloTargets from './WiloTargets.svelte';
 	import ModelControls from '$lib/components/admin/Settings/Models/ModelControls.svelte';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
@@ -1943,6 +1944,7 @@
 										</div>
 									{/if}
 								</div>
+								<WiloSources {formId} />
 								<WiloTargets {formId} />
 							{/if}
 

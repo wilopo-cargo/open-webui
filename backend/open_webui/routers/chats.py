@@ -81,6 +81,7 @@ from open_webui.utils.wilo_blockers import (
 )
 from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
+from open_webui.utils.wilo_sources import Verdict, judge_item
 from open_webui.utils.wilo_tips import (
     Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
 )
@@ -1227,6 +1228,25 @@ async def change_wilo_tip(
     except BlockerError as error:
         raise _blocker_error(error) from None
     return await _shared_view(user.id)
+
+
+class WiloVerdictForm(BaseModel):
+    verdict: Verdict
+    why: str = ''  # What is wrong with it.
+
+
+@router.post('/wilo/items/{item_id}')
+async def judge_wilo_item(
+    item_id: str, form_data: WiloVerdictForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    _, model = await _wilo_access(request, response, user)
+    try:
+        why = shareable(form_data.why, 'Tulis dulu apa yang salah.') if form_data.verdict == 'wrong' else None
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    if not await judge_item(user.id, item_id, form_data.verdict, why):
+        raise _wilo_error(409, detail='Ini sudah tidak ada di daftarmu.')
+    return {'requests': await requests_view(user, model)}
 
 
 class WiloProposalForm(BaseModel):

@@ -63,6 +63,7 @@ from open_webui.utils.wilo_summary import (
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY
 from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
 from open_webui.utils.wilo_tips import TIPS_KEY
+from open_webui.utils.wilo_sources import SOURCES, SOURCES_KEY, Mode, sources_report, wilo_people
 from open_webui.utils.wilo_work import REQUESTS_KEY, RequestsMode, requests_mode
 from pydantic import (
     AliasChoices,
@@ -256,6 +257,28 @@ async def set_wilo_requests(request: Request, form_data: WiloRequestsForm, user=
         data={'keys': [REQUESTS_KEY]},
     )
     return form_data
+
+
+class WiloSourceForm(BaseModel):
+    mode: Mode
+    testers: list[str] = Field(default=[], max_length=50)  # Who sees it while it is tested.
+
+
+@router.get('/wilo/sources')
+async def get_wilo_sources(user=Depends(get_admin_user)):
+    return {'sources': await sources_report(), 'people': await wilo_people()}
+
+
+@router.post('/wilo/sources')
+async def set_wilo_sources(request: Request, form_data: dict[str, WiloSourceForm], user=Depends(get_admin_user)):
+    if not form_data.keys() <= SOURCES.keys():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Unknown source.')
+    saved = await Config.get(SOURCES_KEY) or {}
+    await Config.upsert({SOURCES_KEY: {**saved, **{name: form.model_dump() for name, form in form_data.items()}}})
+    await publish_event(
+        request, EVENTS.CONFIG_UPDATED, actor=user, subject_id='wilo', subject_type='config', data={'keys': [SOURCES_KEY]}
+    )
+    return await get_wilo_sources(user)
 
 
 class WiloTargetsForm(BaseModel):
