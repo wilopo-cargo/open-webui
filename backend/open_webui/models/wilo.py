@@ -157,6 +157,20 @@ class WiloAction(Base):
     at = Column(BigInteger, nullable=False)
 
 
+class WiloQuestion(Base):
+    """What one person asks a colleague, and the answer. Only those two may read it."""
+
+    __tablename__ = 'wilo_question'
+
+    id = Column(Text, primary_key=True)
+    author_id = Column(Text, nullable=False, index=True)
+    to_user_id = Column(Text, nullable=False, index=True)
+    text = Column(Text, nullable=False)
+    asked_at = Column(BigInteger, nullable=False)
+    answer = Column(Text, nullable=True)
+    answered_at = Column(BigInteger, nullable=True)
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
@@ -164,5 +178,9 @@ async def delete_wilo_work(user_id, db):
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
     await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
     await db.execute(delete(WiloAction).where(WiloAction.user_id == user_id))
+    # A question without the one who asked it, or without the one who could answer it, helps nobody.
+    await db.execute(
+        delete(WiloQuestion).where((WiloQuestion.author_id == user_id) | (WiloQuestion.to_user_id == user_id))
+    )
     # What they shared stays with their team.
     await db.execute(delete(WiloTip).where(WiloTip.author_id == user_id, WiloTip.team_id.is_(None)))

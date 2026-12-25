@@ -3,6 +3,7 @@
 	import {
 		answerWiloBlocker,
 		answerWiloProposal,
+		answerWiloQuestion,
 		changeWiloTip,
 		excludeWiloCase,
 		findWiloTips,
@@ -21,6 +22,7 @@
 		type WiloFollowUp,
 		type WiloKnownTip,
 		type WiloNumber,
+		type WiloQuestion,
 		type WiloScore,
 		type WiloTarget,
 		type WiloTip,
@@ -152,8 +154,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				const { teams, numbers, blockers, tips, push, actions } = activity ?? {};
-				activity = { teams, numbers, blockers, tips, push, actions, ...latest };
+				const { teams, numbers, blockers, tips, push, actions, questions } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, push, actions, questions, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -322,6 +324,8 @@
 		opener.focus();
 		void judge(item, 'right');
 	};
+	const answerQuestion = (row: WiloQuestion, answer: string | null) =>
+		send(row.id, () => answerWiloQuestion(token, row.id, answer));
 	const decide = (row: WiloNumber, answer: 'confirmed' | 'rejected') =>
 		send('', () => answerWiloProposal(token, row.id, answer));
 	const exclude = (item: WiloCase, why: string | null) =>
@@ -508,6 +512,23 @@
 					<ul class="max-h-96 space-y-1 overflow-y-auto">
 						{#each blockers.rows as row (row.id)}{@render blocker(row)}{/each}
 					</ul>
+				</div>
+			{/if}
+
+			{#if activity.questions}
+				<div class="space-y-2" data-testid="wilo-questions">
+					<h3 class="font-medium">
+						Pertanyaan ({activity.questions.filter((row) => row.answered_at === null).length})
+					</h3>
+					{#if activity.questions.length}
+						<ul class="max-h-96 space-y-1 overflow-y-auto">
+							{#each activity.questions as row (row.id)}{@render question(row)}{/each}
+						</ul>
+					{:else}
+						<p class="text-xs text-base-600 dark:text-base-300">
+							Belum ada. Tulis di chat kalau mau tanya teman, misalnya: tanya Sari, dokumennya sudah dikirim belum?
+						</p>
+					{/if}
 				</div>
 			{/if}
 
@@ -976,6 +997,39 @@
 				</div>
 				{@render sentence(row.asked ? 'Kenapa tidak bisa?' : 'Kenapa ini bukan hambatan?', 'Kirim')}
 			</form>
+		{/if}
+	</li>
+{/snippet}
+
+{#snippet question(row: WiloQuestion)}
+	<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-question">
+		<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-question-{row.id}">
+			<div class="break-words text-sm text-base-800 dark:text-base-100">{row.text}</div>
+			<div>{row.mine ? 'Ke' : 'Dari'} {row.person}, {@render time(row.asked_at, '')}</div>
+			{#if row.answered_at !== null}
+				<div class="break-words text-base-800 dark:text-base-100">
+					{row.mine ? `Jawaban ${row.person}` : 'Jawabanmu'}: {row.answer}
+				</div>
+			{:else if row.mine}
+				<div>Belum dijawab</div>
+			{/if}
+		</div>
+		{#if row.answered_at === null}
+			<div class="flex flex-wrap items-center">
+				{#if row.mine}
+					{@render smallButton(`wilo-question-${row.id}`, 'Batalkan', () => answerQuestion(row, null))}
+				{:else}
+					{@render smallButton(`wilo-question-${row.id}`, 'Jawab', (event) => write(row.id, event.currentTarget))}
+				{/if}
+			</div>
+			{#if !row.mine && writing === row.id}
+				<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-question-form" on:submit|preventDefault={() => answerQuestion(row, words)}>
+					<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+						Hanya {row.person} yang membaca jawabanmu.
+					</div>
+					{@render sentence('Jawabanmu', 'Kirim')}
+				</form>
+			{/if}
 		{/if}
 	</li>
 {/snippet}

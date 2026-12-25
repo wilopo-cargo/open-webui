@@ -1175,6 +1175,11 @@ async def get_builtin_tools(
         if await Config.get(BLOCKERS_KEY):
             builtin_functions.append(manage_blocker)
 
+    from open_webui.utils.wilo_ask import QUESTIONS_KEY, ask_colleague
+
+    if metadata.get('chat_id') == _wilo_chat_id(user.get('id', '')) and await Config.get(QUESTIONS_KEY):
+        builtin_functions.append(ask_colleague)
+
     # Tips come up in any chat. A background run has nobody who could decide about a draft.
     from open_webui.utils.wilo_tips import MEMORY_RULE, offers_tips, team_tips
 

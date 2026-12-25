@@ -153,6 +153,15 @@ export type WiloSource = {
 	rows: WiloWork[];
 };
 // What a browser needs for notifications, and the ones of this person that have them.
+export type WiloQuestion = {
+	id: string;
+	text: string;
+	mine: boolean;
+	person: string; // Who has to answer it, or who asked.
+	asked_at: number;
+	answer: string | null;
+	answered_at: number | null;
+};
 export type WiloApproved = { id: string; title: string; status: 'done' | 'refused' | 'unknown'; at: number };
 export type WiloPush = { key: string; devices: string[]; chat: string };
 type WiloExclusion = { excluded_by: string | null; why: string | null };
@@ -257,6 +266,7 @@ export type WiloActivity = {
 	tips?: WiloTips | null; // The same.
 	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
 	actions?: WiloApproved[]; // Comes with the teams. What they approved in V3 lately.
+	questions?: WiloQuestion[] | null; // Comes with the teams. Null while switched off.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -283,7 +293,7 @@ async function wiloRequest<T>(
 		| WiloTipShare
 		| WiloTipChange
 		| { text: string }
-		| { answer: 'confirmed' | 'rejected' }
+		| { answer: string | null }
 		| { verdict: 'right' | 'wrong'; why: string }
 		| { endpoint: string; on: boolean }
 		| { team_id: string; reader: string; reads: boolean },
@@ -374,6 +384,16 @@ export const judgeWiloWork = (
 		`items/${encodeURIComponent(id)}`,
 		'POST',
 		{ verdict, why },
+		AbortSignal.timeout(10000)
+	);
+
+/** Answer a colleague, or take back your own question by answering null. */
+export const answerWiloQuestion = (token: string, id: string, answer: string | null) =>
+	wiloRequest<Pick<WiloActivity, 'questions'>>(
+		token,
+		`questions/${encodeURIComponent(id)}`,
+		'POST',
+		{ answer },
 		AbortSignal.timeout(10000)
 	);
 
