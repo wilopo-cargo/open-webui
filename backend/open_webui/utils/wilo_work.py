@@ -15,7 +15,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.wilo import WiloBlocker, WiloEmployee, WiloItem, WiloTip
+from open_webui.models.wilo import WiloBlocker, WiloDevice, WiloEmployee, WiloItem, WiloTip
 from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
@@ -141,6 +141,8 @@ async def _forget(now: int) -> None:
         await db.execute(
             delete(WiloBlocker).where(or_(~uses_wilo, WiloBlocker.ended_at < now - KEEP_CLOSED_SECONDS))
         )
+        uses_wilo = exists().where(Chat.user_id == WiloDevice.user_id, Chat.wilo_next_brief_at.is_not(None))
+        await db.execute(delete(WiloDevice).where(~uses_wilo))
         uses_wilo = exists().where(Chat.user_id == WiloTip.author_id, Chat.wilo_next_brief_at.is_not(None))
         await db.execute(
             delete(WiloTip).where(WiloTip.team_id.is_(None), or_(~uses_wilo, WiloTip.created_at < now - DRAFT_SECONDS))

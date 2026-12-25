@@ -152,6 +152,8 @@ export type WiloSource = {
 	count: number;
 	rows: WiloWork[];
 };
+// What a browser needs for notifications, and the ones of this person that have them.
+export type WiloPush = { key: string; devices: string[]; chat: string };
 type WiloExclusion = { excluded_by: string | null; why: string | null };
 export type WiloCase = WiloExclusion & {
 	id: string;
@@ -252,6 +254,7 @@ export type WiloActivity = {
 	numbers?: WiloNumber[]; // Comes with the teams.
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
 	tips?: WiloTips | null; // The same.
+	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -280,6 +283,7 @@ async function wiloRequest<T>(
 		| { text: string }
 		| { answer: 'confirmed' | 'rejected' }
 		| { verdict: 'right' | 'wrong'; why: string }
+		| { endpoint: string; on: boolean }
 		| { team_id: string; reader: string; reads: boolean },
 	signal?: AbortSignal
 ): Promise<T> {
@@ -353,6 +357,9 @@ export const changeWiloTip = (token: string, id: string, change: WiloTipChange) 
 		change,
 		AbortSignal.timeout(10000)
 	);
+
+export const setWiloDevice = (token: string, endpoint: string, on: boolean) =>
+	wiloRequest<{ push: WiloPush | null }>(token, 'devices', 'POST', { endpoint, on }, AbortSignal.timeout(10000));
 
 export const judgeWiloWork = (
 	token: string,

@@ -50,7 +50,7 @@
 	<div class="text-xs font-medium text-base-900 dark:text-base-100">{$i18n.t('More work from V3')}</div>
 	<p class="text-xs text-base-600 dark:text-base-400">
 		{$i18n.t(
-			'Wilo adds these to the list and the morning brief of the person V3 assigns them to. Start each one with Test: only the testers you choose see it, and they mark every row as right or wrong. Switch it on when at least 18 of 20 are right, and off again when more than 10% are marked wrong. Keep the one about quiet customers off around Chinese New Year and Lebaran, when factories are closed. Works only when V3 requests are on.'
+			'Wilo adds these to the list and the morning brief of the person V3 assigns them to. Start each one with Test: only the testers you choose see it, and they mark every row as right or wrong. Switch it on when at least 18 of 20 are right, and off again when more than 10% are marked wrong. Keep the one about quiet customers off around Chinese New Year and Lebaran, when factories are closed. The first two are urgent: Wilo also posts those during working hours, at most three times a day, and can notify the devices where people switch that on. Works only when V3 requests are on.'
 		)}
 	</p>
 	{#if status === 'load-error'}

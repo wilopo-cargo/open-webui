@@ -83,7 +83,10 @@
 		if ('serviceWorker' in navigator) {
 			try {
 				const registrations = await navigator.serviceWorker.getRegistrations();
-				await Promise.all(registrations.map((r) => r.unregister()));
+				// Wilo's worker only shows notifications. Without it this browser would silently lose them.
+				await Promise.all(
+					registrations.filter((r) => !r.scope.endsWith('/wilo-push/')).map((r) => r.unregister())
+				);
 				return true;
 			} catch (error) {
 				console.error('Error unregistering service workers:', error);

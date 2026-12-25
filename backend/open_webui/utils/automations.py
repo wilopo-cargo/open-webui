@@ -176,6 +176,10 @@ async def scheduler_worker_loop(app) -> None:
                 from open_webui.utils.wilo_numbers import read_due_numbers
 
                 asyncio.create_task(read_due_numbers(app))
+
+                from open_webui.utils.wilo_urgent import post_urgent
+
+                asyncio.create_task(post_urgent(app))
             except Exception:
                 log.warning('Scheduler: Wilo poll failed')
 
