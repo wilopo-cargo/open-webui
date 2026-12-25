@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from time import time
@@ -10,15 +11,16 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat, _wilo_chat_id
+from open_webui.models.teams import Team
 from open_webui.models.users import Users
 from open_webui.models.wilo import WiloNumber, WiloTarget
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, _read, _resolve_grant, literal_text
-from open_webui.utils.wilo_blockers import BlockerError, _listed, shareable
+from open_webui.utils.wilo_blockers import BlockerChanged, BlockerError, _listed, shareable
 from open_webui.utils.wilo_targets import (
     DAY, MONTHS, Company, confirm_card, day_text, load_company, load_led, names_of, percent, period_range, pick_team,
     tally, tapped,
@@ -31,13 +33,18 @@ RETRY_SECONDS = 1800
 _LATE = 7 * DAY  # In the first days of a new week or month, V3 still gets corrections for the one before.
 _KEEP = 14  # Weeks or months.
 _SHEET = re.compile(r'https://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]{20,100})(?:[/?#].*)?')
-_CELL = re.compile(r'(?:[^!]{1,100}!)?\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}(?:\$?[1-9]\d{0,6})?)?', re.IGNORECASE)
+# With its tab. Without one, Google reads whichever tab happens to be the first.
+_CELL = re.compile(r'[^!]{1,100}!\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}(?:\$?[1-9]\d{0,6})?)?', re.IGNORECASE)
 _SHOWN = re.compile(
-    r'(\()?\s*(-)?\s*(?:Rp\.?|IDR)?\s*(-)?\s*(\d[\d.,]*)\s*(%|[A-Za-z]{1,12}[23²³]?)?\s*\)?', re.IGNORECASE
+    r'(\()?\s*(-)?\s*(?P<money>Rp\.?|IDR)?\s*(-)?\s*(?P<digits>\d[\d.,]*)\s*(?P<after>%|[A-Za-z]{1,12}[23²³]?)?\s*\)?',
+    re.IGNORECASE,
 )
-_SCALES = frozenset('k rb ribu jt juta m mn mio million mill miliar milyar b bn billion t tr triliun trilyun'.split())
+_SCALES = frozenset(
+    'k rb ribu ribuan jt juta jutaan m mn mln mio mil mill million miliar miliaran milyar mlr b bn bio billion '
+    't tn tr trio triliun trilyun'.split()
+)
 _CHANGED = 'Something changed while the card was open. Look at the targets again first.'
-Problem = Literal['sign_in', 'access', 'names', 'source', 'cell', 'number', 'ambiguous']
+Problem = Literal['sign_in', 'access', 'names', 'source', 'cell', 'number', 'ambiguous', 'paused']
 
 
 class NumberError(Exception):
@@ -72,16 +79,19 @@ def _digits(text: str, comma: bool) -> Decimal | None:
     return Decimal(text.replace(thousands, '').replace(point, '.')) if re.fullmatch(pattern, text) else None
 
 
-def cell_number(text: str, comma: bool | None) -> tuple[Decimal, bool | None]:
-    """The number in a cell as Google shows it, such as "Rp 1.250.000" or "32,5%", and how its decimals are written.
+def cell_number(text: str, comma: bool | None) -> tuple[Decimal, bool | None, str]:
+    """The number in a cell as Google shows it, such as "Rp 1.250.000" or "32,5%", how its decimals are written, and
+    what stands after it.
 
     1.250 can mean two things. comma is what the leader or an earlier number said about it. Without that it is refused,
     because a wrong guess would be a thousand times off.
     """
     match = _SHOWN.fullmatch(text.strip())
-    if not match or (match[5] or '').casefold() in _SCALES:
-        raise NumberError('number')  # Rp 1,2 M is a rounded number, and M can also mean a million.
-    found = {style: value for style in (True, False) if (value := _digits(match[4], style)) is not None}
+    after = (match['after'] or '').casefold() if match else ''
+    # Rp 1,2 M is a rounded number, and M can also mean a million.
+    if not match or after in _SCALES or match['money'] and after not in ('', 'idr', 'rupiah'):
+        raise NumberError('number')
+    found = {style: value for style in (True, False) if (value := _digits(match['digits'], style)) is not None}
     if not found:
         raise NumberError('number')
     if len(found) == 1:
@@ -92,7 +102,7 @@ def cell_number(text: str, comma: bool | None) -> tuple[Decimal, bool | None]:
         raise NumberError('ambiguous')
     else:
         value = found[comma]
-    return -value if match[1] or match[2] or match[3] else value, comma
+    return -value if match[1] or match[2] or match[4] else value, comma, after
 
 
 async def _read_v3(request, user, model, source: dict, spans: list[tuple[date, date]]) -> tuple[list, str, bool]:
@@ -124,12 +134,13 @@ async def _read_v3(request, user, model, source: dict, spans: list[tuple[date, d
                 **({'date_range': {'from': first.isoformat(), 'to': last.isoformat()}} if _dated(source) else {}),
             })
             if result.get('isError'):
-                refused = [part.get('text') for part in result.get('content') or ()] == ['not permitted']
-                raise NumberError('access' if refused else 'names')
+                why = ' '.join(str(part.get('text')) for part in result.get('content') or ())
+                raise NumberError({'not permitted': 'access', 'invalid parameters': 'names'}.get(why, 'source'))
             totals.append(_Total.model_validate(result.get('structuredContent')))
     finally:
         await client.disconnect()
-    values = [total.rows[0][0] if total.rows and total.rows[0][0] is not None else Decimal(0) for total in totals]
+    # V3 sends an empty value for an average of nothing. That is not zero days.
+    values = [total.rows[0][0] if total.rows else None for total in totals]
     return values, totals[0].columns[0].unit, any(total.scope == 'assigned_customers' for total in totals)
 
 
@@ -160,10 +171,10 @@ async def _read_number(request, user, model, source: dict, period: str, day: dat
     async with asyncio.timeout(60):
         if 'sheet' in source:
             text = await _read_cell(request, user, model, source)
-            value, comma = cell_number(text, source.get('comma'))
+            value, comma, after = cell_number(text, source.get('comma'))
             return {
-                'readings': _dates({first: value}), 'partial': False, 'source': {**source, 'comma': comma},
-                'unit': 'IDR' if re.search(r'Rp|IDR', text, re.IGNORECASE) else '%' if '%' in text else '',
+                'readings': _dates({first: value}), 'partial': False, 'source': {**source, 'comma': comma, 'after': after},
+                'unit': 'IDR' if re.search(r'Rp|IDR|rupiah', text, re.IGNORECASE) else '%' if '%' in text else '',
             }
         spans = [(first, last)] + [period_range(first - DAY, period)] * (before and _dated(source))
         values, unit, partial = await _read_v3(request, user, model, source, spans)
@@ -171,8 +182,8 @@ async def _read_number(request, user, model, source: dict, period: str, day: dat
         return {'readings': _dates(found), 'partial': partial, 'source': source, 'unit': unit}
 
 
-def _dates(values: dict[date, Decimal]) -> dict:
-    return {first.isoformat(): str(value) for first, value in values.items()}
+def _dates(values: dict[date, Decimal | None]) -> dict:
+    return {first.isoformat(): None if value is None else str(value) for first, value in values.items()}
 
 
 def shown(value: Decimal | str, unit: str) -> str:
@@ -195,19 +206,30 @@ def _runs(row: WiloNumber, day: date) -> bool:
 
 
 def _around(row: WiloNumber, day: date) -> tuple[str | None, str | None, date, date]:
-    """The numbers of the week or month around this day and of the one before it, and when those begin."""
+    """The numbers of the week or month around this day and of the one before it, and when those begin.
+
+    When nobody could read either, the one before is the newest there is.
+    """
     first = period_range(day, row.period)[0]
     before = period_range(first - DAY, row.period)[0]
-    return row.readings.get(first.isoformat()), row.readings.get(before.isoformat()), first, before
+    value, earlier = row.readings.get(first.isoformat()), row.readings.get(before.isoformat())
+    if not value and not earlier and (older := max((start for start in row.readings if start < before.isoformat()), default=None)):
+        earlier, before = row.readings[older], date.fromisoformat(older)
+    return value, earlier, first, before
 
 
 def _versions(company: Company, team_id: str, name: str, today: date) -> list[WiloNumber]:
     """What runs under this name and what will, the newest last. A change waits for the next week or month."""
-    return [
+    return sorted((
         row for row in company.numbers
         if row.team_id == team_id and row.confirmed_by and row.name.casefold() == name.strip().casefold()
         and today.isoformat() <= (row.ends_on or '9999')
-    ]
+    ), key=lambda row: row.starts_on)
+
+
+def _state(versions: list[WiloNumber]) -> list[tuple]:
+    """What someone saw on their card. When this changed meanwhile, they have to look again."""
+    return [(row.id, row.ends_on) for row in versions]
 
 
 def _names(company: Company, team_id: str, today: date) -> str:
@@ -217,10 +239,14 @@ def _names(company: Company, team_id: str, today: date) -> str:
 
 def _starts(versions: list[WiloNumber], today: date) -> date:
     """A first target counts this week or month. A change waits for the next one, so a running number keeps its goal."""
-    if not versions:
+    # Setting it again is the only repair for these two, so that cannot wait for a month.
+    if not versions or any(row.problem in ('access', 'ambiguous') for row in versions):
         return today
     start = date.fromisoformat(versions[-1].starts_on)
-    return start if start > today else period_range(today, versions[-1].period)[1] + DAY
+    if start > today:
+        return start
+    after = [period_range(today, versions[-1].period)[1]] + [date.fromisoformat(row.ends_on) for row in versions if row.ends_on]
+    return min(after) + DAY
 
 
 async def _end(db, versions: list[WiloNumber], last: date) -> None:
@@ -232,6 +258,16 @@ async def _end(db, versions: list[WiloNumber], last: date) -> None:
             await db.execute(update(WiloNumber).where(WiloNumber.id == row.id).values(ends_on=last.isoformat()))
 
 
+@asynccontextmanager
+async def _changing(team_id: str):
+    """One change at a time per team, so two taps at once cannot leave two targets under one name."""
+    async with get_async_db() as db:
+        if db.bind.dialect.name == 'sqlite':
+            await db.execute(text('BEGIN IMMEDIATE'))
+        await db.execute(select(Team.id).where(Team.id == team_id).with_for_update(key_share=True))
+        yield db
+
+
 def _may_set(company: Company, user_id: str, team_id: str) -> bool:
     """Leaders set the numbers of their teams. The head of a division can also propose one for the company."""
     return company.leads(user_id, team_id) or team_id == company.top and user_id in company.heads()
@@ -239,7 +275,7 @@ def _may_set(company: Company, user_id: str, team_id: str) -> bool:
 
 def _reads(company: Company, user_id: str, row: WiloNumber) -> bool:
     """A company number is for the heads of divisions, and so is what helps it. The rest is for that team and up."""
-    if row.team_id == company.top or row.helps and user_id in company.heads():
+    if row.team_id == company.top or company.helped(row.helps) and user_id in company.heads():
         return user_id in company.heads()
     return company.leads(user_id, row.team_id) or _inside(company, user_id, row.team_id)
 
@@ -262,20 +298,23 @@ def _why_not(row: WiloNumber, who: str) -> str | None:
     return row.problem and {
         'sign_in': f'{who} perlu menyambungkan {app} lagi di chat Wilo.',
         'access': f'{who} sudah tidak bisa membaca angka ini. Pimpinannya perlu menetapkan lagi target ini.',
+        'paused': f'Wilo {who} sedang dijeda, jadi angka ini tidak dibaca.',
         'cell': 'Selnya tidak berisi satu angka lagi.',
         'number': 'Selnya tidak berisi satu angka lagi.',
         'ambiguous': 'Angkanya bisa dibaca dengan dua cara. Pimpinannya perlu menetapkan lagi target ini.',
     }.get(row.problem, f'{app} belum bisa dibaca.')
 
 
-async def _helpers(db, company: Company, day: date, now: datetime) -> dict[str, list[tuple[str, str]]]:
+async def _helpers(db, company: Company, day: date, now: datetime) -> dict[str, list[dict]]:
     """By company target, each team that helps it and how that target does in the week or month around this day."""
     helpers = {}
     for row in company.numbers:
         if row.helps and _runs(row, day):
             value = _around(row, day)[0]
-            text = f'{shown(value, row.unit)} ({_goal(row)})' if value else 'belum terbaca'
-            helpers.setdefault(row.helps.casefold(), []).append((company.teams[row.team_id].name, f'{row.name} {text}'))
+            result = f'{shown(value, row.unit)} ({_goal(row)})' if value else 'belum terbaca'
+            helpers.setdefault(row.helps.casefold(), []).append(
+                {'team': company.teams[row.team_id].name, 'target': row.name, 'result': result}
+            )
     on_time = [id for id in company.order() if (own := company.own(id, day)) and own.helps]
     if on_time:
         inside = [id for id in company.teams if not set(on_time).isdisjoint(company.chain(id))]
@@ -283,9 +322,15 @@ async def _helpers(db, company: Company, day: date, now: datetime) -> dict[str, 
         for team_id in on_time:
             target, first, last = company.span(team_id, day)
             reached = percent(tally(led.inside(team_id), first, last))
-            text = 'belum ada yang jatuh tempo' if reached is None else f'{reached}% tepat waktu (minimal {target.goal}%)'
-            helpers.setdefault(target.helps.casefold(), []).append((company.teams[team_id].name, text))
+            result = 'belum ada yang jatuh tempo' if reached is None else f'{reached}% tepat waktu (minimal {target.goal}%)'
+            helpers.setdefault(target.helps.casefold(), []).append(
+                {'team': company.teams[team_id].name, 'target': '', 'result': result}
+            )
     return helpers
+
+
+def _helper(helper: dict, clean=str) -> str:
+    return f'{clean(helper["team"])}: {clean(" ".join(filter(None, (helper["target"], helper["result"]))))}'
 
 
 async def numbers_view(user_id: str) -> list[dict]:
@@ -336,7 +381,7 @@ async def numbers_view(user_id: str) -> list[dict]:
             'starts_on': row.starts_on if row.starts_on > today.isoformat() else None,
             'ends_on': row.ends_on,
             'helps': company.helped(row.helps),
-            'helped_by': [f'{team}: {text}' for team, text in helped_by],
+            'helped_by': [_helper(helper) for helper in helped_by],
             'waiting': not row.confirmed_by,
             'may_confirm': decides and not row.confirmed_by,
         })
@@ -375,14 +420,17 @@ async def numbers_week(user_id: str, sunday: date, now: datetime) -> tuple[list[
             else f'belum terbaca, targetnya {_goal(row)}.',
             value and earlier and f'{shown(earlier, row.unit)} {_when(row, before, False)}.' if _dated(row.source)
             else value and earlier and f'{"Bulan" if row.period == "month" else "Minggu"} sebelumnya {shown(earlier, row.unit)}.',
-            helped_by and f'Dibantu {_listed([f"{literal_text(who)}: {literal_text(text)}" for who, text in helped_by])}.',
+            helped_by and f'Dibantu {_listed([_helper(helper, literal_text) for helper in helped_by])}.',
         ))))
         # Too low in the middle of a month says nothing yet. Too high does.
         over = not _dated(row.source) or period_range(sunday, row.period)[1] <= sunday
-        if value and not _reached(row, value) and (over or not row.at_least):
+        judged = [value] if over or not row.at_least else []
+        # A month that ended this week was still open on the Monday before.
+        if _dated(row.source) and first > sunday - 6 * DAY and _runs(row, first - DAY):
+            judged.append(earlier)
+        if short := next((number for number in judged if number and not _reached(row, number)), None):
             missed.append({
-                'target': row.name, 'team': team, 'number': shown(value, row.unit), 'goal': _goal(row),
-                'helped_by': [f'{team}: {text}' for team, text in helped_by],
+                'target': row.name, 'team': team, 'number': shown(short, row.unit), 'goal': _goal(row), 'helped_by': helped_by,
             })
     return whole, teams, missed
 
@@ -411,12 +459,12 @@ async def read_due_numbers(app) -> None:
             async with get_async_db() as db:
                 company = await load_company(db)
             for row in company.numbers if company else ():
+                ended = (row.ends_on or '9999') < today.isoformat()
                 # V3 still gets corrections after a goal ended. A cell would show the next week or month by then.
-                late = row.confirmed_by and _dated(row.source) and row.ends_on and row.starts_on <= row.ends_on < today.isoformat()
-                if not _runs(row, today) and not (late and row.ends_on >= (today - _LATE).isoformat()):
+                if not row.confirmed_by or ended and not (_dated(row.source) and row.ends_on >= (today - _LATE).isoformat()):
                     continue
                 if row.next_read_at <= time() and await _claim(row.id):
-                    await _refresh(_build_request(app), company, row, date.fromisoformat(row.ends_on) if late else today)
+                    await _refresh(_build_request(app), row, date.fromisoformat(row.ends_on) if ended else today)
     except Exception:
         log.warning('Wilo number check failed')
 
@@ -433,22 +481,26 @@ async def _claim(number_id: str) -> bool:
     return bool(claimed.rowcount)
 
 
-async def _refresh(request, company: Company, row: WiloNumber, day: date) -> None:
+async def _refresh(request, row: WiloNumber, day: date) -> None:
     async with get_async_db() as db:
         due = await db.scalar(select(Chat.wilo_next_brief_at).where(Chat.id == _wilo_chat_id(row.set_by)))
-    if due is not None and due <= 0:
-        return  # They paused Wilo, which stops everything it does with their access.
+        company = await load_company(db)  # A run takes a while, and someone can lose their team meanwhile.
     try:
+        if due is not None and due <= 0:
+            raise NumberError('paused')  # That stops everything Wilo does with their access.
         user, model = await _owner_model(request, row.set_by)
-        if not model or due is None or not _may_set(company, row.set_by, row.team_id):
+        if not model or due is None or not company or not _may_set(company, row.set_by, row.team_id):
             raise NumberError('access')
-        early = day - period_range(day, row.period)[0] < _LATE
+        # Also the week or month before, while V3 still corrects it, or when nobody could read it after it ended.
+        read_on = datetime.fromtimestamp(row.read_at, WIB).date()
+        early = min(day, read_on) - period_range(day, row.period)[0] < _LATE
         found = await _read_number(request, user, model, row.source, row.period, day, before=early)
-        # A cell can lose its % and V3 can change a unit. Then the goal means something else.
-        if (found['unit'] != row.unit) if 'dataset' in row.source else (found['unit'] == '%') != (row.unit == '%'):
+        # A cell can lose its % or get shortened, and V3 can change a unit. Then the goal means something else.
+        if (found['unit'] != row.unit) if 'dataset' in row.source else found['source']['after'] != row.source['after']:
             raise NumberError('number')
+        readings = {start: value for start, value in {**row.readings, **found['readings']}.items() if value is not None}
         values = {
-            'readings': dict(sorted({**row.readings, **found['readings']}.items())[-_KEEP:]),
+            'readings': dict(sorted(readings.items())[-_KEEP:]),
             'source': found['source'], 'partial': found['partial'], 'read_at': int(time()), 'problem': None,
         }
     except Exception as error:
@@ -468,6 +520,10 @@ async def answer_proposal(user_id: str, number_id: str, answer: Literal['confirm
     today = datetime.now(WIB).date()
     async with get_async_db() as db:
         company = await load_company(db)
+    if not company:
+        return False
+    async with _changing(company.top) as db:
+        company = await load_company(db)
         row = next((row for row in company.numbers if row.id == number_id and not row.confirmed_by), None) if company else None
         if not row or not company.leads(user_id, row.team_id) and (answer == 'confirmed' or row.set_by != user_id):
             return False
@@ -476,6 +532,10 @@ async def answer_proposal(user_id: str, number_id: str, answer: Literal['confirm
         if answer == 'confirmed':
             versions = _versions(company, row.team_id, row.name, today)
             starts_on = _starts(versions, today)
+            if (row.ends_on or '9999') < starts_on.isoformat():
+                raise BlockerChanged('Target ini akan berakhir sebelum bisa mulai. Tolak, lalu minta usulan baru.')
+            if not _may_set(company, row.set_by, row.team_id):
+                raise BlockerChanged('Pengusulnya tidak lagi memimpin divisi, jadi angkanya tidak bisa dibaca. Tolak, lalu minta usulan baru.')
             changed = await db.execute(update(WiloNumber).where(*still).values(
                 confirmed_by=user_id, confirmed_at=int(time()), starts_on=starts_on.isoformat(),
             ))
@@ -548,7 +608,8 @@ async def manage_number_target(
     :param filters: For V3, optional. Such as [{"field": "aging_bucket", "values": ["overdue_91_plus"]}]
     :param date_basis: For V3, optional. Another date basis from query_metadata, or current_receivables
     :param sheet: For a sheet. The full link
-    :param cell: For a sheet. One cell such as Ringkasan!B4, or one column such as Data!C2:C, whose last filled cell counts
+    :param cell: For a sheet, with the name of its tab. One cell such as Ringkasan!B4, or one column such as Data!C2:C,
+        whose last filled cell counts
     :param decimals: For a sheet, only after they said how to read a number such as 1.250. comma or point
     :param unit: For a sheet, optional. A short unit such as unit, kg or hari
     :param ends_on: For set, optional. The last day as YYYY-MM-DD, for a goal with an end
@@ -590,7 +651,8 @@ def _source(given: dict) -> dict | str:
     if given['sheet']:
         link, cell = _SHEET.fullmatch(given['sheet'].strip()), given['cell'].strip()
         if not link or not _CELL.fullmatch(cell):
-            return 'Ask for the full Google Sheets link, and one cell such as Ringkasan!B4 or one column such as Data!C2:C.'
+            return ('Ask for the full Google Sheets link, and for one cell with the name of its tab such as Ringkasan!B4, '
+                    'or one column such as Data!C2:C.')
         return {'sheet': link[1], 'cell': cell, 'comma': {'comma': True, 'point': False}.get(given['decimals'])}
     filters = given['filters'] or []
     if not given['measure'].strip() or not all(
@@ -650,10 +712,10 @@ async def _manage_number(method, name, team, goal, better, period, given, unit, 
     )
     if await tapped(ask, card) != 'Simpan':
         return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
-    async with get_async_db() as db:
+    async with _changing(team_id) as db:
         latest = await load_company(db)
         if not latest or not latest.leads(user_id, team_id) or (
-            versions and [row.id for row in _versions(latest, team_id, name, today)] != [row.id for row in versions]
+            versions and _state(_versions(latest, team_id, name, today)) != _state(versions)
         ):
             return {'saved': False, 'reason': _CHANGED}
         if method == 'stop':
@@ -687,11 +749,14 @@ async def _set(
     if isinstance(source := _source(given), str):
         return {'error': source}
     proposes = not company.leads(user_id, team_id)
-    starts_on = today if proposes else _starts(versions, today)
+    starts_on = _starts(versions, today)
+    # A change keeps the link that the leader made before.
+    helps = helps or (company.helped(versions[-1].helps) if versions else None)
     try:
-        if ends_on and date.fromisoformat(ends_on) < starts_on:
-            raise ValueError
+        ends_on = date.fromisoformat(ends_on).isoformat() if ends_on else None
     except ValueError:
+        ends_on = ''
+    if ends_on is not None and ends_on < starts_on.isoformat():
         return {'error': f'Ask for the last day as YYYY-MM-DD, on {starts_on.isoformat()} or later.'}
     async with get_async_db() as db:
         approvers = await names_of(db, company.owners(company.top))
@@ -705,12 +770,14 @@ async def _set(
         )
     except NumberError as error:
         return {'saved': False, 'error': _ASK[error.problem].format(app='Google Sheets' if 'sheet' in source else 'ERP')}
+    if not (readings := {start: value for start, value in found['readings'].items() if value is not None}):
+        return {'saved': False, 'error': _ASK['names']}  # V3 averages nothing at all here.
     now = int(time())
     row = WiloNumber(
         id=str(uuid4()), team_id=team_id, name=name, source=found['source'], at_least=better == 'higher', goal=str(goal),
         unit=found['unit'] or re.sub(r'[^\w³²/ ]', '', unit).strip()[:12], period=period, helps=helps,
-        starts_on=starts_on.isoformat(), ends_on=ends_on or None, set_by=user_id, set_at=now,
-        confirmed_by=None if proposes else user_id, confirmed_at=None if proposes else now, readings=found['readings'],
+        starts_on=(today if proposes else starts_on).isoformat(), ends_on=ends_on, set_by=user_id, set_at=now,
+        confirmed_by=None if proposes else user_id, confirmed_at=None if proposes else now, readings=readings,
         partial=found['partial'], read_at=now, next_read_at=now + READ_SECONDS,
     )
     if await tapped(ask, _card(company, row, versions, sorted(approvers.values()), today)) != 'Simpan':
@@ -726,7 +793,8 @@ def _card(company: Company, row: WiloNumber, versions: list[WiloNumber], approve
     value, earlier, first, before = _around(row, today)
     parts = (
         f'{row.name}: {_goal(row)}, dihitung per {"bulan" if row.period == "month" else "minggu"}.',
-        f'Angkanya {shown(value, row.unit)} {_when(row, first, True)}'
+        (f'Angkanya {shown(value, row.unit)} {_when(row, first, True)}' if value
+         else f'Belum ada angkanya {_when(row, first, True).removeprefix("sejauh ini ")}')
         + (f', dan {shown(earlier, row.unit)} {_when(row, before, False)}.' if earlier else '.'),
         f'Sumbernya {_origin(row)[0]}, dibaca dengan akses kamu.',
         row.partial and 'V3 hanya menghitung pelanggan yang ditugaskan ke kamu.',
@@ -735,7 +803,8 @@ def _card(company: Company, row: WiloNumber, versions: list[WiloNumber], approve
         row.ends_on and f'Berakhir {day_text(date.fromisoformat(row.ends_on), today)}.',
         row.helps and f'Membantu target perusahaan “{row.helps}”.',
         'Semua kepala divisi melihat angkanya.' if whole else
-        f'Semua orang di tim {team} dan {"semua kepala divisi" if row.helps else "pimpinan di atasnya"} melihat angkanya.',
+        f'Semua orang di tim {team}{", pimpinan di atasnya dan semua kepala divisi" if row.helps else " dan pimpinan di atasnya"} '
+        'melihat angkanya.',
     )
     return confirm_card(
         f'Target {"perusahaan" if whole else f"tim {team}"}', ' '.join(filter(None, parts)),
@@ -749,13 +818,13 @@ async def _save(row: WiloNumber, versions: list[WiloNumber], today: date) -> boo
     """Save what was just confirmed. False when they lost the team meanwhile, or someone else changed this target."""
     from open_webui.models.notifications import emit_changes, insert_notifications
 
-    async with get_async_db() as db:
+    async with _changing(row.team_id) as db:
         company = await load_company(db)
         rights = company and (company.leads if row.confirmed_by else lambda *who: _may_set(company, *who))
         if not company or not rights(row.set_by, row.team_id):
             return False
         latest = _versions(company, row.team_id, row.name, today)
-        if [version.id for version in latest] != [version.id for version in versions]:
+        if _state(latest) != _state(versions):
             return False
         who, whole = (await names_of(db, [row.set_by])).get(row.set_by, 'Pimpinan'), row.team_id == company.top
         if row.confirmed_by:
@@ -765,9 +834,10 @@ async def _save(row: WiloNumber, versions: list[WiloNumber], today: date) -> boo
             message = f'{who} menetapkan target {team} “{row.name}”. Angkanya ada di Aktivitas Wilo.'
         else:
             # A corrected proposal takes the place of the one before.
-            await db.execute(delete(WiloNumber).where(
-                WiloNumber.set_by == row.set_by, WiloNumber.confirmed_by.is_(None), WiloNumber.name == row.name
-            ))
+            await db.execute(delete(WiloNumber).where(WiloNumber.id.in_([
+                old.id for old in company.numbers
+                if old.set_by == row.set_by and not old.confirmed_by and old.name.casefold() == row.name.casefold()
+            ])))
             readers = company.owners(company.top)
             message = f'{who} mengusulkan target perusahaan “{row.name}”. Setujui atau tolak di Aktivitas Wilo.'
         # Without the numbers: a message stays in the inbox after someone leaves the team.

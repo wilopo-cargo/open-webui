@@ -151,7 +151,7 @@ async def _check_logins(request):
 
 async def _check_feedback(request, private_id):
     from open_webui.internal.db import get_async_db_context
-    from open_webui.models.wilo import WiloBlocker, WiloItem, WiloTip, delete_wilo_work
+    from open_webui.models.wilo import WiloBlocker, WiloItem, WiloNumber, WiloTip, delete_wilo_work
 
     ordinary = (await request('POST', FEEDBACK, OWNER, body={
         'type': 'rating', 'meta': {'chat_id': ORDINARY},
@@ -201,6 +201,16 @@ async def _check_feedback(request, private_id):
         async with get_async_db_context() as db:
             await delete_wilo_work(OWNER, db)
             await db.commit()
+    # A number target belongs to a team, so it stays when the account of whoever set it goes.
+    async with get_async_db_context() as db:
+        db.add(number := WiloNumber(
+            id='number', team_id='team', name=SECRET, source={}, unit='IDR', at_least=False, goal='1', period='month',
+            starts_on='2027-01-01', set_by=OWNER, set_at=1, readings={}, partial=False, next_read_at=1,
+        ))
+        await db.commit()
+        await request('GET', RAW_EXPORT, expected=403)
+        await db.delete(number)
+        await db.commit()
     exported = (await request('GET', RAW_EXPORT)).content
     assert exported.startswith(b'SQLite format 3\0') and SECRET.encode() not in exported
 
