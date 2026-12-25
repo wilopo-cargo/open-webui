@@ -6,6 +6,7 @@ from datetime import datetime
 
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_blockers import blockers_view
+from open_webui.utils.wilo_numbers import numbers_week
 from open_webui.utils.wilo_summary import week_note
 from open_webui.utils.wilo_targets import DAY, MONTHS, percent, tally, teams_led
 
@@ -52,10 +53,14 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
             'team': name, 'period': month if monthly else 'minggu lalu', **score, 'percent_on_time': reached,
             'goal_percent': target.goal, 'percent_the_period_before': earlier, 'still_late_now': still_late,
         })
+    company, numbers, missed = await numbers_week(user_id, sunday, now)
+    lines += [f'- {line}' for line in numbers]
     blockers = [row for row in blockers if row['open'] and not row['mine']]
-    if not lines and not blockers:
+    parts = ['Target perusahaan:\n\n' + '\n'.join(f'- {line}' for line in company)] if company else []
+    if lines:
+        parts.append('Minggu lalu di tim kamu:\n\n' + '\n'.join(lines))
+    if not parts and not blockers:
         return None
-    parts = ['Minggu lalu di tim kamu:\n\n' + '\n'.join(lines)] if lines else []
     if blockers:
         causes = Counter(row['reason'] for row in blockers).most_common()
         parts.append(
@@ -66,6 +71,7 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
     theirs = [row for row in blockers if row['may_answer']]
     facts = {
         'teams': teams,
+        'missed_numbers': missed,
         'blockers': [
             {
                 'reason': row['reason'], 'text': row['text'], 'answered': row['status'] == 'confirmed',
@@ -74,7 +80,7 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
             for row in theirs[:_BLOCKERS_READ]
         ],
     }
-    return '\n\n'.join(parts), facts if theirs or attention else None
+    return '\n\n'.join(parts), facts if theirs or attention or missed else None
 
 
 async def _read_week(user_id: str, now: datetime) -> tuple[str, dict | None] | None:

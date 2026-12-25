@@ -66,7 +66,12 @@ export const updateChatConfig = async (token: string, config: object) => {
 	return res;
 };
 
-export const WILO_TOOLKITS = { gmail: 'Gmail', googlecalendar: 'Google Calendar', erp: 'ERP' };
+export const WILO_TOOLKITS = {
+	gmail: 'Gmail',
+	googlecalendar: 'Google Calendar',
+	googlesheets: 'Google Sheets',
+	erp: 'ERP'
+};
 export type WiloToolkit = keyof typeof WILO_TOOLKITS;
 export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect' };
 export type WiloBrief = 'new' | 'enabled' | 'paused';
@@ -83,11 +88,40 @@ export type WiloRequest = {
 	late: boolean;
 };
 export type WiloScore = { on_time: number; late: number; unknown: number; excluded: number };
-type WiloPromise = { team: string; due_days: number; goal: number; period: 'week' | 'month' };
+type WiloPromise = {
+	team: string;
+	due_days: number;
+	goal: number;
+	period: 'week' | 'month';
+	helps: string | null; // The company target it helps.
+};
 export type WiloTarget = WiloPromise & {
 	now: WiloScore;
 	before: (WiloScore & WiloPromise) | null;
 	next: { starts_on: string; goal: null } | ({ starts_on: string } & WiloPromise) | null;
+};
+// A target for a number in V3 or a sheet. The texts are ready to show, because the brief uses the same ones.
+export type WiloNumber = {
+	id: string;
+	name: string;
+	team: string;
+	company: boolean;
+	goal: string;
+	now: string | null;
+	reached: boolean | null;
+	before: string | null;
+	from: string;
+	url: string | null;
+	partial: boolean; // V3 counted only the customers assigned to the person who set it.
+	set_by: string;
+	read_at: number | null;
+	problem: string | null;
+	starts_on: string | null; // Set while it still has to start.
+	ends_on: string | null;
+	helps: string | null; // The company target it helps.
+	helped_by: string[];
+	waiting: boolean; // A proposal for the company.
+	may_confirm: boolean;
 };
 export type WiloTeam = {
 	id: string;
@@ -199,6 +233,7 @@ export type WiloActivity = {
 		cases: (WiloRequest & WiloExclusion & { state: 'on_time' | 'late' | 'unknown' | 'excluded' })[];
 	} | null;
 	teams?: WiloTeam[]; // Only when asked for.
+	numbers?: WiloNumber[]; // Comes with the teams.
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
 	tips?: WiloTips | null; // The same.
 	daytime: boolean;
@@ -227,6 +262,7 @@ async function wiloRequest<T>(
 		| WiloTipShare
 		| WiloTipChange
 		| { text: string }
+		| { answer: 'confirmed' | 'rejected' }
 		| { team_id: string; reader: string; reads: boolean },
 	signal?: AbortSignal
 ): Promise<T> {
@@ -298,6 +334,15 @@ export const changeWiloTip = (token: string, id: string, change: WiloTipChange) 
 		`tips/${encodeURIComponent(id)}`,
 		'POST',
 		change,
+		AbortSignal.timeout(10000)
+	);
+
+export const answerWiloProposal = (token: string, id: string, answer: 'confirmed' | 'rejected') =>
+	wiloRequest<Pick<WiloActivity, 'numbers'>>(
+		token,
+		`numbers/${encodeURIComponent(id)}`,
+		'POST',
+		{ answer },
 		AbortSignal.timeout(10000)
 	);
 
