@@ -19,7 +19,11 @@
 	onMount(async () => {
 		if (!supported) return;
 		const worker = await navigator.serviceWorker.getRegistration(scope);
-		endpoint = (await worker?.pushManager.getSubscription())?.endpoint ?? '';
+		const own = await worker?.pushManager.getSubscription();
+		const key = String.fromCharCode(...new Uint8Array(own?.options.applicationServerKey ?? []));
+		// One for an earlier key of this server gets nothing any more, so it counts as switched off.
+		if (own && btoa(key).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === push.key)
+			endpoint = own.endpoint;
 	});
 
 	async function change(worker: ServiceWorkerRegistration | undefined, wanted: boolean) {
@@ -43,8 +47,12 @@
 		error = '';
 		try {
 			if (on) return await change(await navigator.serviceWorker.getRegistration(scope), false);
-			if ((await Notification.requestPermission()) !== 'granted') {
-				error = 'Browser ini memblokir notifikasi. Izinkan dulu di pengaturan browser, lalu coba lagi.';
+			const permission = await Notification.requestPermission();
+			if (permission !== 'granted') {
+				error =
+					permission === 'denied'
+						? 'Browser ini memblokir notifikasi. Izinkan dulu di pengaturan browser, lalu coba lagi.'
+						: 'Notifikasi belum diizinkan. Coba lagi, lalu pilih izinkan.';
 				return;
 			}
 			await navigator.serviceWorker.register(`/wilo-push.js?chat=${push.chat}`, { scope });
@@ -81,8 +89,8 @@
 				role="switch"
 				aria-label="Notifikasi di perangkat ini"
 				aria-checked={on}
-				class="{buttonClass} shrink-0 border border-base-200 dark:border-base-700"
-				disabled={pending}
+				class="{buttonClass} shrink-0 border border-base-200 aria-disabled:opacity-50 dark:border-base-700"
+				aria-disabled={pending}
 				on:click={toggle}
 			>
 				{on ? 'Aktif' : 'Nonaktif'}

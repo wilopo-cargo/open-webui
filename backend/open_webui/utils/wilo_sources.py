@@ -196,8 +196,8 @@ def _note(name: str, data: dict, today: date) -> str:
         case 'no_owner':
             overdue = f', {data["count"]} invoice lewat jatuh tempo' if data['count'] else ''
             return f'transaksi terakhir {day}{overdue}'
-        case _:
-            return f'sejak {data["state"]}' if data['state'] else ''
+        case 'wa_waiting':
+            return f'menunggu sejak {day} pukul {datetime.fromisoformat(data["state"]):%H.%M}'
 
 
 def _open(items, modes: dict[str, Mode], now: int) -> dict[str, list[WiloItem]]:
@@ -287,10 +287,22 @@ async def urgent_sources(user_id: str | None = None) -> dict[str, Mode]:
     return {name: mode for name, mode in modes.items() if name in SOURCES and SOURCES[name].when == 'urgent'}
 
 
-async def urgent_lines(db, user_id: str, modes: dict[str, Mode], now: datetime, activity: dict) -> str | None:
-    items = await db.scalars(
-        select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.status == 'open', WiloItem.told_at.is_(None))
+def urgent_items(names: list[str], now: int) -> tuple:
+    """What came in and still waits, says a check of this hour. After a day it is no news, and the brief has it."""
+    return (
+        WiloItem.status == 'open', WiloItem.told_at.is_(None), WiloItem.verdict.is_distinct_from('wrong'),
+        WiloItem.last_seen_at > now - 3600, WiloItem.first_seen_at.between(now - 86400, now),
+        or_(*(WiloItem.source_key.startswith(f'{name}:') for name in names)),
     )
+
+
+async def urgent_lines(db, user_id: str, modes: dict[str, Mode], now: datetime, activity: dict) -> str | None:
+    names = [name for name in modes if SOURCES[name].when == 'urgent']
+    # Locked in the order in which a check saves them, so the two never wait for each other.
+    items = list(await db.scalars(
+        select(WiloItem).where(WiloItem.user_id == user_id, *urgent_items(names, int(now.timestamp())))
+        .order_by(WiloItem.id).with_for_update()
+    )) if names else []
     if not (found := _untold(items, modes, now, ('urgent',))):
         return None
     activity['telling'] = [item.id for rows in found.values() for item in rows]
