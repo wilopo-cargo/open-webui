@@ -44,6 +44,7 @@ export type WiloTargetsConfig = {
 	holidays: string[];
 	blockers: boolean;
 	tips: boolean;
+	questions: boolean;
 	uncounted: string[];
 };
 

@@ -15,9 +15,10 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.wilo import WiloAction, WiloBlocker, WiloDevice, WiloEmployee, WiloItem, WiloTip
+from open_webui.models.wilo import WiloAction, WiloBlocker, WiloDevice, WiloEmployee, WiloItem, WiloQuestion, WiloTip
 from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, literal_text
+from open_webui.utils.wilo_ask import brief_questions
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_numbers import waiting_proposals
 from open_webui.utils.wilo_sources import (
@@ -148,6 +149,12 @@ async def _forget(now: int) -> None:
             delete(WiloTip).where(WiloTip.team_id.is_(None), or_(~uses_wilo, WiloTip.created_at < now - DRAFT_SECONDS))
         )
         await db.execute(delete(WiloAction).where(WiloAction.at < now - KEEP_CLOSED_SECONDS))
+        uses_wilo = select(Chat.user_id).where(Chat.wilo_next_brief_at.is_not(None))
+        last = func.coalesce(WiloQuestion.answered_at, WiloQuestion.asked_at)
+        await db.execute(delete(WiloQuestion).where(or_(
+            WiloQuestion.author_id.not_in(uses_wilo), WiloQuestion.to_user_id.not_in(uses_wilo),
+            last < now - KEEP_CLOSED_SECONDS,
+        )))
         await db.commit()
 
 
@@ -512,7 +519,7 @@ async def brief_requests(user, model, now: datetime, activity: dict) -> str | No
         company = await load_company(db)
         news = await target_news(db, company, user.id, told_at, now.date()) if company else []
     parts = (
-        *map(literal_text, news), company and waiting_proposals(company, user.id), await brief_blockers(user.id, now), await _brief_lists(user, model, now, activity),
+        *map(literal_text, news), company and waiting_proposals(company, user.id), await brief_blockers(user.id, now), await brief_questions(user.id, now), await _brief_lists(user, model, now, activity),
         await brief_tips(user.id, now, activity),
     )
     return '\n\n'.join(filter(None, parts)) or None
