@@ -41,6 +41,8 @@ export type ComposerToolApproval = {
 	callId: string;
 	name: string;
 	arguments?: unknown;
+	/** Only this person can allow it, after seeing all of it. */
+	explicit: boolean;
 	resolve: (approved: boolean) => Promise<void>;
 };
 

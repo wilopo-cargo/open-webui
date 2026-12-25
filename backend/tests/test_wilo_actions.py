@@ -133,6 +133,7 @@ def _check_titles():
         ('task_reassign', {'task': 'Revisi', 'assignee': 'Sari'}, 'Alihkan tugas Revisi ke Sari'),
         ('task_close', {'task': '{lead} %s'}, 'Tutup tugas {lead} %s'),
         ('task_close', {}, 'Tutup tugas '),
+        ('revision_draft', {'customer': 'PT Contoh', 'items': '71:A\n72:B'}, 'Buat draf revisi harga PT Contoh, 2 item'),
     ):
         assert action_title(tool, arguments) == title, title
 

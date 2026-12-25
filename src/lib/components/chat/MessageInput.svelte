@@ -135,7 +135,7 @@
 	import StatusDetails from './StatusDetails.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
 	import { machineIdOf } from '$lib/utils/machines';
-	import { getToolApprovalFields } from './Messages/structuredOutput';
+	import { getToolApprovalFields, showHidden } from './Messages/structuredOutput';
 
 	const { models, temporary, isWilo, getCurrentDirectory, composerToolApproval } = getChatContext();
 
@@ -224,6 +224,19 @@
 			resolvingComposerApproval = false;
 		}
 	};
+
+	let seenApproval = ''; // The call whose values were on screen up to the last one.
+
+	function seenToTheEnd(values: HTMLElement, callId: string) {
+		const check = () => {
+			if (values.scrollHeight - values.scrollTop - values.clientHeight < 4) seenApproval = callId;
+		};
+		const observer = new ResizeObserver(check);
+		observer.observe(values);
+		values.addEventListener('scroll', check, { passive: true });
+		check();
+		return { destroy: () => observer.disconnect() };
+	}
 
 	$: composerSurface = `rounded-3xl border ${
 		$temporary
@@ -2254,6 +2267,7 @@
 						{#if $composerToolApproval}
 							{@const approval = $composerToolApproval}
 							{@const fields = getToolApprovalFields(approval.arguments)}
+							{@const unseen = approval.explicit && fields.length > 0 && seenApproval !== approval.callId}
 							<section
 								aria-label={$i18n.t('Waiting for approval')}
 								class="w-full px-3 py-2.5 {composerSurface}"
@@ -2262,10 +2276,18 @@
 									{$i18n.t('Waiting for approval')}
 								</p>
 								<p class="mt-0.5 text-xs wrap-anywhere text-base-500 dark:text-base-400">
-									{approval.name || $i18n.t('Tool call')}
+									{showHidden(approval.name) || $i18n.t('Tool call')}
 								</p>
 								{#if fields.length}
-									<dl class="mt-1.5 max-h-32 space-y-1 overflow-y-auto text-sm">
+									{#key approval.callId}
+									<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+									<dl
+										use:seenToTheEnd={approval.callId}
+										tabindex="0"
+										class="mt-1.5 space-y-1 overflow-y-auto text-sm {approval.explicit
+											? 'max-h-[40dvh]'
+											: 'max-h-32'}"
+									>
 										{#each fields as { label, value }}
 											<div class="flex items-baseline gap-1.5">
 												<dt
@@ -2293,11 +2315,18 @@
 											</div>
 										{/each}
 									</dl>
+									{/key}
+								{/if}
+								{#if unseen}
+									<p id="{inputId}-approval-unseen" class="mt-1.5 text-xs text-base-600 dark:text-base-400">
+										{$i18n.t('Scroll down to see all of it first')}
+									</p>
 								{/if}
 								<div class="mt-2.5 flex w-full gap-2">
 									<button
 										type="button"
-										disabled={resolvingComposerApproval}
+										disabled={resolvingComposerApproval || unseen}
+										aria-describedby={unseen ? `${inputId}-approval-unseen` : undefined}
 										class="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-green-600/40 bg-green-600/10 px-2 text-sm font-semibold text-green-800 transition-colors hover:bg-green-600/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600 disabled:opacity-60 dark:text-green-300"
 										on:click={() => resolveComposerApproval(true)}
 									>
