@@ -7,7 +7,6 @@ import re
 import subprocess
 import sys
 import tempfile
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -27,7 +26,7 @@ class Watch(Shop):
     """Late containers and overdue invoices are on. Only the first is urgent. The push services are fake."""
 
     async def __aenter__(self):
-        import httpx
+        import aiohttp
 
         await super().__aenter__()
         from open_webui.models.chats import _wilo_chat_id
@@ -35,16 +34,16 @@ class Watch(Shop):
 
         self.urgent, self.chat_of, self.pushes, self.answers = wilo_urgent, _wilo_chat_id, [], {}
 
-        def answer(request):
-            self.pushes.append(request)
-            if (status := self.answers.get(str(request.url), 201)) is None:
-                raise httpx.ConnectError('down')
-            return httpx.Response(status)
+        async def post(url, *, headers, allow_redirects, timeout):
+            assert allow_redirects is False and timeout.total == 10
+            self.pushes.append((url, headers))
+            if (status := self.answers.get(url, 201)) is None:
+                raise aiohttp.ClientConnectionError('down')
+            return SimpleNamespace(status=status, closed=False, close=lambda: None)
 
-        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(answer))
         for name, value in (
             ('datetime', self.clock.datetime()), ('time', self.clock.time), ('_owner_model', wilo._owner_model),
-            ('httpx', SimpleNamespace(AsyncClient=client, HTTPError=httpx.HTTPError)),
+            ('get_session', AsyncMock(return_value=SimpleNamespace(post=post))),
         ):
             self.patches.enter_context(patch.object(wilo_urgent, name, value))
         await self.switch(container_delayed='on', invoice_overdue='on')
@@ -239,10 +238,10 @@ async def _check_devices():
         w.answers = {FCM: None, APPLE: 410, 'https://updates.push.services.mozilla.com/wpush/v2/x': 500}
         await w.late(30)
         assert len(await w.post()) == 1 and len(w.pushes) == 4
-        for request in w.pushes:
-            assert request.method == 'POST' and request.content == b'' and request.headers['ttl'] == '14400'
-            token, key = re.fullmatch(r'vapid t=([^,]+), k=(.+)', request.headers['authorization']).groups()
-            origin = f'https://{request.url.host}'
+        for url, headers in w.pushes:
+            assert headers['TTL'] == '14400'
+            token, key = re.fullmatch(r'vapid t=([^,]+), k=(.+)', headers['Authorization']).groups()
+            origin = 'https://' + url.split('/')[2]
             claims = jwt.decode(token, public, algorithms=['ES256'], audience=origin, options={'verify_exp': False})
             assert key == view['key'] and claims['exp'] == int(w.clock.time()) + 12 * 3600
             assert claims['sub'].startswith(('https://', 'mailto:')), claims

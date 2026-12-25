@@ -11,7 +11,7 @@ from time import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import httpx
+import aiohttp
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -23,6 +23,7 @@ from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_ch
 from open_webui.models.config import Config
 from open_webui.models.wilo import WiloDevice, WiloItem
 from open_webui.runs import has_active_runs
+from open_webui.utils.session_pool import cleanup_response, get_session
 from open_webui.utils.wilo import WIB, _owner_model, idle_wilo_leaf, reload_wilo_chat
 from open_webui.utils.wilo_sources import mark_told, source_modes, urgent_lines, urgent_sources
 from open_webui.utils.wilo_targets import HOLIDAYS_KEY
@@ -153,25 +154,27 @@ async def push(user_id: str) -> None:
     key, public, gone = _push_key(), _public_key(), []
     owner = str(await Config.get('webui.url') or '')
     subject = owner if owner.startswith('https://') else 'mailto:admin@localhost'
+    session = await get_session()
 
-    async def send(client, id: str, endpoint: str) -> None:
+    async def send(id: str, endpoint: str) -> None:
         url = urlsplit(endpoint)
         claims = {'aud': f'https://{url.netloc}', 'exp': int(time()) + 12 * 3600, 'sub': subject}
+        response = None
         try:
-            response = await client.post(endpoint, headers={
+            response = await session.post(endpoint, headers={
                 'Authorization': f'vapid t={jwt.encode(claims, key, algorithm="ES256")}, k={public}',
                 'TTL': str(_KEEP_SECONDS), 'Urgency': 'high',
-            })
-        except httpx.HTTPError:
+            }, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10))
+            if response.status in (404, 410):
+                gone.append(id)
+            elif response.status >= 300:
+                log.warning('Wilo push refused by %s: %s', url.netloc, response.status)
+        except (aiohttp.ClientError, TimeoutError):
             log.warning('Wilo push service unreachable: %s', url.netloc)
-            return
-        if response.status_code in (404, 410):
-            gone.append(id)
-        elif response.status_code >= 300:
-            log.warning('Wilo push refused by %s: %s', url.netloc, response.status_code)
+        finally:
+            await cleanup_response(response)
 
-    async with httpx.AsyncClient(follow_redirects=False, timeout=10, trust_env=False) as client:
-        await asyncio.gather(*(send(client, id, endpoint) for id, endpoint in devices.items()))
+    await asyncio.gather(*(send(id, endpoint) for id, endpoint in devices.items()))
     if gone:  # The browser was removed, or its owner took the permission away.
         async with get_async_db() as db:
             await db.execute(delete(WiloDevice).where(WiloDevice.id.in_(gone)))
