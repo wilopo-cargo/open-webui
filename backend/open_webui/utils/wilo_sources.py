@@ -39,13 +39,16 @@ class Source:
     page: str  # The page in V3, by record ID.
     when: Literal['daily', 'monday', 'urgent'] = 'daily'
     named_by: Literal['label', 'customer', 'both'] = 'both'
+    hint: str = ''  # What the person should know before they do something.
     most: int = 20  # Rows in Aktivitas.
     a_day: int | None = None  # New ones in one brief. The rest waits for the next days.
 
 
 SOURCES = {
     'wa_waiting': Source('Customer menunggu balasan WhatsApp', 'customer/{}/show', 'urgent', 'customer'),
-    'container_delayed': Source('Kontainer terlambat', 'container/{}', 'urgent', 'label'),
+    'container_delayed': Source(
+        'Kontainer terlambat', 'container/{}', 'urgent', 'label', 'Customernya sudah dapat broadcast dari V3.'
+    ),
     'invoice_overdue': Source('Invoice lewat jatuh tempo', 'invoice/{}/show'),
     'invoice_due': Source('Invoice segera jatuh tempo', 'invoice/{}/show'),
     'deal_late': Source('Deal lewat tanggal perkiraan', 'lead/{}/show', named_by='label'),
@@ -233,7 +236,8 @@ def _lines(found: dict[str, list[WiloItem]], now: datetime) -> list[str]:
         named = [f'[{literal_text(item.title)}]({_link(name, item)}) {literal_text(_note(name, item.data, now.date()))}'
                  for item in rows[:_NAMED]]
         rest = [f'{len(rows) - _NAMED} lainnya'] if len(rows) > _NAMED else []
-        lines.append(f'- {SOURCES[name].title} ({len(rows)}): {"; ".join(named + rest)}')
+        hint = f'. {SOURCES[name].hint}' if SOURCES[name].hint else ''
+        lines.append(f'- {SOURCES[name].title} ({len(rows)}): {"; ".join(named + rest)}{hint}')
     return lines
 
 
@@ -252,6 +256,25 @@ async def brief_sources(user_id: str, now: datetime, activity: dict) -> str | No
     activity['telling'] = [item.id for rows in shown.values() for item in rows]
     more = '\n- Yang lain ada di Aktivitas' if len(found) > len(shown) else ''
     return 'Yang baru di V3 untuk kamu:\n\n' + '\n'.join(_lines(shown, now)) + more
+
+
+async def urgent_sources(user_id: str | None = None) -> dict[str, Mode]:
+    """The urgent sources that someone gets, or without a person the setting of each."""
+    if user_id:
+        modes = await source_modes(user_id)
+    else:
+        modes = {name: setting.get('mode') for name, setting in (await Config.get(SOURCES_KEY) or {}).items()}
+    return {name: mode for name, mode in modes.items() if name in SOURCES and SOURCES[name].when == 'urgent'}
+
+
+async def urgent_lines(db, user_id: str, modes: dict[str, Mode], now: datetime, activity: dict) -> str | None:
+    items = await db.scalars(
+        select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.status == 'open', WiloItem.told_at.is_(None))
+    )
+    if not (found := _untold(items, modes, now, ('urgent',))):
+        return None
+    activity['telling'] = [item.id for rows in found.values() for item in rows]
+    return 'Ini baru masuk dan perlu kamu lihat sekarang:\n\n' + '\n'.join(_lines(found, now))
 
 
 async def mark_told(db, user_id: str, activity: dict) -> None:

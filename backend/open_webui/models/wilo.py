@@ -132,10 +132,22 @@ class WiloTip(Base):
     suggested_at = Column(BigInteger, nullable=True)  # When Wilo first showed it to someone else who was stuck.
 
 
+class WiloDevice(Base):
+    """A browser in which someone wants a notification when Wilo posts something urgent."""
+
+    __tablename__ = 'wilo_device'
+
+    id = Column(Text, primary_key=True)
+    user_id = Column(Text, nullable=False)
+    endpoint = Column(Text, nullable=False, unique=True)  # Its address at Google, Apple, Mozilla or Microsoft.
+    created_at = Column(BigInteger, nullable=False)
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
+    await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
     # What they shared stays with their team.
     await db.execute(delete(WiloTip).where(WiloTip.author_id == user_id, WiloTip.team_id.is_(None)))

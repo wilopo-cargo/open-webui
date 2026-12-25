@@ -28,6 +28,7 @@
 	} from '$lib/apis/chats';
 	import Modal from '../common/Modal.svelte';
 	import SettingsSelect from '../common/SettingsSelect.svelte';
+	import WiloNotifications from './WiloNotifications.svelte';
 
 	export let pausePending = false;
 
@@ -145,8 +146,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				const { teams, numbers, blockers, tips } = activity ?? {};
-				activity = { teams, numbers, blockers, tips, ...latest };
+				const { teams, numbers, blockers, tips, push } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, push, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -662,6 +663,8 @@
 					Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
 				</p>
 			</div>
+
+			{#if activity.push}<WiloNotifications bind:push={activity.push} {token} {buttonClass} />{/if}
 
 			<div class="space-y-3 border-t border-base-200 pt-3 dark:border-base-800">
 				<h3 class="font-medium">Tindak lanjut</h3>
