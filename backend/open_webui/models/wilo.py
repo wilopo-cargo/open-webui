@@ -155,6 +155,21 @@ class WiloAction(Base):
     arguments = Column(JSON, nullable=False)  # What they saw when they approved it.
     status = Column(Text, nullable=False)  # unknown until ERP answers, then done or refused.
     at = Column(BigInteger, nullable=False)
+    rule_id = Column(Text, nullable=True)  # Set when a rule allowed it, so nobody was asked.
+
+
+class WiloRule(Base):
+    """A kind of action that someone lets Wilo do without asking each time, until this day."""
+
+    __tablename__ = 'wilo_rule'
+
+    id = Column(Text, primary_key=True)  # ERP counts by it. Changing a rule makes a new one.
+    user_id = Column(Text, nullable=False)
+    tool = Column(Text, nullable=False)
+    daily_max = Column(Integer, nullable=False)
+    until = Column(Text, nullable=False)  # The last day in WIB, 2027-03-20.
+
+    __table_args__ = (UniqueConstraint('user_id', 'tool', name='wilo_rule_user_tool'),)
 
 
 class WiloQuestion(Base):
@@ -178,6 +193,7 @@ async def delete_wilo_work(user_id, db):
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
     await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
     await db.execute(delete(WiloAction).where(WiloAction.user_id == user_id))
+    await db.execute(delete(WiloRule).where(WiloRule.user_id == user_id))
     # A question without the one who asked it, or without the one who could answer it, helps nobody.
     await db.execute(
         delete(WiloQuestion).where((WiloQuestion.author_id == user_id) | (WiloQuestion.to_user_id == user_id))

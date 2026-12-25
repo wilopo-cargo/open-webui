@@ -162,7 +162,17 @@ export type WiloQuestion = {
 	answer: string | null;
 	answered_at: number | null;
 };
-export type WiloApproved = { id: string; title: string; status: 'done' | 'refused' | 'unknown'; at: number };
+export type WiloApproved = {
+	id: string;
+	title: string;
+	status: 'done' | 'refused' | 'unknown';
+	at: number;
+	asked: boolean; // False when a rule allowed it.
+};
+export type WiloRules = {
+	rules: { tool: string; title: string; daily_max: number; until: string; used: number }[];
+	offers: { tool: string; title: string; times: number }[]; // What they approved often enough to stop asking.
+};
 export type WiloPush = { key: string; devices: string[]; chat: string };
 type WiloExclusion = { excluded_by: string | null; why: string | null };
 export type WiloCase = WiloExclusion & {
@@ -266,7 +276,8 @@ export type WiloActivity = {
 	tips?: WiloTips | null; // The same.
 	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
 	actions?: WiloApproved[]; // Comes with the teams. What they approved in V3 lately.
-	questions?: WiloQuestion[] | null; // Comes with the teams. Null while switched off.
+	rules?: WiloRules | null; // Comes with the teams. Null while switched off.
+	questions?: WiloQuestion[] | null; // The same.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -294,6 +305,7 @@ async function wiloRequest<T>(
 		| WiloTipChange
 		| { text: string }
 		| { answer: string | null }
+		| { tool: string; daily_max: number | null; days?: number }
 		| { verdict: 'right' | 'wrong'; why: string }
 		| { endpoint: string; on: boolean }
 		| { team_id: string; reader: string; reads: boolean },
@@ -384,6 +396,16 @@ export const judgeWiloWork = (
 		`items/${encodeURIComponent(id)}`,
 		'POST',
 		{ verdict, why },
+		AbortSignal.timeout(10000)
+	);
+
+/** Let Wilo do one kind of action without asking. Without a daily maximum it asks again. */
+export const setWiloRule = (token: string, tool: string, daily_max: number | null, days?: number) =>
+	wiloRequest<Pick<WiloActivity, 'rules'>>(
+		token,
+		'rules',
+		'POST',
+		{ tool, daily_max, days },
 		AbortSignal.timeout(10000)
 	);
 

@@ -4541,6 +4541,7 @@ def _set_approval_test_erp_oauth(request):
         ('full', 'dialog', 'customer'),
         ('full', 'robot', 'customer'),
         ('full', 'invalid', 'customer'),
+        ('full', 'rule', 'customer'),
     ],
 )
 @pytest.mark.asyncio
@@ -4579,11 +4580,19 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
         specs[0]['parameters']['required'] = ['customer_id', 'customer']
         specs[0]['inputSchema'] = specs[0]['parameters']
 
-        async def act(user_id, client, target, arguments):
+        rules = {'now': 'a rule' if action == 'rule' else None, 'used': []}
+
+        async def act(user_id, client, target, arguments, rule):
             assert (user_id, target[:3]) == (user.id, (server_id, edit_name, connection['url']))
+            rules['used'].append(rule)
             return await client.call_tool(edit_name, arguments)
 
+        async def rule_for(call_metadata, tool, definition):
+            assert call_metadata is metadata and tool == edit_name and definition['_meta'] == specs[0]['_meta']
+            return rules['now']
+
         monkeypatch.setattr(middleware, 'run_action', act)
+        monkeypatch.setattr(middleware, 'usable_rule', rule_for)
     client_class = _in_process_mcp_client_class(native_specs=specs)
     request, form, metadata, model = _prepare_chat_payload(
         monkeypatch, app_modules, [connection], user, [f'server:mcp:{server_id}'], client_class=client_class
@@ -4658,6 +4667,13 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             assert "'customer' is a required property" in error and call_item['status'] == 'failed'
             assert client.calls == []
             return
+        if action == 'rule':
+            # They allowed this in advance, so nobody is asked.
+            call_item = {'call_id': 'call-update', **call['function']}
+            await middleware.execute_tool_call(form, metadata, None, call_item)
+            assert client.calls == [(edit_name, edit_args)] and rules['used'] == ['a rule']
+            assert call_item['status'] == 'completed' and 'requires_explicit_approval' not in call_item
+            return
 
         await middleware.streaming_chat_response_handler(StreamingResponse(chunks(), media_type='text/event-stream'), ctx)
         item = next(item for item in saved['output'] if item.get('call_id') == 'call-update')
@@ -4670,6 +4686,9 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             item.get('status') == 'pending' and item.get('call_id') == 'call-update'
             for event in emitted for item in event.get('data', {}).get('output', [])
         )
+
+        if customer:
+            rules['now'] = 'a rule'  # Made while the card waits. The card still needs its own answer.
 
         async def resolve(decision, human=True):
             return await tool_approval.resolve_tool_call_output(
@@ -4698,6 +4717,7 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             assert item.get('approved') is not True
         else:
             assert client.calls == ([(edit_name, edit_args)] if action == 'approve' else [])
+            assert not customer or rules['used'] == ([None] if action == 'approve' else [])
             with pytest.raises(HTTPException) as duplicate:
                 await resolve('approve')
             assert duplicate.value.status_code == 409
@@ -4755,7 +4775,7 @@ async def test_native_mcp_always_ask_filters_proxy_tools(app_modules, monkeypatc
 
 
 @pytest.mark.parametrize(
-    'outcome', ['approve', 'other-tool', 'no-secret', 'rotated', '401', 'redirect', 'refused', 'unclear', 'unapproved']
+    'outcome', ['approve', 'other-tool', 'rule', 'no-secret', 'rotated', '401', 'redirect', 'refused', 'unclear', 'unapproved']
 )
 @pytest.mark.asyncio
 async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, caplog, outcome):
@@ -4775,8 +4795,9 @@ async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, cap
     )
     original_token = current_token = 'fixture-user-erp-bearer'
     secret = b'fixture-only-approval-key-with-32-bytes'
-    tool = 'task_close' if outcome == 'other-tool' else 'customer_edit'
-    args = {'task_id': '29124', 'task': 'Revisi  marking'} if outcome == 'other-tool' else {
+    tool = 'task_close' if outcome in {'other-tool', 'rule'} else 'customer_edit'
+    rule = {'id': str(uuid4()), 'daily_max': '5', 'until': '2027-03-20'} if outcome == 'rule' else None
+    args = {'task_id': '29124', 'task': 'Revisi  marking'} if tool == 'task_close' else {
         'customer_id': '23',
         'customer': 'PT Contoh',
         'name': 'Ünï Customer',
@@ -4867,10 +4888,9 @@ async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, cap
 
         with caplog.at_level(logging.DEBUG, logger='mcp.client.streamable_http'):
             async with asyncio.timeout(3):
-                if outcome in {'approve', 'other-tool'}:
-                    assert await erp_mcp.call_approved_write(client, connection['url'], tool, args, approval_id) == [
-                        {'type': 'text', 'text': 'Saved.'}
-                    ]
+                if outcome in {'approve', 'other-tool', 'rule'}:
+                    saved = await erp_mcp.call_approved_write(client, connection['url'], tool, args, approval_id, rule)
+                    assert saved == [{'type': 'text', 'text': 'Saved.'}]
                 elif outcome == 'unapproved':
                     # A newer server gets the tool's name as a header, which stops any other way to it before it leaves.
                     auth, bearer = client.connect_kwargs['auth'], f'Bearer {original_token}'
@@ -4925,6 +4945,7 @@ async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, cap
             'tool': tool,
             'token_sha256': hashlib.sha256(original_token.encode()).hexdigest(),
             'exp': 1060,
+            **({'rule': rule} if rule else {}),
         }
         assert original_token not in caplog.text and proof not in caplog.text
     finally:

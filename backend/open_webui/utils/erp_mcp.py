@@ -43,6 +43,7 @@ ERP_WRITE_TOOLS = frozenset(
     {'customer_edit', 'task_create', 'task_reassign', 'task_close', 'lead_followup_log', 'revision_draft'}
 )
 ERP_APPROVAL_REQUIRED_META = 'wilopocargo.com/approval-required'
+ERP_RULE_ALLOWED_META = 'wilopocargo.com/rule-allowed'
 _ERP_APPROVAL_META = 'wilopocargo.com/approval'
 _ERP_UNCHANGED_META = 'wilopocargo.com/unchanged'
 _MAX_WRITE_BYTES = 32 * 1024
@@ -113,8 +114,13 @@ def write_problem(schema: dict, arguments: dict) -> str | None:
         return error.message if error else 'Send every value as text.'
 
 
-async def call_approved_write(client, audience: str, tool: str, arguments: dict, approval_id: str) -> list[dict]:
-    """Sign exactly the values that a person approved, and send them to ERP once."""
+async def call_approved_write(
+    client, audience: str, tool: str, arguments: dict, approval_id: str, rule: dict | None = None
+) -> list[dict]:
+    """Sign exactly the values that a person approved, and send them to ERP once.
+
+    With a rule they approved this kind of action before. ERP checks its last day and counts how often it was used.
+    """
     auth = (client.connect_kwargs or {}).get('auth')
     if tool not in ERP_WRITE_TOOLS or not isinstance(auth, ERPApprovalAuth) or auth.audience != audience:
         raise ERPWriteRefused('This ERP connection cannot change anything.')
@@ -129,7 +135,7 @@ async def call_approved_write(client, audience: str, tool: str, arguments: dict,
 
     payload = {
         'id': approval_id, 'aud': audience, 'tool': tool, 'token_sha256': token_sha256, 'arguments': arguments,
-        'exp': int(time()) + 60,
+        'exp': int(time()) + 60, **({'rule': rule} if rule else {}),
     }
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')

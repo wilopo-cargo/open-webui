@@ -10,6 +10,7 @@
 		getKnownWiloTips,
 		getWiloActivity,
 		judgeWiloWork,
+		setWiloRule,
 		setWiloTipReader,
 		shareWiloBlocker,
 		shareWiloTip,
@@ -117,6 +118,8 @@
 	let reason = '';
 	let division = ''; // Which one is asked for help.
 	let words = '';
+	let dailyMax = 5; // For an action without asking,
+	let days = 30; // and how long that lasts.
 	let known: WiloKnownTip[] | null = null; // Tips that may already solve it. Null until they were looked up.
 	let opened: WiloTip | null = null; // The tip as it was when its form was opened.
 	let query = '';
@@ -154,8 +157,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				const { teams, numbers, blockers, tips, push, actions, questions } = activity ?? {};
-				activity = { teams, numbers, blockers, tips, push, actions, questions, ...latest };
+				const { teams, numbers, blockers, tips, push, actions, rules, questions } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, push, actions, rules, questions, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -324,6 +327,7 @@
 		opener.focus();
 		void judge(item, 'right');
 	};
+	const setRule = (tool: string, max: number | null) => send(tool, () => setWiloRule(token, tool, max, days));
 	const answerQuestion = (row: WiloQuestion, answer: string | null) =>
 		send(row.id, () => answerWiloQuestion(token, row.id, answer));
 	const decide = (row: WiloNumber, answer: 'confirmed' | 'rejected') =>
@@ -674,18 +678,59 @@
 				</div>
 			{/if}
 
-			{#if activity.actions?.length}
+			{#if activity.actions?.length || activity.rules?.rules.length || activity.rules?.offers.length}
 				<div class="space-y-2" data-testid="wilo-actions">
-					<h3 class="font-medium">Yang kamu setujui di V3 ({activity.actions.length})</h3>
+					<h3 class="font-medium">Yang dikerjakan di V3 ({activity.actions?.length ?? 0})</h3>
 					<ul class="max-h-72 space-y-1 overflow-y-auto">
-						{#each activity.actions as row (row.id)}
+						{#each activity.actions ?? [] as row (row.id)}
 							<li class="rounded-lg bg-base-50 px-2 py-1 text-xs text-base-600 dark:bg-base-850 dark:text-base-300">
 								<div class="break-words text-sm text-base-800 dark:text-base-100">{row.title}</div>
 								{@render time(row.at, '')},
-								<span class={row.status === 'unknown' ? 'text-red-600 dark:text-red-400' : ''}>{actionStates[row.status]}</span>
+								<span class={row.status === 'unknown' ? 'text-red-600 dark:text-red-400' : ''}>{actionStates[row.status]}</span>{row.asked ? '' : ', tanpa tanya dulu'}
 							</li>
 						{/each}
 					</ul>
+					{#if activity.rules?.rules.length || activity.rules?.offers.length}
+						<ul class="space-y-1">
+							{#each activity.rules.rules as row (row.tool)}
+								<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-rule">
+									<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-rule-{row.tool}">
+										<div class="text-sm text-base-800 dark:text-base-100">{row.title} jalan tanpa tanya dulu</div>
+										Paling banyak {row.daily_max} sehari, hari ini {row.used}, sampai {dueDay(row.until)}
+									</div>
+									{@render smallButton(`wilo-rule-${row.tool}`, 'Tanya lagi', () => setRule(row.tool, null))}
+								</li>
+							{/each}
+							{#each activity.rules.offers as row (row.tool)}
+								<li class="flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-base-50 px-2 py-1 dark:bg-base-850" data-testid="wilo-rule-offer">
+									<div class="min-w-0 flex-1 basis-48 text-xs text-base-600 dark:text-base-300" id="wilo-rule-{row.tool}">
+										<div class="text-sm text-base-800 dark:text-base-100">{row.title}</div>
+										Sudah {row.times} kali kamu setujui
+									</div>
+									{@render smallButton(`wilo-rule-${row.tool}`, 'Tidak usah tanya', (event) => write(row.tool, event.currentTarget))}
+									{#if writing === row.tool}
+										<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-rule-form" on:submit|preventDefault={() => setRule(row.tool, dailyMax)}>
+											<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
+												Kalau kamu minta di chat Wilo, langsung dikerjakan tanpa kartu persetujuan. Semuanya muncul di sini
+												dan di ringkasan pagi. Kamu bisa menghentikannya kapan saja.
+											</div>
+											<div class="flex flex-wrap items-center gap-2">
+												<SettingsSelect ariaLabel="Paling banyak sehari" aria-describedby="wilo-form-note" bind:value={dailyMax} disabled={saving}>
+													{#each [5, 10, 20] as count (count)}<option value={count}>{count} kali sehari</option>{/each}
+												</SettingsSelect>
+												<SettingsSelect ariaLabel="Berapa lama" aria-describedby="wilo-form-note" bind:value={days} disabled={saving}>
+													{#each [30, 60, 90] as count (count)}<option value={count}>{count} hari</option>{/each}
+												</SettingsSelect>
+												<button type="submit" class="{buttonClass} shrink-0 border border-base-200 dark:border-base-700" data-testid="wilo-rule-save" disabled={saving}>Simpan</button>
+												<button type="button" class="{buttonClass} shrink-0" disabled={saving} on:click={() => write('')}>Batal</button>
+											</div>
+											{#if formError}<div use:reveal role="alert" class="text-xs">{formError}</div>{/if}
+										</form>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
 				</div>
 			{/if}
 

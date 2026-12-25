@@ -247,7 +247,7 @@ async def _check_people():
             await db.commit()
         settings = (await w.request('GET', '/configs/wilo/targets', 'admin')).json()
         assert settings == {
-            'team_id': 'co', 'holidays': [], 'blockers': False, 'tips': False, 'questions': False, 'uncounted': ['alice'],
+            'team_id': 'co', 'holidays': [], 'blockers': False, 'tips': False, 'questions': False, 'rules': False, 'uncounted': ['alice'],
         }
         assert not (await w.company()).leads('bob', 'fin')
         # An archived team has no leader and no people. Without the company there are no targets.

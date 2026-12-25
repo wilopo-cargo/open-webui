@@ -188,6 +188,7 @@ class World:
             user_id = request.headers.get('x-test-user')
             if not user_id:
                 raise HTTPException(status_code=401)
+            request.state.auth_type, request.state.claims = request.headers.get('x-test-auth', 'jwt'), {}
             return SimpleNamespace(id=user_id, role='admin' if user_id == 'admin' else 'user', name=user_id,
                                    email=f'{user_id}@example.test')
 
@@ -297,7 +298,7 @@ def migrated(*models):
     from alembic.operations import Operations
 
     versions, migrations = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions', []
-    for name in ('requests', 'targets', 'blockers', 'tips', 'division_requests', 'numbers', 'sources', 'devices', 'actions', 'questions'):
+    for name in ('requests', 'targets', 'blockers', 'tips', 'division_requests', 'numbers', 'sources', 'devices', 'actions', 'questions', 'rules'):
         spec = importlib.util.spec_from_file_location(name, next(versions.glob(f'*_add_wilo_{name}.py')))
         migrations.append(importlib.util.module_from_spec(spec))
         spec.loader.exec_module(migrations[-1])

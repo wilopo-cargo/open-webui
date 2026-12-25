@@ -1380,6 +1380,7 @@ async def chat_completion(
             'user_agent': request.headers.get('user-agent', '') or '',
             'client_ip': request.client.host if request.client else '',
             'internal': getattr(request.state, 'internal', False) is True,
+            'human': getattr(request.state, 'internal', False) is not True and is_human_session(request),
             'subagent': request.state.subagent,
             'chat_id': chat_id,
             'user_message': user_message,

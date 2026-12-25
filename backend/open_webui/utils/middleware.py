@@ -112,7 +112,7 @@ from open_webui.utils.context_compaction import (
     split_messages,
 )
 from open_webui.utils.erp_mcp import ERP_WRITE_TOOLS, bind_statement_reconcile_tool, write_problem
-from open_webui.utils.wilo_actions import action_title, run_action
+from open_webui.utils.wilo_actions import action_title, run_action, usable_rule
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -3851,14 +3851,17 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         and approval_target[1] in ERP_WRITE_TOOLS
     )
     if erp_write:
-        problem = write_problem(tool['client'].tool_definitions[approval_target[1]]['inputSchema'], params)
+        definition = tool['client'].tool_definitions[approval_target[1]]
+        problem = write_problem(definition['inputSchema'], params)
         if problem:
             tool_call['status'] = 'failed'
             return params, f'Error: {problem.rstrip(".")}. Correct this before asking again.', tool, tool_type
         tool_call['title'] = action_title(approval_target[1], params)  # What the person reads above the values.
     grant = metadata.get('tool_approval_grant') if erp_write and saved_resume else None
-    requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
-    if requires_approval or erp_write:
+    # What someone allowed in advance needs no question. An answer they just gave always counts first.
+    rule = await usable_rule(metadata, approval_target[1], definition) if erp_write and not grant else None
+    requires_approval = not rule and await requires_tool_approval(form_data, metadata, tool_call, tool, params)
+    if requires_approval or erp_write and not rule:
         can_pause = (
             is_saved_chat_id(metadata.get('chat_id'))
             and (metadata.get('message_id') or metadata.get('assistant_message_id'))
@@ -3887,7 +3890,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         started = time.perf_counter()
         try:
             if erp_write:
-                result = await run_action(metadata['user_id'], tool['client'], approval_target, params)
+                result = await run_action(metadata['user_id'], tool['client'], approval_target, params, rule)
             else:
                 function = await get_updated_tool_function(
                     function=tool['callable'],
