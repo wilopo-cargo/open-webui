@@ -35,6 +35,15 @@ export type AppLayoutContext = {
 	}) => Promise<void>;
 };
 
+export type ComposerToolApproval = {
+	chatId: string;
+	messageId: string;
+	callId: string;
+	name: string;
+	arguments?: unknown;
+	resolve: (approved: boolean) => Promise<void>;
+};
+
 /** State of the chat a component is rendered in, so a side chat doesn't read the main chat's. */
 export type ChatContext = {
 	chatId: typeof import('$lib/stores').chatId;
@@ -50,6 +59,7 @@ export type ChatContext = {
 	toggleWiloBrief?: () => void;
 	temporary: typeof import('$lib/stores').temporaryChat;
 	audioQueue: typeof import('$lib/stores').audioQueue;
+	composerToolApproval?: Readable<ComposerToolApproval | null>;
 	submitPrompt?: (prompt: string) => void;
 	/** The folder the chat's file panel shows on a machine, if it shows one there. */
 	getCurrentDirectory?: (machineId: string | null) => string | undefined;

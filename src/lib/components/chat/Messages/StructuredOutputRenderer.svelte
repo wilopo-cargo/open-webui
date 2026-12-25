@@ -4,6 +4,7 @@
 	import Collapsible from '$lib/components/common/Collapsible.svelte';
 	import Image from '$lib/components/common/Image.svelte';
 	import ToolCallDisplay from '$lib/components/common/ToolCallDisplay.svelte';
+	import { getChatContext } from '$lib/components/chat/context';
 	import ToolOutputFile from './ToolOutputFile.svelte';
 	import VisualizationToolCall from './VisualizationToolCall.svelte';
 	import { resolveChatMessageToolCall } from '$lib/apis/chats';
@@ -50,13 +51,21 @@
 	export let onToolCallResolved: any = () => {};
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
+	const { composerToolApproval } = getChatContext();
 	const getDetailTitle = (detailToken: OutputDetailToken): any => detailToken.summary;
 	const getDetailAttributes = (detailToken: OutputDetailToken): any => detailToken.attributes;
 	const stepsTitle: any = '';
 	let resolvingCallId = '';
 
+	$: composerApprovalCallId =
+		$composerToolApproval &&
+		$composerToolApproval.chatId === chatId &&
+		$composerToolApproval.messageId === messageId
+			? $composerToolApproval.callId
+			: null;
+
 	const resolveToolCall = async (callId: string, approved: boolean) => {
-		if (!chatId || !messageId || !callId || resolvingCallId) {
+		if (!chatId || !messageId || !callId || resolvingCallId || callId === composerApprovalCallId) {
 			return;
 		}
 
@@ -177,6 +186,7 @@
 			{allowEmbeds}
 			{compactPreview}
 			resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
+			{composerApprovalCallId}
 			resolving={resolvingCallId === (displayItem.call.call_id ?? displayItem.call.id)}
 			onResolve={(approved) =>
 				resolveToolCall(displayItem.call.call_id ?? displayItem.call.id ?? '', approved)}
@@ -191,6 +201,7 @@
 			{compactPreview}
 			{allowEmbeds}
 			resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
+			{composerApprovalCallId}
 			{resolvingCallId}
 			onResolve={resolveToolCall}
 		>
@@ -204,6 +215,7 @@
 							resultContent={detailToken.text}
 							grouped={true}
 							resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
+							{composerApprovalCallId}
 							resolving={resolvingCallId === detailToken.attributes?.id}
 							onResolve={(approved) => resolveToolCall(detailToken.attributes?.id ?? '', approved)}
 							open={$settings?.expandDetails ?? false}
@@ -311,6 +323,7 @@
 				resultContent={detailToken.text}
 				{allowEmbeds}
 				resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
+				{composerApprovalCallId}
 				resolving={resolvingCallId === detailToken.attributes?.id}
 				onResolve={(approved) => resolveToolCall(detailToken.attributes?.id ?? '', approved)}
 				open={$settings?.expandDetails ?? false}
