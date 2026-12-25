@@ -8,7 +8,7 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select, update
 
 from open_webui.internal.db import get_async_db
@@ -16,6 +16,7 @@ from open_webui.models.chats import Chat
 from open_webui.models.config import Config
 from open_webui.models.users import User
 from open_webui.models.wilo import WiloEmployee, WiloItem
+from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_targets import DAY, day_text
 
@@ -25,8 +26,9 @@ SOURCES_KEY = 'wilo.sources'
 Mode = Literal['off', 'shadow', 'on']
 Verdict = Literal['right', 'wrong']
 V3 = 'https://work.wilopocargo.com'
-# Items are hidden when no check confirmed them for this long. From Saturday 18.00 to Monday 07.00 there is none.
+# Saved titles are hidden this long after the last check that had them. From Saturday 18.00 to Monday 07.00 there is none.
 SHOWN_SECONDS = 2 * 86400
+_ROWS = 20  # In Aktivitas, and always enough for a test.
 _BRIEF_LINES = 5
 _NAMED = 2  # How many items a line in the brief names.
 _REASONS = 5
@@ -40,7 +42,7 @@ class Source:
     when: Literal['daily', 'monday', 'urgent'] = 'daily'
     named_by: Literal['label', 'customer', 'both'] = 'both'
     hint: str = ''  # What the person should know before they do something.
-    most: int = 20  # Rows in Aktivitas.
+    most: int = _ROWS
     a_day: int | None = None  # New ones in one brief. The rest waits for the next days.
 
 
@@ -70,6 +72,15 @@ class _Item(BaseModel):
     date: str
     count: int
     owing: int
+
+    @field_validator('date')
+    @classmethod
+    def _readable(cls, value: str) -> str:
+        """Empty for a day that does not exist, such as MySQL's 0000-00-00. One bad date must not hide everything else."""
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            return ''
 
 
 class _Answer(BaseModel):
@@ -109,7 +120,8 @@ async def read_sources(client, specs: list[dict], user_id: str) -> WorkItems | N
     result = await client.call_tool_raw('work_items', {'sources': wanted})
     if result.get('isError'):
         raise ValueError('ERP could not list the work items')
-    answer = WorkItems.model_validate(result.get('structuredContent'))
+    # Names of leads come from a public form, and Postgres refuses some characters that MySQL keeps.
+    answer = WorkItems.model_validate(sanitize_data_for_db(result.get('structuredContent')))
     if not {part.source for part in answer.sources} <= set(wanted):
         raise ValueError('ERP answered about another source')
     return answer
@@ -128,7 +140,7 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
             saved = {item.source_key: item for item in await db.scalars(
                 select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.source_key.startswith(f'{part.source}:'))
             )}
-            seen = set()
+            seen, records = set(), {row.record_id for row in part.items}
             for rank, row in enumerate(part.items):
                 key = f'{part.source}:{row.key}'
                 seen.add(key)
@@ -140,22 +152,26 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
                 item = saved[key]
                 item.title = _title(SOURCES[part.source], row)
                 item.data = {**row.model_dump(exclude={'key'}), 'rank': rank}
+                if item.status == 'done':
+                    item.told_at = None  # It was solved, and now it is back.
                 item.status, item.done_at, item.last_seen_at = 'open', None, now
             for key, item in saved.items():
-                # Of a list that was cut off, nobody knows what happened to the rest.
-                if key not in seen and item.status == 'open' and not part.truncated:
+                # Of a list that was cut off, nobody knows what happened to the rest, unless it is there in another state.
+                gone = not part.truncated or item.data['record_id'] in records
+                if key not in seen and item.status == 'open' and gone:
                     item.status, item.done_at = 'done', now
         await db.commit()
 
 
 def _title(source: Source, row: _Item) -> str:
     names = {'label': (row.label,), 'customer': (row.customer,), 'both': (row.label, row.customer)}[source.named_by]
-    return ' '.join(' '.join(filter(None, names)).split()) or f'Nomor {row.record_id}'
+    title = ' '.join(' '.join(filter(None, names)).split()) or row.record_id
+    return title if any(map(str.isalpha, title)) else f'Nomor {title}'  # The chat reads [102] as a citation, not as a link.
 
 
 def _note(name: str, data: dict, today: date) -> str:
     """What is going on with this one."""
-    day = day_text(date.fromisoformat(data['date']), today) if data['date'] else ''
+    day = day_text(date.fromisoformat(data['date']), today) if data['date'] else 'tidak diketahui'
     customers = f'{data["count"]} customer kamu'
     match name:
         case 'invoice_overdue':
@@ -202,6 +218,7 @@ def _link(name: str, item: WiloItem) -> str:
 
 
 def sources_view(items, modes: dict[str, Mode], now: datetime) -> list[dict]:
+    """The lists in Aktivitas. What the last brief counted comes first, because it named only a few of those."""
     return [
         {
             'source': name,
@@ -213,7 +230,9 @@ def sources_view(items, modes: dict[str, Mode], now: datetime) -> list[dict]:
                     'id': item.id, 'title': item.title, 'note': _note(name, item.data, now.date()),
                     'url': _link(name, item), 'verdict': item.verdict,
                 }
-                for item in rows[: SOURCES[name].most]
+                for item in sorted(rows, key=lambda item: -(item.told_at or 0))[
+                    : _ROWS if modes[name] == 'shadow' else SOURCES[name].most
+                ]
             ],
         }
         for name, rows in _open(items, modes, int(now.timestamp())).items()
@@ -221,13 +240,13 @@ def sources_view(items, modes: dict[str, Mode], now: datetime) -> list[dict]:
 
 
 def _untold(items, modes: dict[str, Mode], now: datetime, when: tuple) -> dict[str, list[WiloItem]]:
-    """What Wilo did not mention yet. Never what is still being tested."""
+    """What Wilo did not mention yet, in the order of when. Never what is still being tested."""
     live = {name: mode for name, mode in modes.items() if mode == 'on' and SOURCES[name].when in when}
     found = {
         name: [item for item in rows if item.told_at is None][: SOURCES[name].a_day]
         for name, rows in _open(items, live, int(now.timestamp())).items()
     }
-    return {name: rows for name, rows in found.items() if rows}
+    return {name: found[name] for name in sorted(found, key=lambda name: when.index(SOURCES[name].when)) if found[name]}
 
 
 def _lines(found: dict[str, list[WiloItem]], now: datetime) -> list[str]:
@@ -249,7 +268,8 @@ async def brief_sources(user_id: str, now: datetime, activity: dict) -> str | No
         items = list(await db.scalars(
             select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.status == 'open', WiloItem.told_at.is_(None))
         ))
-    found = _untold(items, modes, now, ('daily', 'urgent', 'monday') if now.weekday() == 0 else ('daily', 'urgent'))
+    # What comes only on Monday goes before what can wait for Tuesday.
+    found = _untold(items, modes, now, ('urgent', 'monday', 'daily') if now.weekday() == 0 else ('urgent', 'daily'))
     shown = dict(list(found.items())[:_BRIEF_LINES])
     if not shown:
         return None
@@ -297,33 +317,36 @@ async def judge_item(user_id: str, item_id: str, verdict: Verdict, why: str | No
         judged = await db.execute(
             update(WiloItem)
             .where(WiloItem.id == item_id, WiloItem.status == 'open', or_(WiloItem.verdict.is_(None), WiloItem.verdict != 'wrong'))
-            .values(verdict=verdict, verdict_why=why)
+            .values(verdict=verdict, verdict_why=why, verdict_at=int(time()))
         )
         await db.commit()
     return bool(judged.rowcount)
 
 
 async def sources_report() -> list[dict]:
-    """For the admin, next to each switch: how often people said that a source is right or wrong in the last 30 days."""
+    """For the admin, next to each switch: what people said in the last 30 days about what Wilo told or showed them."""
     saved = await Config.get(SOURCES_KEY) or {}
     since = int((datetime.now(WIB) - _STATS).timestamp())
-    shown, verdicts, reasons = Counter(), Counter(), defaultdict(list)
+    seen, verdicts, reasons = Counter(), Counter(), defaultdict(list)
     async with get_async_db() as db:
         rows = await db.execute(
             select(WiloItem.source_key, WiloItem.verdict, WiloItem.verdict_why)
-            .where(WiloItem.last_seen_at >= since, WiloItem.source_key.not_like('v3\\_%', escape='\\'))
-            .order_by(WiloItem.last_seen_at.desc())
+            .where(
+                WiloItem.last_seen_at >= since, WiloItem.source_key.not_like('v3\\_%', escape='\\'),
+                or_(WiloItem.told_at.is_not(None), WiloItem.verdict.is_not(None)),
+            )
+            .order_by(WiloItem.verdict_at.desc())
         )
         for key, verdict, why in rows:
             name = key.partition(':')[0]
-            shown[name] += 1
+            seen[name] += 1
             verdicts[name, verdict] += 1
             if why and len(reasons[name]) < _REASONS:
                 reasons[name].append(why)
     return [
         {
             'source': name, 'title': source.title, 'mode': (saved.get(name) or {}).get('mode', 'off'),
-            'testers': (saved.get(name) or {}).get('testers', []), 'found': shown[name],
+            'testers': (saved.get(name) or {}).get('testers', []), 'seen': seen[name],
             'right': verdicts[name, 'right'], 'wrong': verdicts[name, 'wrong'], 'reasons': reasons[name],
         }
         for name, source in SOURCES.items()

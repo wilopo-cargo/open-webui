@@ -36,7 +36,7 @@ class Office(Erp):
     def __init__(self):
         super().__init__()
         self.offer(ALL)
-        self.work, self.status, self.truncated, self.asked, self.broken = {}, {}, set(), [], None
+        self.work, self.status, self.truncated, self.asked, self.broken, self.hangs = {}, {}, set(), [], None, False
 
     def offer(self, known):
         schema = {'properties': {'sources': {'items': {'enum': list(known)}}}}
@@ -50,6 +50,8 @@ class Office(Erp):
             return await super().call(user_id, name, args)
         assert list(args) == ['sources']
         self.asked.append((user_id, args['sources']))
+        if self.hangs:
+            await asyncio.Event().wait()
         if self.broken:
             return self.broken
         employee = self.employees[user_id]
@@ -174,6 +176,15 @@ async def _check_notes():
             assert (item['title'], item['note'], item['url']) == (title, note, f'https://work.wilopocargo.com/{page}'), name
         # Urgent things come first.
         assert next(iter(seen)) == 'container_delayed'
+        # What MySQL or a public form can hold must not break the rest: an impossible day, a NUL, or a name like a citation.
+        w.erp.give('101', 'invoice_due', row(1, state='', date='0000-00-00'))
+        w.erp.give('101', 'deal_late', row(3, label='Bu\x00di'))
+        w.erp.give('101', 'lead_idle', row(4, label='0812'))
+        await w.check(START + NEXT)
+        assert [(item['title'], item['note']) for name in ('invoice_due', 'deal_late', 'lead_idle') for item in (await w.seen())[name]['rows']] == [
+            ('INV-1 PT Contoh', 'jatuh tempo tidak diketahui'), ('Budi', 'perkiraan transaksinya 2 Jan'), ('Nomor 0812', 'terakhir 2 Jan'),
+        ]
+        assert 'jatuh tempo tidak diketahui' in await w.brief()
         for state, note in (('no_due_date', 'belum ada tanggal jatuh tempo'), ('91+', 'lewat lebih dari 90 hari, jatuh tempo 2 Jan')):
             assert w.sources._note('finance_cleanup', row(1, state=state, date='' if state == 'no_due_date' else '2027-01-02'), START.date()) == note
 
@@ -188,46 +199,48 @@ async def _check_checks():
         await w.check()
         both = {'invoice_overdue': ['INV-1 PT Contoh', 'INV-2 PT Contoh'], 'deal_late': ['Budi']}
 
-        async def now(at):
-            # A request that came in meanwhile arrives too, whatever happened to the other sources.
+        async def now(at=None):
+            """Everything after the next check. A request that came in meanwhile arrives too, whatever else happened."""
+            at = at or w.clock.now + NEXT
             w.erp.assign(100 + len(w.erp.tasks), '101', at, f'Masuk {at}')
             await w.check(at)
             assert (await w.titles())[-1] == f'Masuk {at}', at
             return {name: [item['title'] for item in part['rows']] for name, part in (await w.seen()).items()}
 
         w.erp.work = {}
-        for number, (change, value) in enumerate((
+        for change, value in (
             ('broken', {'isError': True, 'content': [{'type': 'text', 'text': 'x'}]}), ('broken', {'structuredContent': {'sources': 'x'}}),
             ('broken', {'structuredContent': {'employee_id': '101', 'sources': [
                 {'source': 'lead_idle', 'status': 'ok', 'truncated': False, 'items': [row(8, label='Tidak diminta')]},
             ]}}),
             ('status', {'invoice_overdue': 'failed', 'deal_late': 'failed'}), ('truncated', {'invoice_overdue', 'deal_late'}),
-            ('tools', [{'name': 'task_list'}]),
-        ), 1):
+            ('tools', [{'name': 'task_list'}]), ('hangs', True),
+        ):
             before = getattr(w.erp, change)
             setattr(w.erp, change, value)
-            assert await now(START + number * NEXT) == both, change
+            with patch('open_webui.utils.wilo_work.SOURCES_SECONDS', 0.5):
+                assert await now() == both, change
             setattr(w.erp, change, before)
         # An answer for another employee is nobody's, and neither is work that nobody asked for.
         w.erp.broken = {'structuredContent': {'employee_id': '999', 'sources': [
             {'source': 'deal_late', 'status': 'ok', 'truncated': False, 'items': [row(9, label='Milik orang lain')]},
         ]}}
-        assert await now(START + 7 * NEXT) == both
+        assert await now() == both
         await w.switch(lead_idle='on')
-        assert await now(START + 7 * NEXT) == both
+        assert await now() == both
         await w.switch(lead_idle='off')
         w.erp.broken = None
         # ERP that does not know a source yet is asked for the others only.
         w.erp.offer(('deal_late',))
         w.erp.asked.clear()
         w.erp.give('101', 'deal_late', row(3, label='Budi'))
-        await w.check(START + 8 * NEXT)
+        await w.check(w.clock.now + NEXT)
         assert w.erp.asked == [('alice', ['deal_late']), ('bob', ['deal_late'])] or w.erp.asked == [('bob', ['deal_late']), ('alice', ['deal_late'])]
         w.erp.offer(ALL)
         # Gone from V3's list, or not allowed any more: gone here too.
         w.erp.status = {'deal_late': 'not_permitted'}
         w.erp.give('101', 'invoice_overdue', row(2))
-        assert await now(START + 9 * NEXT) == {'invoice_overdue': ['INV-2 PT Contoh']}
+        assert await now() == {'invoice_overdue': ['INV-2 PT Contoh']}
         # ERP cannot read this source for two days, while the requests still arrive.
         w.erp.status = {'invoice_overdue': 'failed', 'deal_late': 'failed'}
         assert await now(START + DAY) == {'invoice_overdue': ['INV-2 PT Contoh']} and await now(START + 3 * DAY) == {}
@@ -246,9 +259,18 @@ async def _check_checks():
         await w.check()
         part = (await w.seen())['lead_idle']
         assert part['count'] == 8 and len(part['rows']) == 5 and await w.titles() == []
+        # They may not read requests, which is not the same as having none.
+        assert (await w.activity())['since'] is None and 'ermintaan' not in (await w.line() or '')
+        # One answer that fails is no refusal: the list stays, and Wilo asks again in five minutes.
+        w.erp.broken = {'isError': True, 'content': [{'type': 'text', 'text': 'unavailable'}]}
+        await w.check(START + NEXT)
+        employee = await w.employee()
+        assert not employee.refused_at and employee.next_check_at == int(w.clock.time()) + 300
+        assert (await w.seen())['lead_idle']['count'] == 8
+        w.erp.broken = None
         # Bob uses the V3 login that Alice already has. He gets nothing of it, also without a task list.
         w.erp.employees['bob'] = '101'
-        await w.check(START + NEXT)
+        await w.check(START + 2 * NEXT)
         assert await w.items('bob') == {} and (await w.seen())['lead_idle']['count'] == 8
         w.erp.employees['bob'] = '102'
         # Without any source there is nothing they may read, as before.
@@ -262,6 +284,36 @@ async def _check_checks():
         await w.sign_in(token=SIGNED_IN)
         await w.check(START + 5 * NEXT)
         assert await w.items() == {}
+
+    async with Shop() as w:
+        # Someone's role is being changed, so ERP offers no task list for a moment. That closes nothing.
+        await w.switch(deal_late='on')
+        w.erp.assign(9, '101', START - DAY, 'Permintaan V3')
+        w.erp.give('101', 'deal_late', row(3, label='Budi'))
+        await w.check()
+        w.erp.tools = w.erp.tools[1:]
+        await w.check(START + NEXT)
+        assert (await w.employee()).refused_at and not (await w.activity())['listed']
+        assert [item.status for item in (await w.items()).values()] == ['open', 'open']
+        # Five minutes later it is still gone, so they really lost it. Their other work goes on.
+        await w.check(START + NEXT + HOUR / 10)
+        assert {item.title: item.status for item in (await w.items()).values()} == {'Permintaan V3': 'removed', 'Budi': 'open'}
+        assert await w.titles_of('deal_late') == ['Budi'] and (await w.activity())['since'] is None
+        w.erp.offer(ALL)
+        await w.check(START + 3 * NEXT)
+        assert await w.titles() == ['Permintaan V3']
+
+    async with Shop() as w:
+        # A list that is cut off says nothing about what is missing, except for a record that is there in another state.
+        await w.switch(finance_cleanup='on')
+        w.erp.give('101', 'finance_cleanup', row(1, state='91+'), row(2, state='91+'))
+        await w.check()
+        w.erp.truncated = {'finance_cleanup'}
+        w.erp.give('101', 'finance_cleanup', row(1, state='part_paid'))
+        await w.check(START + NEXT)
+        assert sorted(key for key, item in (await w.items()).items() if item.status == 'open') == [
+            'finance_cleanup:1:part_paid', 'finance_cleanup:2:91+',
+        ]
 
 
 async def _check_brief():
@@ -284,8 +336,12 @@ async def _check_brief():
         ), first
         # It did not arrive, so the next one says the same. After that only the leads that were left are new.
         assert await w.brief() == first
+        assert await w.titles_of('lead_idle') == [f'Lead {number}' for number in range(10, 15)]
+        w.clock.set(START + HOUR)
         assert 'Lead belum ditindaklanjuti (3): [Lead 15]' in await w.brief() and await w.brief() is None
-        # An invoice that moved to an older group is new again. One that comes back in the same group is not.
+        # Aktivitas has room for five of them, and names the ones that the last brief only counted.
+        assert await w.titles_of('lead_idle') == ['Lead 15', 'Lead 16', 'Lead 17', 'Lead 10', 'Lead 11']
+        # An invoice that moved to an older group is new again, and so is one that was solved and came back.
         w.erp.give('101', 'invoice_overdue', row(1, state='31-60'), row(2))
         await w.check(START + NEXT)
         assert 'Invoice lewat jatuh tempo (1): [INV-1 PT Contoh]' in await w.brief()
@@ -293,11 +349,11 @@ async def _check_brief():
         await w.check(START + 2 * NEXT)
         w.erp.give('101', 'invoice_overdue', row(2))
         await w.check(START + 3 * NEXT)
-        assert await w.titles_of('invoice_overdue') == ['INV-2 PT Contoh'] and await w.brief() is None
+        assert await w.titles_of('invoice_overdue') == ['INV-2 PT Contoh'] and '(1): [INV-2 PT Contoh]' in await w.brief()
         # Quiet customers come on Monday. Something urgent that nobody heard about comes any day.
-        w.erp.give('101', 'container_delayed', row(30, label='TEMU1', state='Delay', count=1))
+        w.erp.give('101', 'container_delayed', row(30, label='TEMU1', state='Delay *resmi*', count=1))
         await w.check(START + 4 * NEXT)
-        assert 'Kontainer terlambat (1)' in await w.brief()
+        assert 'Kontainer terlambat (1): [TEMU1](https://work.wilopocargo.com/container/30) Delay \\*resmi\\*, 1' in await w.brief()
         await w.check(MONDAY)
         assert await w.brief() == (
             'Yang baru di V3 untuk kamu:\n\n- Customer sudah lama tidak kirim (1): '
@@ -325,7 +381,7 @@ async def _check_brief():
         await w.check(START.replace(day=9, hour=7))
         chat_id = _wilo_chat_id('alice')
 
-        async def morning(day, fails=False):
+        async def morning(day, fails=False, connected=None):
             w.clock.set(START.replace(day=day, hour=7, minute=30, second=5))
             before = set(await ChatMessages.get_messages_map_by_chat_id(chat_id))
             async with w.db() as db:
@@ -333,7 +389,7 @@ async def _check_brief():
                 await db.commit()
             claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
             leaf = patch('open_webui.models.chats.Chats.append_wilo_message', AsyncMock(side_effect=ValueError))
-            with patch.object(wilo, 'wilo_connections', return_value={}):
+            with patch.object(wilo, 'wilo_connections', return_value=connected or {}):
                 if fails:
                     with leaf:
                         try:
@@ -348,11 +404,32 @@ async def _check_brief():
             return [message['content'] for key, message in messages.items() if key not in before]
 
         assert await morning(9, fails=True) == []
+        # The lists break after Google's summary was made. That is posted, and the items are still untold.
+        google = {'gmail': {'access_token': 'token', 'client_id': 'mcp:gmail'}}
+        token, manager = AsyncMock(return_value={'access_token': 'token', 'scope': ''}), w.app.state.oauth_client_manager
+        with (
+            patch('open_webui.utils.wilo_work.brief_tips', AsyncMock(side_effect=ValueError)),
+            patch('open_webui.utils.wilo_summary.summarize', AsyncMock(return_value='Dua email baru.')),
+            patch.object(wilo, '_read_only_scopes', return_value=True), patch.object(manager, 'get_oauth_token', token),
+        ):
+            assert await morning(9, connected=google) == ['Dua email baru.']
         [text] = await morning(9)
         assert text.index('Permintaan V3') < text.index('Yang baru di V3 untuk kamu:') and 'INV-50 PT Contoh' in text
         await w.check(MONDAY.replace(hour=7))
         [text] = await morning(11)
         assert 'Permintaan V3' in text and 'Yang baru di V3' not in text
+
+    async with Shop() as w:
+        # What comes only on Monday does not have to wait a week because the other days brought a lot.
+        await w.switch(**{name: 'on' for name in (*names, 'finance_cleanup', 'quiet_customer')})
+        for number, name in enumerate((*names, 'finance_cleanup', 'quiet_customer')):
+            w.erp.give('101', name, row(number, label=f'Nomor {number}'))
+        await w.check()
+        assert 'dibereskan' not in (text := await w.brief(posts=False)) and 'lama tidak kirim' not in text
+        await w.check(MONDAY)
+        text = await w.brief()
+        assert text.index('lama tidak kirim') < text.index('dibereskan') < text.index('Invoice lewat jatuh tempo')
+        assert await w.brief() and await w.brief() is None
 
 
 async def _check_verdicts():
@@ -381,19 +458,40 @@ async def _check_verdicts():
         await w.check(START + NEXT)
         assert 'deal_late' not in await w.seen() and (await w.judge('Sari')).status_code == 409
         report = {part['source']: part for part in (await w.request('GET', '/configs/wilo/sources', 'admin')).json()['sources']}
-        assert [report['invoice_overdue'][key] for key in ('mode', 'testers', 'found', 'right', 'wrong', 'reasons')] == [
-            'shadow', ['alice'], 3, 1, 1, ['Sudah lunas kemarin'],
+        # INV-3 waits for a verdict and counts for nothing yet.
+        assert [report['invoice_overdue'][key] for key in ('mode', 'testers', 'seen', 'right', 'wrong', 'reasons')] == [
+            'shadow', ['alice'], 2, 1, 1, ['Sudah lunas kemarin'],
         ]
-        assert [report['deal_late'][key] for key in ('found', 'right', 'wrong', 'reasons')] == [2, 0, 1, ['Sudah lunas']]
+        assert [report['deal_late'][key] for key in ('seen', 'right', 'wrong', 'reasons')] == [2, 0, 1, ['Sudah lunas']]
         # A month later it starts from nothing.
         w.clock.set(START + 31 * DAY)
         report = {part['source']: part for part in (await w.request('GET', '/configs/wilo/sources', 'admin')).json()['sources']}
-        assert report['deal_late']['found'] == report['deal_late']['wrong'] == 0
+        assert report['deal_late']['seen'] == report['deal_late']['wrong'] == 0
         # Two taps at once count once.
         await w.check(START + 32 * DAY)
         w.erp.give('101', 'deal_late', row(6, label='Tono'))
         await w.check(START + 32 * DAY + HOUR)
         assert sorted(answer.status_code for answer in await asyncio.gather(w.judge('Tono'), w.judge('Tono'))) == [200, 409]
+
+    async with Shop() as w:
+        # A tester sees 20 rows to judge, also of a source that shows five later.
+        await w.switch(lead_idle=['alice'])
+        leads = [row(number, label=f'Lead {number}') for number in range(1, 31)]
+        w.erp.give('101', 'lead_idle', *leads)
+        await w.check()
+        assert len(await w.titles_of('lead_idle')) == 20
+        # The admin reads the newest five reasons, whatever V3 lists meanwhile.
+        for number in (3, 9, 1, 12, 5, 2):
+            w.clock.set(w.clock.now + HOUR / 60)
+            assert (await w.judge(f'Lead {number}', why=f'Alasan {number}')).status_code == 200
+        w.erp.give('101', 'lead_idle', *leads[2:4])
+        await w.check(START + NEXT)
+        report = {part['source']: part for part in (await w.request('GET', '/configs/wilo/sources', 'admin')).json()['sources']}
+        assert report['lead_idle']['reasons'] == [f'Alasan {number}' for number in (2, 5, 12, 1, 9)]
+        # What closed and came back is still wrong.
+        w.erp.give('101', 'lead_idle', *leads[:4])
+        await w.check(START + 2 * NEXT)
+        assert await w.titles_of('lead_idle') == ['Lead 4']
 
 
 async def _check():

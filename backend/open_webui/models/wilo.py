@@ -10,7 +10,7 @@ class WiloEmployee(Base):
     user_id = Column(Text, primary_key=True)
     # Comes only from this employee's own ERP answer. Unique, so one V3 login serves one account.
     erp_employee_id = Column(Text, nullable=True, unique=True)
-    started_at = Column(BigInteger, nullable=True)  # Requests assigned before this are not tracked.
+    started_at = Column(BigInteger, nullable=True)  # Requests assigned before this are not tracked. NULL: V3 shows them none.
     checked_at = Column(BigInteger, nullable=True)  # The last complete check.
     refused_at = Column(BigInteger, nullable=True)  # Since when ERP refuses them. Hides the list until it stops.
     next_check_at = Column(BigInteger, nullable=False)  # Moving this forward is also the claim.
@@ -36,7 +36,8 @@ class WiloItem(Base):
     excluded_why = Column(Text, nullable=True)  # and the reason its owner reads.
     told_at = Column(BigInteger, nullable=True)  # When Wilo mentioned an item of another source.
     verdict = Column(Text, nullable=True)  # What its owner said about it: right or wrong,
-    verdict_why = Column(Text, nullable=True)  # and why it is wrong, for the admin.
+    verdict_why = Column(Text, nullable=True)  # why it is wrong, for the admin,
+    verdict_at = Column(BigInteger, nullable=True)  # and when.
 
 
 class WiloTarget(Base):
