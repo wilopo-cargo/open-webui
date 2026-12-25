@@ -253,6 +253,7 @@ from open_webui.utils.auth import (
     get_license_data,
     get_verified_user,
     get_token_user,
+    is_human_session,
 )
 from open_webui.utils.automation_goals import GOAL_PAUSED_REASON, GoalRequest, goal_mode_instructions
 from open_webui.utils.chat import (
@@ -1370,11 +1371,11 @@ async def chat_completion(
             is_channel_chat=chat_id.startswith('channel:'),
         )
         approval_resume = getattr(request.state, 'tool_approval_resume', None)
+        if approval_resume and approval_resume[:2] != (chat_id, form_data.get('assistant_message_id')):
+            approval_resume = None
         metadata = {
             'model_id': model_id,
-            'tool_approval_resume': approval_resume[2]
-            if approval_resume and approval_resume[:2] == (chat_id, form_data.get('assistant_message_id'))
-            else None,
+            'tool_approval_resume': approval_resume[2] if approval_resume else None,
             'user_id': user.id,
             'user_agent': request.headers.get('user-agent', '') or '',
             'client_ip': request.client.host if request.client else '',
@@ -1421,6 +1422,8 @@ async def chat_completion(
                 'model_controls': model_controls,
             },
         }
+        if approval_resume and approval_resume[3]:
+            metadata['tool_approval_grant'] = approval_resume[3]
         if goal is not None and not (automation_id or metadata['internal']):
             metadata['goal'] = goal
 
@@ -2107,10 +2110,12 @@ async def resolve_chat_message_tool_call(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(
+        id, message_id, form_data, user, db=db, human=is_human_session(request)
+    )
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
-    request.state.tool_approval_resume = (id, message_id, resolution['resume'])
+    request.state.tool_approval_resume = (id, message_id, resolution['resume'], resolution['approval_grant'])
     try:
         payload = await build_tool_approval_resume_payload(id, message_id, chat=resolution['chat'])
         result = await chat_completion(request, payload, user)

@@ -88,7 +88,7 @@ async def download_db(user=Depends(get_admin_user), path: str = Depends(_snapsho
     from open_webui.internal.db import async_engine
     from open_webui.models.chats import wilo_chat_scope
     from open_webui.models.feedbacks import feedback_wilo_scope
-    from open_webui.models.wilo import WiloBlocker, WiloItem, WiloNumber, WiloTip
+    from open_webui.models.wilo import WiloAction, WiloBlocker, WiloItem, WiloNumber, WiloTip
     from sqlalchemy import exists, select
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
@@ -104,6 +104,7 @@ async def download_db(user=Depends(get_admin_user), path: str = Depends(_snapsho
             | exists().where(WiloBlocker.author_id != user.id)
             | exists().where(WiloTip.author_id != user.id)
             | exists().where(WiloNumber.set_by != user.id)
+            | exists().where(WiloAction.user_id != user.id)
         )
         if await db.scalar(select(private)):
             raise HTTPException(

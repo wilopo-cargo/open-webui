@@ -45,6 +45,7 @@
 	export let allowEmbeds = false;
 	export let compactPreview = false;
 	export let resolvable = false;
+	export let composerApprovalCallId: string | null = null;
 	export let resolvingCallId = '';
 	export let onResolve: (callId: string, approved: boolean) => void = () => {};
 
@@ -390,7 +391,7 @@
 					{/if}
 				</div>
 
-				{#if resolvable && pendingToolTokens.length === 1 && pendingToolTokens[0]?.attributes?.name !== 'ask_user'}
+				{#if resolvable && pendingToolTokens.length === 1 && pendingToolTokens[0]?.attributes?.name !== 'ask_user' && pendingToolTokens[0]?.attributes?.id !== composerApprovalCallId}
 					{@const pendingCallId = pendingToolTokens[0]?.attributes?.id ?? ''}
 					<span class="flex gap-1 shrink-0">
 						<button
@@ -432,7 +433,7 @@
 					<span class="text-xs text-base-500 dark:text-base-400 flex-1 min-w-0 line-clamp-1">
 						{token?.attributes?.name ?? $i18n.t('tool')}
 					</span>
-					{#if token?.attributes?.name !== 'ask_user'}
+					{#if token?.attributes?.name !== 'ask_user' && pendingCallId !== composerApprovalCallId}
 						<span class="flex gap-1 shrink-0">
 							<button
 								type="button"

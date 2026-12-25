@@ -13,6 +13,7 @@ from typing import (
     Awaitable,
     Callable,
     Optional,
+    Sequence,
     Type,
     get_args,
     get_type_hints,
@@ -109,7 +110,12 @@ from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLAT
 from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
 from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
-from open_webui.utils.erp_mcp import validate_saved_mcp_url
+from open_webui.utils.erp_mcp import (
+    ERP_APPROVAL_REQUIRED_META,
+    ERP_WRITE_TOOLS,
+    ERPApprovalAuth,
+    validate_saved_mcp_url,
+)
 from open_webui.utils.headers import (
     bearer_auth_header,
     get_custom_headers,
@@ -289,6 +295,15 @@ async def _require_erp_mcp_oauth_token(request, user, server_id: str) -> None:
         raise MCPAuthRequiredError('ERP authorization is unavailable; reconnect the ERP MCP server.')
 
 
+def mcp_always_ask_tools(config: dict | None) -> Sequence[str]:
+    if not config or 'always_ask_tools' not in config:
+        return ()
+    names = config['always_ask_tools']
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ValueError('config.always_ask_tools must be an array of strings')
+    return names
+
+
 async def connect_mcp_server(
     request,
     server_id: str,
@@ -300,7 +315,7 @@ async def connect_mcp_server(
     """Resolve an MCP server connection, authenticate, and return (client, tool_specs).
 
     Returns None if the server is not found or access is denied. Only chat resolution
-    and the read-only chat tool catalog should include tools that need a current turn.
+    and the read-only chat tool catalog should include tools that need a current turn or approval.
     """
     if not ENABLE_TOOL_SERVERS:
         log.debug('MCP resolution skipped: external plugins are disabled')
@@ -321,12 +336,14 @@ async def _connect_mcp_server(
     extra_params: dict,
     mcp_server_connection: dict,
     *,
-    include_chat_only: bool,
+    include_chat_only: bool = False,
 ) -> tuple[MCPClient, list[dict]]:
     """Connect using a saved configuration already checked for user access."""
     _validate_erp_mcp_connection(mcp_server_connection, server_id)
     await _require_erp_mcp_oauth_token(request, user, server_id)
 
+    connection_config = mcp_server_connection.get('config') or {}
+    always_ask_tools = mcp_always_ask_tools(connection_config)
     metadata = extra_params.get('__metadata__', {})
 
     async def get_headers(refresh=False):
@@ -335,11 +352,15 @@ async def _connect_mcp_server(
         )
         return headers
 
+    is_erp = bool(ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID)
     auth_type = mcp_server_connection.get('auth_type')
     if auth_type in MCP_OAUTH_AUTH_TYPES and not (await get_headers()).get('Authorization'):
         raise MCPAuthRequiredError('Auth required')
 
-    auth = OAuthTokenAuth(get_headers) if auth_type in ('system_oauth', *MCP_OAUTH_AUTH_TYPES) else None
+    if is_erp:
+        auth = ERPApprovalAuth(get_headers, mcp_server_connection['url'])
+    else:
+        auth = OAuthTokenAuth(get_headers) if auth_type in ('system_oauth', *MCP_OAUTH_AUTH_TYPES) else None
     headers = {} if auth else await get_headers()
 
     client = MCPClient(
@@ -353,11 +374,33 @@ async def _connect_mcp_server(
             auth=auth,
             **({'tether': mcp_server_connection['tether']} if mcp_server_connection.get('tether') else {}),
         )
-        function_name_filter_list = (mcp_server_connection.get('config') or {}).get('function_name_filter_list', '')
+        function_name_filter_list = connection_config.get('function_name_filter_list', '')
         if isinstance(function_name_filter_list, str):
             function_name_filter_list = function_name_filter_list.split(',')
 
         tool_specs = await client.list_tool_specs()
+
+        def misplaced(name: str, definition: dict) -> bool:
+            """ERP marks the tools that need a signed approval. Offer one only from ERP itself, and when it is on our list."""
+            marked = (definition.get('_meta') or {}).get(ERP_APPROVAL_REQUIRED_META) is True
+            listed = is_erp and name in ERP_WRITE_TOOLS
+            writes = (definition.get('annotations') or {}).get('readOnlyHint') is False
+            return marked != listed or listed and not writes
+
+        for name in [name for name, definition in client.tool_definitions.items() if misplaced(name, definition)]:
+            tool_specs = [spec for spec in tool_specs if spec['name'] != name]
+            client.tool_definitions.pop(name)
+        if is_erp:
+            # MCP defaults to non-read-only when a tool does not declare the hint.
+            always_ask_tools = {
+                *always_ask_tools,
+                *(
+                    name
+                    for name, definition in client.tool_definitions.items()
+                    if (definition.get('annotations') or {}).get('readOnlyHint') is not True
+                ),
+            }
+        client.approval_required_tools = always_ask_tools
         if function_name_filter_list:
             tool_specs = [spec for spec in tool_specs if is_string_allowed(spec['name'], function_name_filter_list)]
             client.tool_definitions = {
@@ -365,7 +408,11 @@ async def _connect_mcp_server(
                 for name, tool in client.tool_definitions.items()
                 if is_string_allowed(name, function_name_filter_list)
             }
-        if ERP_MCP_SERVER_ID and server_id == ERP_MCP_SERVER_ID and not include_chat_only:
+        if always_ask_tools and (not include_chat_only or metadata.get('automation_id') or metadata.get('internal')):
+            tool_specs = [spec for spec in tool_specs if spec['name'] not in always_ask_tools]
+            for name in always_ask_tools:
+                client.tool_definitions.pop(name, None)
+        if is_erp and not include_chat_only:
             # The raw MCP proxy and scheduled code have no owned current-turn CSV to relay.
             tool_specs = [spec for spec in tool_specs if spec['name'] != 'statement_reconcile']
             client.tool_definitions.pop('statement_reconcile', None)
