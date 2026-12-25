@@ -892,7 +892,7 @@
 			{#if row.starts_on}<div>Mulai {dueDay(row.starts_on)}</div>{/if}
 			{#if row.ends_on}<div>Sampai {dueDay(row.ends_on)}</div>{/if}
 			{#if row.helps}<div>Membantu target perusahaan: {row.helps}</div>{/if}
-			{#each row.helped_by as helper (helper)}<div>Dibantu {helper}</div>{/each}
+			{#each row.helped_by as helper}<div>Dibantu {helper}</div>{/each}
 			<div>
 				Dari {#if row.url}<a class="underline" href={row.url} target="_blank" rel="noopener noreferrer">{row.from}</a>{:else}{row.from}{/if},
 				dibaca dengan akses {row.set_by}{#if row.read_at}, {@render time(row.read_at, '')}{/if}
