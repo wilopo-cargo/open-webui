@@ -4881,6 +4881,15 @@ async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, cap
                         else:
                             with pytest.raises(httpx2.RequestError):
                                 auth._check_write(http_request, bearer)
+                            # One approval lets one request through, whoever tries again.
+                            write = erp_mcp._Write(auth, erp_mcp._bearer_sha256(bearer))
+                            context = erp_mcp._write.set(write)
+                            try:
+                                assert auth._check_write(http_request, bearer) is False
+                                with pytest.raises(httpx2.RequestError):
+                                    auth._check_write(http_request, bearer)
+                            finally:
+                                erp_mcp._write.reset(context)
                     for wrong_tool, audience in (('task_get', connection['url']), (tool, 'https://other.test/mcp')):
                         with pytest.raises(erp_mcp.ERPWriteRefused):
                             await erp_mcp.call_approved_write(client, audience, wrong_tool, args, approval_id)
@@ -4944,6 +4953,36 @@ def test_erp_write_is_corrected_before_anyone_approves_it(app_modules, arguments
     assert found is None if problem is None else problem in found
     if problem is None:
         assert app_modules.erp_mcp.write_problem({'type': 'object'}, {'task_id': 23}) == 'Send every value as text.'
+
+
+@pytest.mark.asyncio
+async def test_erp_offers_only_the_write_tools_that_both_sides_agree_on(app_modules, monkeypatch):
+    user, server_id = _user('alice'), 'wilopo-erp'
+    connection = {**_native_connection(server_id), 'auth_type': 'oauth_2.1_static'}
+    specs = [
+        {
+            'name': name, 'parameters': {'type': 'object', 'properties': {}}, 'annotations': {'readOnlyHint': read_only},
+            **({'_meta': {'wilopocargo.com/approval-required': True}} if marked else {}),
+        }
+        for name, read_only, marked in (
+            ('task_get', True, False),
+            ('customer_edit', False, True),
+            ('task_create', False, False),  # ERP does not ask for an approval.
+            ('task_close', True, True),  # It says that it only reads, so nobody would be asked.
+            ('salary_edit', False, True),  # Not on our list.
+        )
+    ]
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, _, _, _ = _prepare_chat_payload(monkeypatch, app_modules, [connection], user, [], client_class=client_class)
+    _set_approval_test_erp_oauth(request)
+    client, available = await app_modules.tool_utils.connect_mcp_server(
+        request, server_id, user, {}, include_chat_only=True
+    )
+    try:
+        assert {spec['name'] for spec in available} == set(client.tool_definitions) == {'task_get', 'customer_edit'}
+        assert set(client.approval_required_tools) >= {'customer_edit'}
+    finally:
+        await client.disconnect()
 
 
 def test_mcp_always_ask_config_requires_a_list_of_tool_names(app_modules):

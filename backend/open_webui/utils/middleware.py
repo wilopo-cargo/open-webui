@@ -3854,7 +3854,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         problem = write_problem(tool['client'].tool_definitions[approval_target[1]]['inputSchema'], params)
         if problem:
             tool_call['status'] = 'failed'
-            return params, f'Error: {problem} Correct this before asking again.', tool, tool_type
+            return params, f'Error: {problem.rstrip(".")}. Correct this before asking again.', tool, tool_type
         tool_call['title'] = action_title(approval_target[1], params)  # What the person reads above the values.
     grant = metadata.get('tool_approval_grant') if erp_write and saved_resume else None
     requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
@@ -3868,7 +3868,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
             tool_call['status'] = 'pending'
             raise ToolApprovalRequired
         # The shared approval gate removes the grant only if it matches this call and its fingerprint.
-        if erp_write and (not can_pause or grant is None or 'tool_approval_grant' in metadata or requires_approval):
+        if erp_write and (grant is None or 'tool_approval_grant' in metadata or requires_approval):
             tool_call['status'] = 'failed'
             return params, 'Error: Changes in V3 need a saved chat, where the person approves the exact values.', tool, tool_type
     try:
