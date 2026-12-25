@@ -1345,6 +1345,7 @@
 						callId,
 						name: call.title ?? call.name ?? '',
 						arguments: call.arguments,
+						explicit: call.requires_explicit_approval === true,
 						resolve: async (approved) => {
 							try {
 								const res = await resolveChatMessageToolCall(
