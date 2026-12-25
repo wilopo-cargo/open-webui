@@ -1887,7 +1887,7 @@ export const resolveChatMessageToolCall = async (
 	messageId: string,
 	callId: string,
 	action: 'approve' | 'reject' | 'answer',
-	options: { answers?: unknown; timed_out?: boolean } = {}
+	options: { answers?: unknown; timed_out?: boolean; title?: string; arguments?: unknown } = {}
 ) => {
 	let error = null;
 

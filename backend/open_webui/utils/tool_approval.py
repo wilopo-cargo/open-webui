@@ -19,6 +19,9 @@ class ResolveToolCallForm(BaseModel):
     action: Literal['approve', 'reject', 'answer']
     answers: Any | None = None
     timed_out: bool = False
+    # What the card showed, for a call that only a person can allow.
+    title: str | None = None
+    arguments: str | None = None
 
 
 def pending_tool_calls(output):
@@ -155,6 +158,9 @@ async def resolve_tool_call_output(
                 # Leave the call pending until the request with the grant reserves it.
                 if active or function_call['status'] == 'queued':
                     raise HTTPException(409, 'This tool call is not ready for approval.')
+                shown = form_data.title, form_data.arguments
+                if shown != (function_call.get('title'), function_call.get('arguments')):
+                    raise HTTPException(409, 'This changed after it was shown. Look at it again.')
                 function_call.pop('approved', None)
             else:
                 function_call['status'] = 'queued'
@@ -202,9 +208,10 @@ async def resolve_tool_call_output(
         if not active:
             if form_data.action == 'approve':
                 resume = 'tools'
-                # A saved call can be written through the API without saying that it needs a person. Without the
-                # answer of a person there is no grant, so such a call still cannot run.
-                approval_grant = (form_data.call_id, function_call.get('approval_fingerprint')) if human else None
+                # A saved call can be written through the API without saying that it needs a person. It gets no grant,
+                # so it still cannot run. Only what a person allowed above, on its card, gets one.
+                if explicit_approval:
+                    approval_grant = (form_data.call_id, function_call.get('approval_fingerprint'))
             elif not pending:
                 output.append(tool_continuation())
                 resume = 'model'

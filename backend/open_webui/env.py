@@ -1236,7 +1236,10 @@ if OFFLINE_MODE:
 
 # Pyodide file persistence
 
-ENABLE_PYODIDE_FILE_PERSISTENCE = os.getenv('ENABLE_PYODIDE_FILE_PERSISTENCE', 'false').lower() == 'true'
+# Python that keeps files runs on the app's own address, so code from the AI could answer an approval as the person.
+ENABLE_PYODIDE_FILE_PERSISTENCE = (
+    os.getenv('ENABLE_PYODIDE_FILE_PERSISTENCE', 'false').lower() == 'true' and not ERP_MCP_APPROVAL_SECRET
+)
 
 # Audit logging
 

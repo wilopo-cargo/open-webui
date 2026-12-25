@@ -265,7 +265,9 @@ export function buildToolCallToken(
 ) {
 	const callId = item.call_id ?? item.id ?? '';
 	const resultItem = toolOutputByCallId[callId];
-	const status = String(item.status ?? '');
+	// A call that needs its card has no buttons of its own here, where nobody sees all of its values.
+	const status =
+		item.requires_explicit_approval && item.status === 'pending' ? 'queued' : String(item.status ?? '');
 	const isPending = status === 'pending';
 	const isDone = !!resultItem || status === 'failed' || status === 'incomplete';
 	const isExecuting = !isDone && status === 'completed';

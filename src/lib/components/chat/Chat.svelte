@@ -1353,7 +1353,9 @@
 									activeChatId,
 									message.id,
 									callId,
-									approved ? 'approve' : 'reject'
+									approved ? 'approve' : 'reject',
+									// The server allows only what this card showed.
+									{ title: call.title, arguments: call.arguments }
 								);
 								if ($chatId === activeChatId) onToolCallResolved(res);
 							} catch (error) {

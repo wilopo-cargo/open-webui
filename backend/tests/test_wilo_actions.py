@@ -57,11 +57,24 @@ class Desk(World):
         headers = {'x-test-user': user, 'x-test-auth': auth}
         return (await self.client.request('POST', '/chats/wilo/rules', headers=headers, json=body)).status_code
 
-    async def usable(self, tool='task_close', user='alice', chat=None, allowed=True, human=True):
+    async def usable(
+        self, tool='task_close', user='alice', chat=None, allowed=True, human=True, said='tutup revisi marking', arguments=CLOSE
+    ):
         from open_webui.models.chats import _wilo_chat_id
 
-        metadata = {'user_id': user, 'chat_id': chat or _wilo_chat_id(user), 'human': human}
-        return await self.actions.usable_rule(metadata, tool, {'_meta': {'wilopocargo.com/rule-allowed': allowed}})
+        metadata = {
+            'user_id': user, 'chat_id': chat or _wilo_chat_id(user), 'human': human,
+            'user_message': said and {'role': 'user', 'content': said},
+        }
+        definition = {'_meta': {'wilopocargo.com/rule-allowed': allowed}}
+        return await self.actions.usable_rule(metadata, tool, definition, arguments)
+
+    async def saved_rule(self):
+        from open_webui.models.wilo import WiloRule
+        from sqlalchemy import select
+
+        async with self.db() as db:
+            return await db.scalar(select(WiloRule).where(WiloRule.user_id == 'alice'))
 
     async def rules(self, user='alice'):
         view = (await self.request('GET', '/chats/wilo/activity?teams=true', user)).json()['rules']
@@ -179,13 +192,23 @@ async def _check_rules():
         # Only this person, themselves, this tool, in the chat of Wilo, and only if ERP agrees.
         rule = await w.usable()
         assert rule and [
-            await w.usable(user='bob'), await w.usable('lead_followup_log'), await w.usable('task_reassign'),
-            await w.usable(chat='another'), await w.usable(allowed=False), await w.usable(human=False),
+            await w.usable(user='bob'), await w.usable('lead_followup_log', arguments={'lead': 'Revisi marking'}),
+            await w.usable('task_reassign'), await w.usable(chat='another'), await w.usable(allowed=False),
+            await w.usable(human=False),
         ] == [None] * 6
+        # They have to name it. What the AI read somewhere else cannot do that for them.
+        for said, name, named in (
+            ('Tutup tugas REVISI yang tadi', 'Revisi  marking', True), ('tutup tugas yang tadi', 'Revisi marking', False),
+            ('tugas saya apa saja?', 'Kirim ulang tugas dokumen', False), (None, 'Revisi marking', False),
+            ('tutup yang 102', 'Ubah marking 102/WC-CONTOH ke 103/WC-CONTOH karena pelanggan pindah gudang', True),
+            ('tutup ubah marking karena pelanggan pindah gudang', 'Ubah marking 102/WC-CONTOH', False),
+            ('ada 2 tugas?', 'Klaim 2 pcs', False), ('tutup', '', False), ('oke', 'A1', False),
+        ):
+            assert bool(await w.usable(said=said, arguments={'task': name})) is named, (said, name)
         w.clock.set(START + HOUR / 60)
         await w.act(rule=rule)
         assert w.proofs[-1] == {'id': rule.id, 'daily_max': '2', 'until': '2027-02-07'} and w.proofs[0] is None
-        # What V3 refused does not count. What nobody knows does.
+        # What V3 refused does not count. After an answer that got lost, someone has to look first.
         for minute, (error, left) in enumerate(((ERPWriteRefused('x'), True), (ERPWriteUnknown('x'), False)), 2):
             w.clock.set(START + minute * HOUR / 60)
             w.answer = error
@@ -196,10 +219,12 @@ async def _check_rules():
             assert bool(await w.usable()) is left, error
         assert (await w.rules())[0][0][3] == 2
         # Tomorrow it can again, by the clock in Jakarta.
+        assert await w.set_rule(daily_max=20) == 200 and await w.usable() is None and await w.set_rule() == 200
+        rule = SimpleNamespace(id=(await w.saved_rule()).id, daily_max=2, until='2027-02-07')
         w.clock.set(START.replace(hour=23, minute=59))
         assert await w.usable() is None
         w.clock.set(START.replace(hour=0, minute=0) + DAY)
-        assert await w.usable()
+        assert await w.usable() and await w.usable('lead_followup_log', arguments={'lead': 'Revisi marking'}) is None
         w.answer = [{'type': 'text', 'text': 'Tersimpan'}]
         for _ in range(2):
             await w.act(rule=rule)
@@ -239,7 +264,12 @@ async def _check_rules():
         first = await w.usable()
         assert await w.set_rule(daily_max=6, days=1) == 200 and (await w.usable()).id != first.id
         w.clock.set(START.replace(hour=23, minute=59) + 4 * DAY)
-        assert await w.usable()
+        w.answer = ERPWriteUnknown('x')
+        try:
+            await w.act(user='bob')
+        except ValueError:
+            pass
+        assert await w.usable(user='bob') is None and await w.usable()  # Only the one it happened to has to look.
         w.clock.set(START.replace(hour=0, minute=0) + 5 * DAY)
         assert await w.usable() is None and await w.rules() == ([], [('task_close', 3)])
 

@@ -4,25 +4,28 @@ After they approved the same kind of action a few times, they can let Wilo do it
 """
 
 import logging
+import re
 from collections import defaultdict
 from datetime import datetime
 from time import time
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, exists, func, select, update
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chats import _wilo_chat_id
 from open_webui.models.config import Config
 from open_webui.models.wilo import WiloAction, WiloRule
 from open_webui.utils.erp_mcp import ERP_RULE_ALLOWED_META, ERPWriteRefused, call_approved_write
+from open_webui.utils.misc import get_content_from_message
 
 log = logging.getLogger(__name__)
 
 RULES_KEY = 'wilo.rules'
 RuleTool = Literal['task_close', 'lead_followup_log']
 RULE_TITLES: dict[RuleTool, str] = {'task_close': 'Tutup tugas', 'lead_followup_log': 'Catat follow-up lead'}
+_RULE_NAMES: dict[str, str] = {'task_close': 'task', 'lead_followup_log': 'lead'}  # The value that names the record.
 _ENOUGH = 3  # Approvals before someone can skip the question.
 _BRIEF_LINES = 5
 _OUTCOMES = {'done': 'selesai', 'refused': 'ditolak V3', 'unknown': 'belum pasti, cek di V3'}
@@ -107,25 +110,44 @@ def _today() -> datetime:
 
 
 async def _used(db, rule: WiloRule) -> int:
-    """How often it was used today. An action of which nobody knows the outcome counts too."""
+    """How often it was used today."""
     return await db.scalar(select(func.count()).where(
         WiloAction.rule_id == rule.id, WiloAction.status != 'refused', WiloAction.at >= _today().timestamp()
     ))
 
 
-async def usable_rule(metadata: dict, tool: str, definition: dict) -> WiloRule | None:
-    """This person's rule, if it still allows one more today. Only when they ask for it themselves, in Wilo's chat."""
+def _names_it(said: str, name: str) -> bool:
+    """Whether someone's own words name this record: with a code from its name, or else with half of its words."""
+    said, words = (set(re.findall(r'\w{3,}', text.casefold())) for text in (said, name))
+    codes = {word for word in words if any(map(str.isdigit, word))}
+    return bool(said & codes) if codes else 0 < len(words) <= 2 * len(said & words)
+
+
+async def usable_rule(metadata: dict, tool: str, definition: dict, arguments: dict) -> WiloRule | None:
+    """This person's rule, if it covers this one and still allows one more today.
+
+    Only when they ask for it themselves in Wilo's chat, and name the record. Otherwise text that the AI reads, such as
+    the notes of a task, could make it do this while they asked for something else.
+    """
     user_id = metadata.get('user_id')
     if (
         not metadata.get('human') or metadata.get('chat_id') != _wilo_chat_id(user_id)
         or (definition.get('_meta') or {}).get(ERP_RULE_ALLOWED_META) is not True or not await Config.get(RULES_KEY)
+        or not _names_it(
+            get_content_from_message(metadata.get('user_message') or {}) or '', arguments.get(_RULE_NAMES.get(tool), '')
+        )
     ):
         return None
     async with get_async_db() as db:
         rule = await db.scalar(select(WiloRule).where(
             WiloRule.user_id == user_id, WiloRule.tool == tool, WiloRule.until >= _today().date().isoformat()
         ))
-        return rule if rule and await _used(db, rule) < rule.daily_max else None
+        # After an unknown outcome someone has to look first. Doing it again could do it twice.
+        unsure = await db.scalar(select(exists().where(
+            WiloAction.user_id == user_id, WiloAction.tool == tool, WiloAction.status == 'unknown',
+            WiloAction.at >= _today().timestamp(),
+        )))
+        return rule if rule and not unsure and await _used(db, rule) < rule.daily_max else None
 
 
 async def _approved(db, user_id: str) -> dict[str, int]:

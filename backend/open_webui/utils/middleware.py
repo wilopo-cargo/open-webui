@@ -3327,6 +3327,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         'direct': False,
                     }
                     if original_name in always_ask_tools:
+                        spec['description'] = (
+                            f'{spec.get("description") or ""}\nCall this only when the person asked for this change. '
+                            'The app shows them the exact values and runs it only if they allow it, '
+                            'so do not ask for confirmation yourself.'
+                        ).strip()
                         tool['mcp_approval_target'] = (
                             server_id,
                             original_name,
@@ -3851,10 +3856,13 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         if problem:
             tool_call['status'] = 'failed'
             return params, f'Error: {problem.rstrip(".")}. Correct this before asking again.', tool, tool_type
-        tool_call['title'] = action_title(approval_target[1], params)  # What the person reads above the values.
+        title = action_title(approval_target[1], params)
+        if tool_call.get('title') != title:
+            tool_call['title'] = title  # What the person reads above the values. If it said something else, they answer again.
+            metadata.pop('tool_approval_grant', None)
     grant = metadata.get('tool_approval_grant') if erp_write and saved_resume else None
     # What someone allowed in advance needs no question. An answer they just gave always counts first.
-    rule = await usable_rule(metadata, approval_target[1], definition) if erp_write and not grant else None
+    rule = await usable_rule(metadata, approval_target[1], definition, params) if erp_write and not saved_resume else None
     requires_approval = not rule and await requires_tool_approval(form_data, metadata, tool_call, tool, params)
     if requires_approval or erp_write and not rule:
         can_pause = (

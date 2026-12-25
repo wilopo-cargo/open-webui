@@ -38,7 +38,7 @@ _TEST_ENV = {
     'ENABLE_TOOLS': 'false',
     'ENABLE_FUNCTIONS': 'false',
     'ERP_MCP_SERVER_ID': 'wilopo-erp',
-    'ERP_MCP_APPROVAL_SECRET': '',
+    'ERP_MCP_APPROVAL_SECRET': 'fixture-only-approval-key-with-32-bytes',
     'WEBUI_SECRET_KEY': 'test-only-composio-signing-key-never-use-in-production',
     'WEBUI_JWT_SECRET_KEY': '',
     'GLOBAL_LOG_LEVEL': '',
@@ -4543,6 +4543,8 @@ def _set_approval_test_erp_oauth(request):
         ('full', 'invalid', 'customer'),
         ('full', 'queued', 'customer'),
         ('full', 'forged', 'customer'),
+        ('full', 'swapped', 'customer'),
+        ('full', 'retitled', 'customer'),
         ('full', 'rule', 'customer'),
     ],
 )
@@ -4589,8 +4591,9 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             rules['used'].append(rule)
             return await client.call_tool(edit_name, arguments)
 
-        async def rule_for(call_metadata, tool, definition):
+        async def rule_for(call_metadata, tool, definition, arguments):
             assert call_metadata is metadata and tool == edit_name and definition['_meta'] == specs[0]['_meta']
+            assert arguments == edit_args
             return rules['now']
 
         monkeypatch.setattr(middleware, 'run_action', act)
@@ -4692,11 +4695,19 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
         if customer:
             rules['now'] = 'a rule'  # Made while the card waits. The card still needs its own answer.
 
+        if action == 'retitled':
+            item['title'] = 'Catat follow-up Budi'  # Someone wrote it through the API before the card was shown.
+        card = {'title': item.get('title'), 'arguments': item['arguments']}
+
         async def resolve(decision, human=True):
             return await tool_approval.resolve_tool_call_output(
                 metadata['chat_id'], metadata['message_id'],
-                tool_approval.ResolveToolCallForm(call_id='call-update', action=decision), user, human=human,
+                tool_approval.ResolveToolCallForm(call_id='call-update', action=decision, **card), user, human=human,
             )
+
+        async def resume(resolution):
+            metadata['tool_approval_grant'] = resolution['approval_grant']
+            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
 
         if action == 'queued':
             # The second change waits behind the first one. Its card says what it is too.
@@ -4712,13 +4723,28 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             ]
             return
         if action == 'forged':
-            # Whoever writes the chat through the API can leave out that this needs a person. It still does.
-            del item['requires_explicit_approval']
-            resolution = await resolve('approve', human=False)
-            assert resolution['approval_grant'] is None
-            metadata['tool_approval_grant'] = resolution['approval_grant']
-            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
-            assert client.calls == [] and item['status'] == 'pending' and 'approved' not in item
+            # Whoever writes the chat through the API can leave out that this needs a person. It still does, also when
+            # the browser of that person allows everything that does not say so.
+            for human in (False, True):
+                item.pop('requires_explicit_approval', None)
+                resolution = await resolve('approve', human=human)
+                assert resolution['approval_grant'] is None
+                await resume(resolution)
+                assert client.calls == [] and item['status'] == 'pending' and 'approved' not in item
+            return
+        if action == 'swapped':
+            # It says something else than the card did, so what they answered does not count.
+            item['arguments'] = json.dumps({**edit_args, 'customer_id': '24'})
+            with pytest.raises(HTTPException) as refused:
+                await resolve('approve')
+            assert refused.value.status_code == 409 and item['status'] == 'pending' and client.calls == []
+            return
+        if action == 'retitled':
+            await resume(await resolve('approve'))
+            assert client.calls == [] and (item['status'], item['title']) == ('pending', 'Ubah data customer PT Contoh')
+            card.update(title=item['title'])
+            await resume(await resolve('approve'))
+            assert client.calls == [(edit_name, edit_args)]
             return
 
         if action == 'robot':
@@ -4735,8 +4761,7 @@ async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mod
             if action == 'change':
                 item['arguments'] = json.dumps({**edit_args, 'note': 'different'})
             if resolution['resume'] == 'tools':
-                metadata['tool_approval_grant'] = resolution['approval_grant']
-                await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+                await resume(resolution)
         if action in ('change', 'no-grant'):
             assert client.calls == [] and item['status'] == 'pending'
             assert item.get('approved') is not True
@@ -5007,9 +5032,12 @@ def test_another_server_can_have_a_tool_with_the_same_name(app_modules):
     assert not is_erp_write(('shared', 'task_close', 'https://erp.test/mcp', None)) and not is_erp_write(None)
 
 
+@pytest.mark.parametrize('ready', [True, False])
 @pytest.mark.asyncio
-async def test_erp_offers_only_the_write_tools_that_both_sides_agree_on(app_modules, monkeypatch):
+async def test_erp_offers_only_the_write_tools_that_both_sides_agree_on(app_modules, monkeypatch, ready):
     user, server_id = _user('alice'), 'wilopo-erp'
+    if not ready:
+        monkeypatch.setattr(app_modules.erp_mcp, 'ERP_MCP_APPROVAL_SECRET', b'too short')
     connection = {**_native_connection(server_id), 'auth_type': 'oauth_2.1_static'}
     specs = [
         {
@@ -5031,8 +5059,9 @@ async def test_erp_offers_only_the_write_tools_that_both_sides_agree_on(app_modu
         request, server_id, user, {}, include_chat_only=True
     )
     try:
-        assert {spec['name'] for spec in available} == set(client.tool_definitions) == {'task_get', 'customer_edit'}
-        assert set(client.approval_required_tools) >= {'customer_edit'}
+        writes = {'customer_edit'} if ready else set()
+        assert {spec['name'] for spec in available} == set(client.tool_definitions) == {'task_get'} | writes
+        assert set(client.approval_required_tools) >= writes
     finally:
         await client.disconnect()
 

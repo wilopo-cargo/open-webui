@@ -711,8 +711,8 @@
 									{#if writing === row.tool}
 										<form use:reveal class="w-full space-y-2 pb-1 pt-2" data-testid="wilo-rule-form" on:submit|preventDefault={() => setRule(row.tool, dailyMax)}>
 											<div id="wilo-form-note" class="text-xs leading-relaxed text-base-600 dark:text-base-300">
-												Kalau kamu minta di chat Wilo, langsung dikerjakan tanpa kartu persetujuan. Semuanya muncul di sini
-												dan di ringkasan pagi. Kamu bisa menghentikannya kapan saja.
+												Kalau kamu minta di chat Wilo dan menyebut nama atau kodenya, langsung dikerjakan tanpa kartu
+												persetujuan. Semuanya muncul di sini dan di ringkasan pagi. Kamu bisa menghentikannya kapan saja.
 											</div>
 											<div class="flex flex-wrap items-center gap-2">
 												<SettingsSelect ariaLabel="Paling banyak sehari" aria-describedby="wilo-form-note" bind:value={dailyMax} disabled={saving}>
