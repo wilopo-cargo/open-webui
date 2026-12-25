@@ -71,6 +71,8 @@ async def resolve_tool_call_output(
     form_data: ResolveToolCallForm,
     user,
     db: AsyncSession | None = None,
+    *,
+    human: bool,
 ) -> dict:
     chat = await Chats.get_accessible_chat_by_id(chat_id, user, db=db, permission='write')
     if not chat:
@@ -147,6 +149,9 @@ async def resolve_tool_call_output(
                     status_code=status.HTTP_400_BAD_REQUEST, detail='ask_user requires an answer or deny.'
                 )
             if explicit_approval:
+                if not human:
+                    # An API key or an automation could otherwise approve what the AI itself asked for.
+                    raise HTTPException(403, 'A person has to approve this.')
                 # Leave the call pending until the request with the grant reserves it.
                 if active or function_call['status'] == 'queued':
                     raise HTTPException(409, 'This tool call is not ready for approval.')

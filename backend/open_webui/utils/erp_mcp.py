@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import aiofiles
 import aiohttp
 import httpx2
+from jsonschema import Draft202012Validator
 from mcp.types import RequestParamsMeta
 
 from open_webui.config import UPLOAD_DIR
@@ -37,43 +38,34 @@ from open_webui.utils.session_pool import cleanup_response, get_session
 MAX_STATEMENT_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024
 
-ERP_CUSTOMER_EDIT = 'customer_edit'
-ERP_CUSTOMER_EDIT_FIELDS = (
-    'name',
-    'email',
-    'recipient_name',
-    'address',
-    'province_id',
-    'city_id',
-    'district_id',
-    'phone',
-    'whatsapp',
-    'note',
+# The ERP tools that change something in V3. Any other one is hidden, so a new tool needs a decision here first.
+ERP_WRITE_TOOLS = frozenset(
+    {'customer_edit', 'task_create', 'task_reassign', 'task_close', 'lead_followup_log', 'revision_draft'}
 )
 ERP_APPROVAL_REQUIRED_META = 'wilopocargo.com/approval-required'
-ERP_APPROVAL_META = 'wilopocargo.com/approval'
-# Only forward fixed rejection messages. Other failures may have occurred after a write.
-_ERP_CUSTOMER_EDIT_REJECTIONS = {
-    'not permitted': 'ERP denied the edit: not permitted.',
-    'not found': 'ERP could not find a customer you can edit.',
-    'invalid parameters': 'ERP rejected the customer fields. Check the values and request approval again.',
-    'Province, city, and district must belong to the same location.':
-        'Province, city, and district must belong to the same location.',
-    'This contact change needs review in V3. No changes were saved.':
-        'This contact change needs review in V3. No changes were saved.',
-}
+_ERP_APPROVAL_META = 'wilopocargo.com/approval'
+_ERP_UNCHANGED_META = 'wilopocargo.com/unchanged'
+_MAX_WRITE_BYTES = 32 * 1024
+
+
+class ERPWriteRefused(ValueError):
+    """Nothing was saved. The text says why, and can be shown as it is."""
+
+
+class ERPWriteUnknown(ValueError):
+    """The answer got lost, so ERP may or may not have saved it."""
 
 
 @dataclass
-class _CustomerEditRequest:
+class _Write:
     auth: ERPApprovalAuth
     token_sha256: str
     attempted: bool = False
 
 
-_customer_edit_request = ContextVar[_CustomerEditRequest | None]('erp_customer_edit_request', default=None)
+_write = ContextVar[_Write | None]('erp_write', default=None)
 # The SDK logs the full outgoing JSON-RPC message at DEBUG.
-logging.getLogger('mcp.client.streamable_http').addFilter(lambda _record: _customer_edit_request.get() is None)
+logging.getLogger('mcp.client.streamable_http').addFilter(lambda _record: _write.get() is None)
 
 
 def _bearer_sha256(authorization: str) -> str | None:
@@ -84,94 +76,81 @@ def _bearer_sha256(authorization: str) -> str | None:
 
 
 class ERPApprovalAuth(OAuthTokenAuth):
+    """The employee's own sign-in. It lets a change through once, and only while its approval is being used."""
+
     def __init__(self, get_headers, audience: str):
-        super().__init__(get_headers, check_request=self._check_customer_edit)
+        super().__init__(get_headers, check_request=self._check_write)
         self.audience = audience
         self.endpoint = httpx2.URL(audience)
 
-    def _check_customer_edit(self, request, authorization: str) -> bool:
-        approval = _customer_edit_request.get()
-        if approval is None and request.headers.get('mcp-name') != ERP_CUSTOMER_EDIT:
+    def _check_write(self, request, authorization: str) -> bool:
+        write = _write.get()
+        if write is None and request.headers.get('mcp-name') not in ERP_WRITE_TOOLS:
             return True
         if (
-            approval is None
-            or approval.auth is not self
-            or approval.attempted
+            write is None
+            or write.auth is not self
+            or write.attempted
             or request.method != 'POST'
             or request.url != self.endpoint
-            or _bearer_sha256(authorization) != approval.token_sha256
+            or _bearer_sha256(authorization) != write.token_sha256
         ):
-            raise httpx2.RequestError('ERP customer edit request has no matching approval.', request=request)
-        approval.attempted = True
+            raise httpx2.RequestError('This ERP change has no matching approval.', request=request)
+        write.attempted = True
         return False
 
 
-async def call_approved_customer_edit(client, audience: str, arguments: dict) -> list[dict]:
-    """Send one ERP edit after the chat caller consumes the exact saved approval."""
+def write_problem(schema: dict, arguments: dict) -> str | None:
+    """Why ERP would refuse these values anyway, for the model to correct before a person is asked to approve them."""
+    try:
+        size = len(json.dumps(arguments, ensure_ascii=False).encode())
+    except UnicodeEncodeError:
+        return 'Some of the text is not valid.'
+    if size > _MAX_WRITE_BYTES:
+        return 'This is too much text for one change.'
+    error = next(Draft202012Validator(schema).iter_errors(arguments), None)
+    if error or not all(isinstance(value, str) for value in arguments.values()):
+        return error.message if error else 'Send every value as text.'
+
+
+async def call_approved_write(client, audience: str, tool: str, arguments: dict, approval_id: str) -> list[dict]:
+    """Sign exactly the values that a person approved, and send them to ERP once."""
     auth = (client.connect_kwargs or {}).get('auth')
-    if not isinstance(auth, ERPApprovalAuth) or auth.audience != audience:
-        raise ValueError('The ERP customer edit connection is not trusted.')
+    if tool not in ERP_WRITE_TOOLS or not isinstance(auth, ERPApprovalAuth) or auth.audience != audience:
+        raise ERPWriteRefused('This ERP connection cannot change anything.')
     if len(ERP_MCP_APPROVAL_SECRET) < 32:
-        raise ValueError('ERP customer edit approval is not configured.')
-
-    allowed = {'customer_id', *ERP_CUSTOMER_EDIT_FIELDS}
-    if not isinstance(arguments, dict) or not {'customer_id'} <= arguments.keys() <= allowed:
-        raise ValueError('Use only a positive customer ID and the approved customer fields.')
-    customer_id = arguments['customer_id']
-    if not isinstance(customer_id, str) or not re.fullmatch(r'[1-9][0-9]*', customer_id):
-        raise ValueError('Use only a positive customer ID and the approved customer fields.')
-    changes = {key: arguments[key] for key in ERP_CUSTOMER_EDIT_FIELDS if key in arguments}
-    if not changes:
-        raise ValueError('Send at least one customer field to change.')
-    for key, value in changes.items():
-        if not isinstance(value, str) or (not value and key != 'note'):
-            raise ValueError('Customer fields must be strings. Only the note can be empty.')
-        try:
-            size = len(value.encode('utf-8'))
-        except UnicodeEncodeError:
-            raise ValueError('Customer fields must be valid UTF-8.') from None
-        if size > 4096:
-            raise ValueError('Each customer field must be 4096 bytes or less.')
-
+        raise ERPWriteRefused('Changes in V3 are not switched on yet. An admin has to configure the approval first.')
     try:
         token_sha256 = _bearer_sha256((await auth.get_headers()).get('Authorization', ''))
     except Exception:
         token_sha256 = None
     if token_sha256 is None:
-        raise ValueError('Reconnect to ERP before requesting approval again.')
+        raise ERPWriteRefused('Reconnect to ERP, then ask for approval again.')
 
     payload = {
-        'id': str(uuid4()),
-        'aud': audience,
-        'tool': ERP_CUSTOMER_EDIT,
-        'token_sha256': token_sha256,
-        'customer_id': customer_id,
-        'changes': changes,
+        'id': approval_id, 'aud': audience, 'tool': tool, 'token_sha256': token_sha256, 'arguments': arguments,
         'exp': int(time()) + 60,
     }
-    payload_json = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    encoded = base64.urlsafe_b64encode(payload_json).rstrip(b'=')
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    ).rstrip(b'=')
     signature = base64.urlsafe_b64encode(hmac.digest(ERP_MCP_APPROVAL_SECRET, encoded, 'sha256')).rstrip(b'=')
-    meta: RequestParamsMeta = {ERP_APPROVAL_META: (encoded + b'.' + signature).decode('ascii')}
-    approval = _CustomerEditRequest(auth, token_sha256)
-    context = _customer_edit_request.set(approval)
+    meta: RequestParamsMeta = {_ERP_APPROVAL_META: (encoded + b'.' + signature).decode('ascii')}
+    write = _Write(auth, token_sha256)
+    context = _write.set(write)
     try:
-        result = await client.call_tool_raw(ERP_CUSTOMER_EDIT, arguments, meta=meta)
-        if not result.get('isError'):
-            return client.normalize_tool_result(result)
+        result = await client.call_tool_raw(tool, arguments, meta=meta)
     except Exception:
-        if not approval.attempted:
-            raise ValueError('The ERP customer edit was not sent. Reconnect to ERP and request approval again.') from None
-        raise ValueError('ERP did not confirm the edit. Check the customer before requesting approval again.') from None
+        if not write.attempted:
+            raise ERPWriteRefused('This was not sent. Reconnect to ERP, then ask for approval again.') from None
+        result = None
     finally:
-        _customer_edit_request.reset(context)
-
-    content = result.get('content', [])
-    if len(content) == 1 and content[0].get('type') == 'text':
-        rejection = _ERP_CUSTOMER_EDIT_REJECTIONS.get(content[0].get('text'))
-        if rejection:
-            raise ValueError(rejection)
-    raise ValueError('ERP did not confirm the edit. Check the customer before requesting approval again.')
+        _write.reset(context)
+    if result and not result.get('isError'):
+        return client.normalize_tool_result(result)
+    if result and (result.get('_meta') or {}).get(_ERP_UNCHANGED_META) is True:
+        raise ERPWriteRefused(' '.join(str(part.get('text')) for part in result.get('content') or ()) or 'ERP refused this.')
+    raise ERPWriteUnknown('ERP did not confirm this. Tell them to check it in V3 first, and never try it again yourself.')
 
 
 class _AttachmentError(ValueError):

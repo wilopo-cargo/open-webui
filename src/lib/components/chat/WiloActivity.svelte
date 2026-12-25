@@ -91,6 +91,11 @@
 				: `Bukan hambatan menurut ${row.answered_by ?? 'pimpinan'}: ${row.why}`,
 			resolved: 'Selesai'
 		})[row.status];
+	const actionStates = {
+		done: 'selesai',
+		refused: 'tidak jadi, tidak ada yang berubah di V3',
+		unknown: 'belum pasti, cek dulu di V3 sebelum mencoba lagi'
+	};
 	const inputClass =
 		'min-w-0 flex-1 rounded-lg border border-base-300 bg-transparent px-2 py-1.5 focus-visible:outline-2 dark:border-base-700';
 	const buttonClass =
@@ -146,8 +151,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				const { teams, numbers, blockers, tips, push } = activity ?? {};
-				activity = { teams, numbers, blockers, tips, push, ...latest };
+				const { teams, numbers, blockers, tips, push, actions } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, push, actions, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -635,6 +640,21 @@
 							</div>
 						</details>
 					{/each}
+				</div>
+			{/if}
+
+			{#if activity.actions?.length}
+				<div class="space-y-2" data-testid="wilo-actions">
+					<h3 class="font-medium">Yang kamu setujui di V3 ({activity.actions.length})</h3>
+					<ul class="max-h-72 space-y-1 overflow-y-auto">
+						{#each activity.actions as row (row.id)}
+							<li class="rounded-lg bg-base-50 px-2 py-1 text-xs text-base-600 dark:bg-base-850 dark:text-base-300">
+								<div class="break-words text-sm text-base-800 dark:text-base-100">{row.title}</div>
+								{@render time(row.at, '')},
+								<span class={row.status === 'unknown' ? 'text-red-600 dark:text-red-400' : ''}>{actionStates[row.status]}</span>
+							</li>
+						{/each}
+					</ul>
 				</div>
 			{/if}
 

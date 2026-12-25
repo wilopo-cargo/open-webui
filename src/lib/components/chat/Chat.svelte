@@ -1343,7 +1343,7 @@
 						chatId: activeChatId,
 						messageId: message.id,
 						callId,
-						name: call.name ?? '',
+						name: call.title ?? call.name ?? '',
 						arguments: call.arguments,
 						resolve: async (approved) => {
 							try {

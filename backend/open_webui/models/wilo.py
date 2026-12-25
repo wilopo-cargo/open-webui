@@ -143,11 +143,25 @@ class WiloDevice(Base):
     created_at = Column(BigInteger, nullable=False)
 
 
+class WiloAction(Base):
+    """Something that a chat did in V3, after this person approved exactly these values."""
+
+    __tablename__ = 'wilo_action'
+
+    id = Column(Text, primary_key=True)  # The approval's ID. ERP accepts it once.
+    user_id = Column(Text, nullable=False, index=True)
+    tool = Column(Text, nullable=False)
+    arguments = Column(JSON, nullable=False)  # What they saw when they approved it.
+    status = Column(Text, nullable=False)  # unknown until ERP answers, then done or refused.
+    at = Column(BigInteger, nullable=False)
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
     await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
+    await db.execute(delete(WiloAction).where(WiloAction.user_id == user_id))
     # What they shared stays with their team.
     await db.execute(delete(WiloTip).where(WiloTip.author_id == user_id, WiloTip.team_id.is_(None)))

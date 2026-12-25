@@ -112,7 +112,7 @@ from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.erp_mcp import (
     ERP_APPROVAL_REQUIRED_META,
-    ERP_CUSTOMER_EDIT,
+    ERP_WRITE_TOOLS,
     ERPApprovalAuth,
     validate_saved_mcp_url,
 )
@@ -379,13 +379,17 @@ async def _connect_mcp_server(
             function_name_filter_list = function_name_filter_list.split(',')
 
         tool_specs = await client.list_tool_specs()
-        if edit_tool := client.tool_definitions.get(ERP_CUSTOMER_EDIT):
-            marked = (edit_tool.get('_meta') or {}).get(ERP_APPROVAL_REQUIRED_META) is True
-            if (is_erp or marked) and not (
-                is_erp and marked and (edit_tool.get('annotations') or {}).get('readOnlyHint') is False
-            ):
-                tool_specs = [spec for spec in tool_specs if spec['name'] != ERP_CUSTOMER_EDIT]
-                client.tool_definitions.pop(ERP_CUSTOMER_EDIT)
+
+        def misplaced(name: str, definition: dict) -> bool:
+            """ERP marks the tools that need a signed approval. Offer one only from ERP itself, and when it is on our list."""
+            marked = (definition.get('_meta') or {}).get(ERP_APPROVAL_REQUIRED_META) is True
+            listed = is_erp and name in ERP_WRITE_TOOLS
+            writes = (definition.get('annotations') or {}).get('readOnlyHint') is False
+            return marked != listed or listed and not writes
+
+        for name in [name for name, definition in client.tool_definitions.items() if misplaced(name, definition)]:
+            tool_specs = [spec for spec in tool_specs if spec['name'] != name]
+            client.tool_definitions.pop(name)
         if is_erp:
             # MCP defaults to non-read-only when a tool does not declare the hint.
             always_ask_tools = {

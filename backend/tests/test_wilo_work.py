@@ -297,7 +297,7 @@ def migrated(*models):
     from alembic.operations import Operations
 
     versions, migrations = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions', []
-    for name in ('requests', 'targets', 'blockers', 'tips', 'division_requests', 'numbers', 'sources', 'devices'):
+    for name in ('requests', 'targets', 'blockers', 'tips', 'division_requests', 'numbers', 'sources', 'devices', 'actions'):
         spec = importlib.util.spec_from_file_location(name, next(versions.glob(f'*_add_wilo_{name}.py')))
         migrations.append(importlib.util.module_from_spec(spec))
         spec.loader.exec_module(migrations[-1])

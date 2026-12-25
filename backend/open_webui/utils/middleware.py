@@ -111,7 +111,8 @@ from open_webui.utils.context_compaction import (
     estimate_context_breakdown,
     split_messages,
 )
-from open_webui.utils.erp_mcp import ERP_CUSTOMER_EDIT, bind_statement_reconcile_tool, call_approved_customer_edit
+from open_webui.utils.erp_mcp import ERP_WRITE_TOOLS, bind_statement_reconcile_tool, write_problem
+from open_webui.utils.wilo_actions import action_title, run_action
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -3843,10 +3844,21 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {})
         params = {key: value for key, value in params.items() if key in allowed_params}
     approval_target = tool.get('mcp_approval_target')
-    erp_edit = approval_target and ERP_MCP_SERVER_ID and approval_target[:2] == (ERP_MCP_SERVER_ID, ERP_CUSTOMER_EDIT)
-    grant = metadata.get('tool_approval_grant') if erp_edit and saved_resume else None
+    erp_write = (
+        approval_target
+        and ERP_MCP_SERVER_ID
+        and approval_target[0] == ERP_MCP_SERVER_ID
+        and approval_target[1] in ERP_WRITE_TOOLS
+    )
+    if erp_write:
+        problem = write_problem(tool['client'].tool_definitions[approval_target[1]]['inputSchema'], params)
+        if problem:
+            tool_call['status'] = 'failed'
+            return params, f'Error: {problem} Correct this before asking again.', tool, tool_type
+        tool_call['title'] = action_title(approval_target[1], params)  # What the person reads above the values.
+    grant = metadata.get('tool_approval_grant') if erp_write and saved_resume else None
     requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
-    if requires_approval or erp_edit:
+    if requires_approval or erp_write:
         can_pause = (
             is_saved_chat_id(metadata.get('chat_id'))
             and (metadata.get('message_id') or metadata.get('assistant_message_id'))
@@ -3856,9 +3868,9 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
             tool_call['status'] = 'pending'
             raise ToolApprovalRequired
         # The shared approval gate removes the grant only if it matches this call and its fingerprint.
-        if erp_edit and (not can_pause or grant is None or 'tool_approval_grant' in metadata or requires_approval):
+        if erp_write and (not can_pause or grant is None or 'tool_approval_grant' in metadata or requires_approval):
             tool_call['status'] = 'failed'
-            return params, 'Error: Edit customer notes in a saved chat and approve the exact change.', tool, tool_type
+            return params, 'Error: Changes in V3 need a saved chat, where the person approves the exact values.', tool, tool_type
     try:
         if requires_approval:
             confirmation = {'id': tool_call.get('call_id'), 'name': name, 'arguments': params}
@@ -3874,8 +3886,8 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         tool_call['started_at'] = time.time()
         started = time.perf_counter()
         try:
-            if erp_edit:
-                result = await call_approved_customer_edit(tool['client'], approval_target[2], params)
+            if erp_write:
+                result = await run_action(metadata['user_id'], tool['client'], approval_target, params)
             else:
                 function = await get_updated_tool_function(
                     function=tool['callable'],

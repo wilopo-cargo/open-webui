@@ -814,7 +814,11 @@ async def create_session_response(
     }
 
 
+def is_human_session(request: Request) -> bool:
+    return request.state.auth_type == 'jwt' and request.state.claims.get('typ', 'session') == 'session'
+
+
 async def get_human_user(request: Request, user=Depends(get_current_user)):
-    if request.state.auth_type != 'jwt' or request.state.claims.get('typ', 'session') != 'session':
+    if not is_human_session(request):
         raise HTTPException(403, 'A human session is required.')
     return user

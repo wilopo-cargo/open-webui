@@ -253,6 +253,7 @@ from open_webui.utils.auth import (
     get_license_data,
     get_verified_user,
     get_token_user,
+    is_human_session,
 )
 from open_webui.utils.automation_goals import GOAL_PAUSED_REASON, GoalRequest, goal_mode_instructions
 from open_webui.utils.chat import (
@@ -2109,7 +2110,9 @@ async def resolve_chat_message_tool_call(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(
+        id, message_id, form_data, user, db=db, human=is_human_session(request)
+    )
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'], resolution['approval_grant'])

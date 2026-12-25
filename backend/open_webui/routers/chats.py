@@ -82,6 +82,7 @@ from open_webui.utils.wilo_blockers import (
 from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_sources import Verdict, judge_item
+from open_webui.utils.wilo_actions import actions_view
 from open_webui.utils.wilo_urgent import push_view, set_device
 from open_webui.utils.wilo_tips import (
     Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
@@ -1085,7 +1086,7 @@ async def get_wilo_activity(
     # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
     return {
         **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
-        'push': await push_view(user.id), **await _shared_view(user.id),
+        'push': await push_view(user.id), 'actions': await actions_view(user.id), **await _shared_view(user.id),
     }
 
 
