@@ -1931,6 +1931,42 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
                 await set_enabled(False)
 
 
+def _check_old_results():
+    from open_webui.utils.middleware import process_messages_with_output, sanitize_tool_pairs
+    from open_webui.utils.wilo import forget_old_results
+
+    def answer(text, *results):
+        output = []
+        for number, (name, result, extra) in enumerate(results):
+            call = {'call_id': f'{text}-{number}', 'status': 'completed'}
+            output += [
+                {'type': 'function_call', 'name': name, 'arguments': '{}', **call, **extra},
+                {'type': 'function_call_output', 'output': [{'type': 'input_text', 'text': result}], **call},
+            ]
+        output.append({'type': 'message', 'content': [{'type': 'output_text', 'text': text}]})
+        return {'role': 'assistant', 'content': text, 'output': output}
+
+    looked_up, saved, memory = '15 dari 20 ' * 50, '{"saved":true}', 'preferensi ' * 50
+    at = datetime(2025, 3, 3, 14, 34, tzinfo=WIB).timestamp()
+    stored = answer('15 selesai', ('manage_target', looked_up, {'ended_at': at}), ('manage_target', saved, {}),
+                    ('erp_task_list', looked_up, {}), ('recall_memories', memory, {'hidden': True}))
+    messages = [{'role': 'user', 'content': 'berapa?'}, dict(stored), {'role': 'user', 'content': 'sekarang?'}]
+    forget_old_results(messages)
+    # What the provider gets: every call still has its result, and the answer itself stays.
+    sent = sanitize_tool_pairs(process_messages_with_output(messages))
+    assert [call['id'] for message in sent for call in message.get('tool_calls') or []] == [
+        message['tool_call_id'] for message in sent if message['role'] == 'tool'
+    ]
+    assert [message['content'] for message in sent if message['role'] == 'tool'] == [
+        'This result from 2025-03-03 14:34 WIB is no longer kept. Look it up again if you need it.', saved,
+        'This result is no longer kept. Look it up again if you need it.', memory,
+    ]
+    assert [message['content'] for message in sent if message['content'] and message['role'] != 'tool'] == [
+        'berapa?', '15 selesai', 'sekarang?',
+    ]
+    assert stored['output'][1]['output'][0]['text'] == looked_up  # The saved chat keeps it.
+
+
 async def _check():
     import httpx
     from fastapi import FastAPI, HTTPException, Request, Response
@@ -1952,6 +1988,7 @@ async def _check():
     greeting = wilo.wilo_intro('  Siti\t<Ops> & [QA]_\n')
     assert greeting.startswith('Halo Siti \\<Ops\\> \\& (QA)\\_, saya Wilo')
     assert wilo.wilo_intro('A. Contoh').startswith('Halo A. Contoh, saya Wilo')
+    _check_old_results()
     await _check_mcp_redirect()
 
     async with async_engine.begin() as connection:

@@ -2563,6 +2563,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         metadata['citation_source_ids'] = {}
         db_messages = await load_messages_from_db(chat_id, user_message_id, metadata['citation_source_ids'])
         if db_messages:
+            if model['id'] == WILO_MODEL_ID:
+                from open_webui.utils.wilo import forget_old_results
+
+                # These end with the question. An answer that is still being written or revised is added below.
+                forget_old_results(db_messages)
             # Continue: frontend sends assistant_message_id when continuing
             # an existing response. Load its content so the LLM sees prior output.
             assistant_message_id = metadata.get('assistant_message_id')
