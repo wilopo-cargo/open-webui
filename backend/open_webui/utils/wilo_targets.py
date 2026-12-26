@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import select, update
 
+from open_webui.env import V3_URL
 from open_webui.internal.db import get_async_db
 from open_webui.models.config import Config
 from open_webui.models.teams import JOINED, Team, TeamMember, descendant_teams
@@ -24,7 +25,7 @@ COMPANY_KEY = 'wilo.team'
 HOLIDAYS_KEY = 'wilo.holidays'
 # Another kind of case needs only a reader that saves wilo_item rows with its own prefix.
 SOURCE = 'v3_task'
-TASK_URL = 'https://work.wilopocargo.com/task/{}/detail'
+TASK_URL = V3_URL + '/task/{}/detail'
 DAY = timedelta(days=1)
 Period = Literal['week', 'month']
 _LATE_ROWS = 20  # Enough for the model to answer about one team.

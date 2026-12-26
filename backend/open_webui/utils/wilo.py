@@ -20,7 +20,7 @@ from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import WILO_MODEL_ID, Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
 from open_webui.runs import has_active_runs
 
-from open_webui.env import ENABLE_TOOL_SERVERS, ERP_MCP_SERVER_ID
+from open_webui.env import ENABLE_TOOL_SERVERS, ERP_MCP_SERVER_ID, ERP_ORIGIN
 from open_webui.models.config import Config
 from open_webui.utils.access_control import has_connection_access
 from open_webui.utils.json_codec import JSONCodec
@@ -95,8 +95,7 @@ _GOOGLE_SERVERS = {
 }
 _GMAIL_APPROVAL_URL = 'https://gmailmcp.googleapis.com/mcp/v1'
 _GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
-_ERP_ORIGIN = 'https://core.wilopocargo.com'
-WILO_AUTH_URLS = {**dict.fromkeys(_GOOGLE_SERVERS, _GOOGLE_AUTH), 'erp': f'{_ERP_ORIGIN}/oauth/authorize'}
+WILO_AUTH_URLS = {**dict.fromkeys(_GOOGLE_SERVERS, _GOOGLE_AUTH), 'erp': f'{ERP_ORIGIN}/oauth/authorize'}
 _SCOPE_PREFIX = 'https://www.googleapis.com/auth/'
 _USERINFO = 'https://openidconnect.googleapis.com/v1/userinfo'
 
@@ -132,7 +131,7 @@ async def _eligible_servers(user, model, toolkits=GOOGLE_TOOLS):
         if (
             'erp' in matches
             and server_id == (ERP_MCP_SERVER_ID or 'erp')
-            and connection.get('url') == f'{_ERP_ORIGIN}/mcp'
+            and connection.get('url') == f'{ERP_ORIGIN}/mcp'
             and scope == 'mcp:access'
             and not connection.get('headers')
             and await has_connection_access(user, connection)
@@ -174,8 +173,8 @@ async def _wilo_client(request, toolkit, connection):
         return None
     if toolkit == 'erp':
         if (
-            str(metadata.issuer).rstrip('/') != _ERP_ORIGIN
-            or str(metadata.token_endpoint) != f'{_ERP_ORIGIN}/oauth/token'
+            str(metadata.issuer).rstrip('/') != ERP_ORIGIN
+            or str(metadata.token_endpoint) != f'{ERP_ORIGIN}/oauth/token'
             or info.scope != 'mcp:access' or info.oauth_resource_parameter != 'omit'
         ):
             return None

@@ -729,6 +729,9 @@ try:
     MCP_INITIALIZE_TIMEOUT = int(MCP_INITIALIZE_TIMEOUT)
 except (ValueError, TypeError):
     MCP_INITIALIZE_TIMEOUT = 10
+# Where Wilo expects the ERP service and V3. Only a test setup has other addresses.
+ERP_ORIGIN = (os.getenv('ERP_ORIGIN') or 'https://core.wilopocargo.com').strip().rstrip('/')
+V3_URL = (os.getenv('V3_URL') or 'https://work.wilopocargo.com').strip().rstrip('/')
 ERP_MCP_SERVER_ID = os.getenv('ERP_MCP_SERVER_ID', '').strip()
 ERP_MCP_APPROVAL_SECRET = os.getenv('ERP_MCP_APPROVAL_SECRET', '').encode('utf-8')
 
