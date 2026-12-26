@@ -948,6 +948,12 @@ async def _check():
                 saved = await Models.get_model_by_id(preset_id)
                 assert saved.base_model_id == base_raw and saved.params.model_dump()['model_controls'] == controls
                 assert saved.meta.toolIds == meta['toolIds'] and saved.meta.knowledge == meta['knowledge']
+                # After a tool call the same messages go out again. The preset's prompt has to be there still, once.
+                follow_up = {**body, 'messages': [*body['messages'], completion['choices'][0]['message'],
+                                                  {'role': 'tool', 'tool_call_id': 'call-local', 'content': 'seven'}]}
+                await core.generate_chat_completion(request_for('priority'), follow_up, users['priority'], stale,
+                                                    bypass_system_prompt=True)
+                assert json.dumps(wire[-1][1]['system']).count('Priority Leaders instructions') == 1
                 assert stale['subscription']['connection_id'] == first and body['model'] == preset_id
                 assert app.state.MODELS == {} and app.state.OPENAI_MODELS == {}
 
