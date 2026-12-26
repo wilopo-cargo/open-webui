@@ -498,6 +498,6 @@ async def _team_tips(method, text, blocked_by, user_id, ask, metadata) -> dict:
     if choice == 'Ubah':
         return {'done': False, 'next': 'They want other words. Ask what to change, then use share again.'}
     if choice != 'Bagikan':
-        return {'done': False, 'reason': 'They did not tap Bagikan. Nothing was shared.'}
+        return {'done': False, 'reason': 'They did not tap Bagikan. Nothing was shared, and the card is closed.'}
     await share_tip(user_id, text, view['audience'])
     return {'done': True, 'readers': view['audience']}

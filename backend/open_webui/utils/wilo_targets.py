@@ -703,7 +703,7 @@ async def _manage_target(method, team, due_days, goal, period, request, user_id,
         return {'error': 'Changing a target needs the chat to be open in a browser.'}
 
     if await tapped(ask, card) != 'Simpan':
-        return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
+        return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed, and the card is closed.'}
     if (told := await _save_target(user_id, row)) is None:
         return {'saved': False, 'reason': 'Something changed while the card was open. Look at the target again first.'}
     return {

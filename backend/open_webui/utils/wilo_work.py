@@ -565,8 +565,8 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
     if opened := view['open']:
         late = sum(item['due'] is not None and item['due'] < now.date().isoformat() for item in opened)
         parts.append(_brief_list(
-            f'Ada {len(opened)} permintaan yang masuk sejak {since} dan belum selesai di V3'
-            f'{f", {late} lewat batas" if late else ""}:',
+            f'Ada {len(opened)} permintaan yang belum selesai di V3{f", {late} lewat batas" if late else ""} '
+            f'(yang masuk sebelum {since} tidak dihitung):',
             [(item, note(item, item['person'] and f'dari {literal_text(item["person"])}')) for item in opened],
         ))
         if late and await Config.get(BLOCKERS_KEY):

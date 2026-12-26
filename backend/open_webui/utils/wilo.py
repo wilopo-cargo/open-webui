@@ -51,6 +51,39 @@ def wilo_intro(name: str | None) -> str:
     )
 
 
+OLD_RESULT_CHARS = 400
+
+
+def forget_old_results(messages: list[dict]) -> None:
+    """Take long results out of earlier answers, so Wilo looks things up again instead of repeating old numbers.
+
+    The call stays, with a note as its result, because providers want every call answered. Short results stay too:
+    they say what was saved or sent, or name a record. So do hidden ones, which are the app's own notes.
+    """
+    for message in messages:
+        output = message.get('output')
+        if not isinstance(output, list):
+            continue
+        looked_up = {
+            item.get('call_id'): item.get('ended_at')
+            for item in output
+            if item.get('type') == 'function_call' and not item.get('hidden')
+        }
+        message['output'] = [
+            {**item, 'output': [{'type': 'input_text', 'text': _old_result(looked_up[item['call_id']])}]}
+            if item.get('type') == 'function_call_output'
+            and item.get('call_id') in looked_up
+            and sum(len(part.get('text') or '') for part in item.get('output') or []) > OLD_RESULT_CHARS
+            else item
+            for item in output
+        ]
+
+
+def _old_result(ended_at: float | None) -> str:
+    when = f' from {datetime.fromtimestamp(ended_at, WIB):%Y-%m-%d %H:%M} WIB' if ended_at else ''
+    return f'This result{when} is no longer kept. Look it up again if you need it.'
+
+
 DAYTIME_HOURS = (12, 16)
 
 

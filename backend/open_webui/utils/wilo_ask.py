@@ -207,7 +207,7 @@ async def _ask_colleague(method: str, person: str, text: str, question_id: str, 
     if choice == 'Ubah':
         return {'sent': False, 'next': 'They want other words. Ask what to change, then try again.'}
     if choice != 'Kirim':
-        return {'sent': False, 'reason': 'They did not tap Kirim. Nothing was sent.'}
+        return {'sent': False, 'reason': 'They did not tap Kirim. Nothing was sent, and the card is closed.'}
     if method == 'ask':
         await ask(user_id, to_user_id, text)
     elif not await answer(user_id, question_id, text):
