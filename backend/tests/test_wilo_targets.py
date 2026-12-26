@@ -443,6 +443,17 @@ async def _check_scores():
         ]
         assert (await w.activity('bob'))['open'][0]['due'] == '2027-01-11'
 
+        # In chat, a leader can ask for every request behind one person's score. Nobody else can.
+        alice, _ = await w.tool('dina', 'view', person='Alice')
+        assert (counts(alice['period_before']), alice['target']['goal'], alice['team']) == ((1, 2, 0), 90, 'Import Ops')
+        assert [(row['title'], row['state'], row['done']) for row in alice['requests']] == [
+            ('Sebelum target', 'open', None), ('Tepat waktu', 'on_time', '2027-01-09 16:00'),
+            ('Terlambat ditutup', 'late', '2027-01-11 07:00'), ('Belum ditutup', 'late', None),
+        ]
+        for user in ('gita', 'alice'):
+            assert 'Nobody with this name' in (await w.tool(user, 'view', person='alice'))[0]['error'], user
+        assert set((await w.tool('eka', 'view', person='a'))[0]['found']) > {'alice', 'Dina'}
+
         # Each leader sees their own part of the company. Others, and an admin without a team, see nothing.
         everyone = await w.teams('eka')
         assert set(everyone) == {'Contoh Group', 'Finance', 'Operations', 'Import Ops'}
@@ -703,7 +714,7 @@ async def _check_tool():
     async with Office() as w:
         tool = await w.offered('manage_target', 'alice', _wilo_chat_id('alice'))
         properties = tool['spec']['parameters']['properties']
-        assert set(properties) == {'method', 'team', 'due_days', 'goal', 'period'}
+        assert set(properties) == {'method', 'team', 'person', 'due_days', 'goal', 'period'}
         assert properties['method']['enum'] == ['view', 'set', 'stop']
         for chat_id in (_wilo_chat_id('bob'), 'another-chat', None):
             assert await w.offered('manage_target', 'alice', chat_id) is None
@@ -727,6 +738,15 @@ async def _check_tool():
         assert (await w.tool('alice', 'view'))[0]['own'].startswith('Unknown')
         # The open dialog repeats its request every few seconds, without everyone's numbers.
         assert 'teams' not in (await w.request('GET', '/chats/wilo/activity', 'dina')).json()
+
+
+def _check_activity_ids():
+    """The home page stops working when two rows share an id, as when an admin adds two people to a team at once."""
+    from open_webui.routers.activity import item, person
+
+    team = {'type': 'team', 'id': 'imp', 'title': 'Import Ops'}
+    rows = [item('team.added', 5, person('admin'), team, member=person(id)) for id in ('alice', 'bob')]
+    assert rows[0]['id'] != rows[1]['id']
 
 
 async def _check():
@@ -756,4 +776,5 @@ if __name__ == '__main__':
         })
         _migration_check()
         _check_deadlines()
+        _check_activity_ids()
         asyncio.run(_check())

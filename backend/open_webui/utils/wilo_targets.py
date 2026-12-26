@@ -29,6 +29,7 @@ TASK_URL = V3_URL + '/task/{}/detail'
 DAY = timedelta(days=1)
 Period = Literal['week', 'month']
 _LATE_ROWS = 20  # Enough for the model to answer about one team.
+_PERSON_ROWS = 100
 MONTHS = 'Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des'.split()
 
 
@@ -415,6 +416,46 @@ async def teams_view(user_id: str) -> list[dict]:
     return teams
 
 
+async def person_view(user_id: str, name: str) -> dict:
+    """Every request behind one person's score, for a leader: this period, the one before, and what is still open."""
+    now, wanted = datetime.now(WIB), name.strip().casefold()
+    led = await teams_led(user_id, now)
+    known = {id: name.casefold() for id, name in led.names.items()} if led else {}
+    found = [id for id in known if known[id] == wanted] or [id for id in known if wanted in known[id]]
+    if len(found) != 1:
+        return {
+            'error': 'Several people match. Ask which one they mean.' if found else
+            'Nobody with this name works in a team they lead. It can be a customer, or someone in another team.',
+            'found': [led.names[id] for id in found],
+        }
+    [id] = found
+    company, employee, cases = led.company, led.employees.get(id), {case.item.id: case for case in led.cases[id]}
+    span = company.span(led.homes[id], now.date())
+    before = company.span(led.homes[id], span[1] - DAY) if span else None
+    # Without a target there is no period, so this week and the one before.
+    since = (before or span)[1] if span else period_range(now.date(), 'week')[0] - 7 * DAY
+    rows = []
+    for item in led.items[id]:
+        case, came = cases.get(item.id), datetime.fromtimestamp(item.started_at, WIB)
+        done = datetime.fromtimestamp(item.done_at, WIB) if item.status == 'done' else None
+        if not done or max(done.date(), case.due if case else done.date()) >= since:
+            rows.append({
+                'title': item.title, 'url': TASK_URL.format(item.source_key.partition(':')[2]),
+                'came_in': came.date().isoformat(), 'due': case.due.isoformat() if case else None,
+                'done': done.strftime('%Y-%m-%d %H:%M') if done else None,
+                'state': case.state if case else 'done' if done else 'open',
+            })
+    return {
+        'person': led.names[id], 'team': company.teams[led.homes[id]].name,
+        'target': company.view(span[0]) if span else None,
+        'this_period': tally(cases.values(), *span[1:]) if span else None,
+        'period_before': tally(cases.values(), *before[1:]) if before else None,
+        'v3_read_at': datetime.fromtimestamp(employee.checked_at, WIB).strftime('%Y-%m-%d %H:%M')
+        if employee and employee.checked_at else None,
+        'requests_since': since.isoformat(), 'requests': rows[-_PERSON_ROWS:], 'requests_count': len(rows),
+    }
+
+
 async def exclude_case(user_id: str, item_id: str, why: str | None) -> bool | None:
     """Take a late request out of the score, with a reason its owner reads. Without a reason it counts again.
 
@@ -566,6 +607,7 @@ async def _save_target(user_id: str, row: WiloTarget) -> set[str] | None:
 async def manage_target(
     method: Literal['view', 'set', 'stop'],
     team: str = '',
+    person: str = '',
     due_days: int | None = None,
     goal: int | None = None,
     period: Literal['week', 'month'] | None = None,
@@ -575,7 +617,11 @@ async def manage_target(
 ) -> str:
     """
     View or change the targets leaders set for their team, and the scores counted from V3.
-    Use it for every question about targets, deadlines or scores, and never answer those from memory.
+    Use view for every question about targets, deadlines or scores, and when a leader asks how someone or a team is
+    doing: their activity, follow-ups or work, what is done and what was missed, or a recap of it. A name in such a
+    question is a colleague, so give it as person here before you look for a customer with that name. Don't ask what
+    they mean first. Answer with how many requests came in, how many are done and which ones are late.
+    Call it again for every such question, also when you answered it before. The numbers change during the day.
     A target means: requests that V3 assigns to the team are closed within a number of working days.
     set and stop work only for someone who leads the team. They show the leader a card, and nothing changes
     until the leader taps Simpan there. So do not ask for confirmation yourself.
@@ -583,6 +629,7 @@ async def manage_target(
 
     :param method: view, set or stop
     :param team: The team's name. Empty means the one team this person leads
+    :param person: For view. The name of someone in a team this person leads, for every request behind their score
     :param due_days: For set. Working days allowed for a request, a whole number from 0 to 30. 0 means the day it came in
     :param goal: For set. The percentage of requests that must be on time, a whole number from 1 to 100
     :param period: For set. Count the score per week or per month. Empty keeps the current one, or week for a first target
@@ -590,6 +637,7 @@ async def manage_target(
     """
     try:
         return JSONCodec.dumps(
+            await person_view(__user__['id'], person) if method == 'view' and person.strip() else
             await _manage_target(method, team, due_days, goal, period, __request__, __user__['id'], __event_call__),
             ensure_ascii=False,
         )

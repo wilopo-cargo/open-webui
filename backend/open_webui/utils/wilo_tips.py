@@ -445,11 +445,12 @@ Find what colleagues shared about how the work is done, and keep what this perso
 
 search: use it before you explain how something is done at the company, and when they are stuck. Name the author and the
 date of a tip you use. When a tip disagrees with V3 or an official document, follow those and say so.
-save: use it as soon as they mention a tip or a blocker, also when they did not ask. It keeps a private draft that only they
-see. Tell them in one short sentence that the draft is in Aktivitas in Wilo's chat, and carry on. Do not ask first.
-share: use it only when they ask to share a tip with their team. Use the exact words of the draft if you saved one. They see
-a card with the text and who will read it, and nothing is shared until they tap Bagikan there. So do not ask for
-confirmation yourself.
+save: use it as soon as they mention a tip, also when they did not ask. It keeps a private draft that only they see. Tell
+them in one short sentence that the draft is in Aktivitas in Wilo's chat, and carry on. Do not ask first. Save a blocker
+here only when you don't have manage_blocker, because that one offers it to their leader right away.
+share: use it only when they ask to share a tip with their team, and don't save it as well. Use the exact words of the draft
+if you saved one before. They see a card with the text and who will read it, and nothing is shared until they tap Bagikan
+there. So do not ask for confirmation yourself. Once done is true it is shared, and no draft is left.
 Write a tip so that a colleague understands it without this chat, in one to three sentences, in their language. Use only
 facts they told you. Leave out money, bank accounts, phone numbers and names of people.
 

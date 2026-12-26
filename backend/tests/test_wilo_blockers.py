@@ -573,6 +573,11 @@ async def _check_tool():
         first = seen['blockers'][0]
         assert (first['author'], first['title'], first['since'], first['status']) == ('alice', 'Klaim barang', '2027-01-08', 'shared')
         assert (await w.call('bob', 'view'))[0]['blockers'] == (await w.call('fitri', 'view'))[0]['blockers'] == []
+        # A leader above hears that there are new ones, and nothing else about them. Colleagues hear nothing.
+        unread = 'open_but_only_their_supervisor_reads_them_yet'
+        assert {user: (await w.call(user, 'view'))[0][unread] for user in ('dina', 'fitri', 'eka', 'bob')} == {
+            'dina': 0, 'fitri': 2, 'eka': 2, 'bob': 0,
+        }
 
 
 async def _check_divisions():
