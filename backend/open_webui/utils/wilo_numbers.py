@@ -593,9 +593,10 @@ async def manage_number_target(
     cell. The sheet does the calculation, and Wilo reads the result.
     link: say which company target a team's target helps. Leave name empty for the team's on-time target.
     stop: end a number target today.
-    The head of a division can propose a target for the whole company: give the company's name as team. A leader of the
-    company approves it later in Aktivitas. When a company target gets no help from this person's division yet, suggest
-    one target that would really move it, and ask what they think.
+    For a target of the whole company, give the company's name as team. From a leader of the company it counts right
+    away. From the head of a division it is a proposal, which a leader of the company approves later in Aktivitas. The
+    card says which. When a company target gets no help from this person's division yet, suggest one target that would
+    really move it, and ask what they think.
 
     :param method: set, link or stop
     :param name: A short name for the target, such as Invoice lewat 90 hari. No amounts

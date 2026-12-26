@@ -160,14 +160,16 @@ async def blockers_view(user_id: str) -> dict | None:
         if not company:
             return None
         recent = (now - _SHOWN_AFTER_END).timestamp()
-        rows = [
-            row for row in await db.scalars(
-                select(WiloBlocker)
-                .where(or_(WiloBlocker.ended_at.is_(None), WiloBlocker.ended_at >= recent))
-                .order_by(WiloBlocker.shared_at)
-            )
-            if row.author_id == user_id or user_id in _readers(company, row, now)
-        ]
+        rows, unread = [], 0
+        for row in await db.scalars(
+            select(WiloBlocker)
+            .where(or_(WiloBlocker.ended_at.is_(None), WiloBlocker.ended_at >= recent))
+            .order_by(WiloBlocker.shared_at)
+        ):
+            if row.author_id == user_id or user_id in _readers(company, row, now):
+                rows.append(row)
+            elif row.ended_at is None and user_id in {*company.heads(), *company.leaders(row.author_id)}:
+                unread += 1
         items = {
             item.id: item
             for item in await db.scalars(select(WiloItem).where(WiloItem.id.in_({row.item_id for row in rows})))
@@ -217,6 +219,8 @@ async def blockers_view(user_id: str) -> dict | None:
             for id in askable
         ],
         'rows': shown,
+        # Open ones that this leader may read later. Only the number, so no news is not taken for good news.
+        'unread': unread,
     }
 
 
@@ -355,12 +359,17 @@ async def manage_blocker(
 ) -> str:
     """
     See what is blocking the team, or help this person share a blocker (hambatan) with their leader.
-    Use view for every question about blockers. It returns only what this person may read.
-    Use share when they are stuck and want their leader to know. The head of a division can also use it to ask another
-    division for help, which goes to that division's head. It shows them a card with the exact text and who will read
-    it, and nothing is shared until they tap Bagikan there. So do not ask for confirmation yourself.
-    Write the text as they would, in one or two sentences: what is stuck and what they need. Use only facts they told
-    you. Leave out money, bank accounts, phone numbers and remarks about people.
+    Use view for every question about blockers, also when you answered it before. It returns only what this person may
+    read.
+    Use share as soon as they say that something keeps them from finishing their work and their leader could help, such
+    as a number that no longer works, a missing document or a colleague who does not answer. They don't have to ask for
+    it, because the card asks them. Search team_tips before that, if you have it. When a colleague already found a way,
+    tell them that instead. The head of a division can also use share to ask another division for help, which goes to
+    that division's head. The card shows the exact text and who will read it, and nothing is shared until they tap
+    Bagikan there. So do not ask for confirmation yourself.
+    Write the text as they would, in one or two sentences that their leader understands without this chat: what is stuck
+    and what they need. Use only facts they told you. Leave out money, bank accounts, phone numbers and remarks about
+    people.
 
     :param method: view or share
     :param reason: For share. waiting_team, waiting_customer, missing_data, system or other. Not needed with division
@@ -394,6 +403,7 @@ async def _manage_blocker(method, reason, text, request, division, tips_read, ht
         return {
             'today': datetime.now(WIB).date().isoformat(),
             'open_per_reason': Counter(row['reason'] for row in view['rows'] if row['open']),
+            'open_but_only_their_supervisor_reads_them_yet': view['unread'],
             'blockers': [
                 {
                     **{key: row[key] for key in (
