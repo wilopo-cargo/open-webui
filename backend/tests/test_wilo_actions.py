@@ -319,6 +319,14 @@ def _check_titles():
         ('task_close', {'task': '{lead} %s'}, 'Tutup tugas {lead} %s'),
         ('task_close', {}, 'Tutup tugas '),
         ('revision_draft', {'customer': 'PT Contoh', 'items': '71:A\n72:B'}, 'Buat draf revisi harga PT Contoh, 2 item'),
+        (
+            'special_price_set', {'customer': 'PT Contoh', 'warehouse': 'Gudang 3', 'prices': 'Tas [1]: 0 → 9.000\nTopi [2]: 0 → 8.000'},
+            'Ubah 2 harga khusus PT Contoh di Gudang 3',
+        ),
+        (
+            'special_price_set', {'customer': 'PT Contoh', 'group': 'GRUP-Contoh', 'warehouse': 'Gudang 3', 'prices': 'Tas [1]: 0 → 9.000'},
+            'Ubah 1 harga khusus GRUP-Contoh di Gudang 3',
+        ),
     ):
         assert action_title(tool, arguments) == title, title
 

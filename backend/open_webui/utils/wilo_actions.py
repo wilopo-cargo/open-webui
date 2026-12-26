@@ -40,15 +40,19 @@ _TITLES = {
     'task_close': 'Tutup tugas {task}',
     'lead_followup_log': 'Catat follow-up {lead}',
     'revision_draft': 'Buat draf revisi harga {customer}, {items} item',
+    'special_price_set': 'Ubah {prices} harga khusus {customer} di {warehouse}',
 }
 
 
 def action_title(tool: str, arguments: dict) -> str:
     """What someone is about to approve, in a few words. ERP refuses it when a name does not belong to its ID."""
     names = defaultdict(str, {key: ' '.join(value.split()) for key, value in arguments.items()})
-    names['items'] = str(len(arguments.get('items', '').splitlines()))
+    for lines in ('items', 'prices'):
+        names[lines] = str(len(arguments.get(lines, '').splitlines()))
     if tool == 'task_reassign' and not names['assignee']:
         return f'Lepas PIC dari tugas {names["task"]}'
+    if tool == 'special_price_set' and names['group']:
+        names['customer'] = names['group']  # The prices count for every customer in it. V3's names start with GRUP.
     return _TITLES[tool].format_map(names)
 
 

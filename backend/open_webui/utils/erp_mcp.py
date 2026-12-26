@@ -41,7 +41,10 @@ MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024
 
 # The ERP tools that change something in V3. Any other one is hidden, so a new tool needs a decision here first.
 ERP_WRITE_TOOLS = frozenset(
-    {'customer_edit', 'task_create', 'task_reassign', 'task_close', 'lead_followup_log', 'revision_draft'}
+    {
+        'customer_edit', 'task_create', 'task_reassign', 'task_close', 'lead_followup_log', 'revision_draft',
+        'special_price_set',
+    }
 )
 ERP_APPROVAL_REQUIRED_META = 'wilopocargo.com/approval-required'
 ERP_RULE_ALLOWED_META = 'wilopocargo.com/rule-allowed'
