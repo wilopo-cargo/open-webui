@@ -45,8 +45,9 @@ def wilo_intro(name: str | None) -> str:
     name = literal_text(' '.join((name or '').split())[:80].rstrip())
     greeting = f'Halo {name}' if name else 'Halo'
     return (
-        f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum jadwal dan email '
-        'yang perlu kamu perhatikan dari aplikasi yang terhubung. Kamu juga bisa langsung bertanya di sini.'
+        f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum yang perlu kamu '
+        'perhatikan dari aplikasi yang terhubung, seperti V3, email, dan kalender. Kamu juga bisa langsung bertanya '
+        'di sini.'
     )
 
 
