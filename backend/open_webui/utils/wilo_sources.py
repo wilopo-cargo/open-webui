@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select, update
 
+from open_webui.env import V3_URL
 from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
@@ -25,7 +26,6 @@ log = logging.getLogger(__name__)
 SOURCES_KEY = 'wilo.sources'
 Mode = Literal['off', 'shadow', 'on']
 Verdict = Literal['right', 'wrong']
-V3 = 'https://work.wilopocargo.com'
 # Saved titles are hidden this long after the last check that had them. From Saturday 18.00 to Monday 07.00 there is none.
 SHOWN_SECONDS = 2 * 86400
 _ROWS = 20  # In Aktivitas, and always enough for a test.
@@ -214,7 +214,7 @@ def _open(items, modes: dict[str, Mode], now: int) -> dict[str, list[WiloItem]]:
 
 
 def _link(name: str, item: WiloItem) -> str:
-    return f'{V3}/{SOURCES[name].page.format(item.data["record_id"])}'
+    return f'{V3_URL}/{SOURCES[name].page.format(item.data["record_id"])}'
 
 
 def sources_view(items, modes: dict[str, Mode], now: datetime) -> list[dict]:

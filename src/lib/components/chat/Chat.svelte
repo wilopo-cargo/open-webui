@@ -1937,6 +1937,8 @@
 				if (!modelDefaults) {
 					modelDefaults = structuredClone(defaults);
 					defaultsModelIds = modelIds;
+					// A draft from before someone connected ERP lacks its tool. In Wilo that was not their choice.
+					if ($activeWiloChat) current.selectedToolIds.push(...defaults.selectedToolIds);
 				}
 				for (const key of Object.keys(defaults)) {
 					const previous = modelDefaults[key];
