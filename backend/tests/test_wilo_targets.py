@@ -509,7 +509,7 @@ async def _check_card_and_brief():
         await w.check()
         _, card = await w.tool('dina', due_days=1, goal=90, answer=None)
         assert card['question'].endswith('Dengan target ini, 2 dari 3 permintaan yang sudah tercatat tepat waktu (66%).')
-        assert (await w.line()).startswith('Ada 1 permintaan yang masuk sejak 1 Jan dan belum selesai di V3:')
+        assert (await w.line()).startswith('Ada 1 permintaan yang belum selesai di V3 (yang masuk sebelum 1 Jan tidak dihitung):')
 
         await w.tool('dina', due_days=1, goal=90)
         w.erp.assign(5, '101', START + HOUR, 'Batas Sabtu')
@@ -519,7 +519,7 @@ async def _check_card_and_brief():
         await w.check(datetime(2027, 1, 11, 7, 0, tzinfo=WIB))
         w.clock.set(datetime(2027, 1, 11, 7, 30, tzinfo=WIB))
         lines = (await w.line()).split('\n')
-        assert lines[0] == 'Ada 4 permintaan yang masuk sejak 1 Jan dan belum selesai di V3, 1 lewat batas:'
+        assert lines[0] == 'Ada 4 permintaan yang belum selesai di V3, 1 lewat batas (yang masuk sebelum 1 Jan tidak dihitung):'
         assert [line.rpartition(', ')[2] for line in lines[1:]] == [
             'lewat batas sejak 9 Jan', 'batas hari ini', 'batas besok', 'sudah 6 hari',
         ]

@@ -712,7 +712,7 @@ async def _manage_number(method, name, team, goal, better, period, given, unit, 
         f'Target tim {team_name}', question, ('Simpan', 'Langsung berlaku.'), ('Jangan', 'Tidak ada yang berubah.')
     )
     if await tapped(ask, card) != 'Simpan':
-        return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed.'}
+        return {'saved': False, 'reason': 'The leader did not tap Simpan. Nothing changed, and the card is closed.'}
     async with _changing(team_id) as db:
         latest = await load_company(db)
         if not latest or not latest.leads(user_id, team_id) or (
@@ -782,7 +782,7 @@ async def _set(
         partial=found['partial'], read_at=now, next_read_at=now + READ_SECONDS,
     )
     if await tapped(ask, _card(company, row, versions, sorted(approvers.values()), today)) != 'Simpan':
-        return {'saved': False, 'reason': 'They did not tap Simpan. Nothing changed.'}
+        return {'saved': False, 'reason': 'They did not tap Simpan. Nothing changed, and the card is closed.'}
     if not await _save(row, versions, today):
         return {'saved': False, 'reason': _CHANGED}
     return {'saved': True, 'waits_for_approval': proposes, 'starts_on': row.starts_on}

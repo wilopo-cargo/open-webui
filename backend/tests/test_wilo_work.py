@@ -802,7 +802,7 @@ async def _check_brief():
 
         content, meta = await brief(9)
         lines = content.split('\n')
-        assert lines[0] == 'Ada 7 permintaan yang masuk sejak 1 Jan dan belum selesai di V3:'
+        assert lines[0] == 'Ada 7 permintaan yang belum selesai di V3 (yang masuk sebelum 1 Jan tidak dihitung):'
         assert len(lines) == 7 and lines[-1] == '- 2 lainnya di Aktivitas'
         assert lines[1] == '- [Paling lama](https://work.wilopocargo.com/task/1/detail), dari Sari \\@ops, sudah 3 hari'
         # The chat would read [102, 2] as a citation.

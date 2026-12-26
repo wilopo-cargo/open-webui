@@ -467,7 +467,7 @@ async def _confirm(ask, header: str, question: str) -> dict | None:
     if choice == 'Ubah':
         return {'shared': False, 'next': 'They want other words. Ask what to change, then use share again.'}
     if choice != 'Bagikan':
-        return {'shared': False, 'reason': 'They did not tap Bagikan. Nothing was shared.'}
+        return {'shared': False, 'reason': 'They did not tap Bagikan. Nothing was shared, and the card is closed.'}
 
 
 async def _ask_division(view: dict, name: str, text: str, user_id: str, ask) -> dict:
