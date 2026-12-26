@@ -613,22 +613,23 @@ async def get_model_overlay(request, user):
 async def generate_chat_completion(request, form_data, user, model, *, bypass_system_prompt=False):
     from open_webui.utils.payload import apply_model_params_to_body_openai, apply_system_prompt_to_body
 
-    # Metadata owns live MCP/tool handles; copy only the JSON provider payload.
     metadata = form_data.get('metadata') or {}
-    payload = copy.deepcopy({key: value for key, value in form_data.items() if key != 'metadata'})
     infos = {info.id: info for info in await Models.get_all_models()}
-    selected = payload['model']
+    selected = form_data['model']
     # Every dispatch rechecks durable ownership, grants, enabled state, and catalog membership.
     resolved = await assert_model_access(user, selected, infos, prefer_personal=True)
     if resolved is None:
         raise HTTPException(404, 'Subscription model not found')
     info = infos.get(selected)
+    params = info.params.model_dump() if info else {}
+    system = params.pop('system', None)
+    if not bypass_system_prompt:
+        # On the caller's messages, as the OpenAI route does: the tool loop sends them again without adding the prompt.
+        await apply_system_prompt_to_body(system, form_data, metadata, user)
+    # Metadata owns live MCP/tool handles; copy only the JSON provider payload.
+    payload = copy.deepcopy({key: value for key, value in form_data.items() if key != 'metadata'})
     if info:
-        params = info.params.model_dump()
-        system = params.pop('system', None)
         payload = apply_model_params_to_body_openai(params, payload)
-        if not bypass_system_prompt:
-            payload = await apply_system_prompt_to_body(system, payload, metadata, user)
     subscription = resolved['subscription']
     connection_id, raw_id = subscription['connection_id'], subscription['model']
     provider, token = await _connection_token(connection_id, user, raw_id=raw_id)
