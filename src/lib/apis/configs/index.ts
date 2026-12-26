@@ -18,17 +18,73 @@ export const setInterfaceVisibility = async (
 	return (await res.json()).visibility;
 };
 
-const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
-	const res = await fetch(`${WEBUI_API_BASE_URL}/configs/wilo/brief-guidance`, {
-		method: guidance === undefined ? 'GET' : 'POST',
+const requestWiloConfig = async (token: string, path: string, body?: object) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/configs/wilo/${path}`, {
+		method: body ? 'POST' : 'GET',
 		headers: {
 			'Content-Type': 'application/json',
 			Authorization: `Bearer ${token}`
 		},
-		body: guidance === undefined ? undefined : JSON.stringify({ guidance })
+		body: body && JSON.stringify(body)
 	});
-	if (!res.ok) throw new Error('Wilo Morning Brief guidance request failed.');
-	const result = await res.json();
+	if (!res.ok) throw new Error('Wilo settings request failed.', { cause: res.status });
+	return res.json();
+};
+
+export type WiloRequestsMode = 'off' | 'shadow' | 'on';
+
+export const getWiloRequestsMode = async (token: string): Promise<WiloRequestsMode> =>
+	(await requestWiloConfig(token, 'requests')).mode;
+
+export const setWiloRequestsMode = async (token: string, mode: WiloRequestsMode) =>
+	(await requestWiloConfig(token, 'requests', { mode })).mode as WiloRequestsMode;
+
+export type WiloTargetsConfig = {
+	team_id: string;
+	holidays: string[];
+	blockers: boolean;
+	tips: boolean;
+	questions: boolean;
+	rules: boolean;
+	uncounted: string[];
+};
+
+export const getWiloTargets = (token: string): Promise<WiloTargetsConfig> =>
+	requestWiloConfig(token, 'targets');
+
+export const setWiloTargets = (
+	token: string,
+	config: Omit<WiloTargetsConfig, 'uncounted'>
+): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
+
+type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[] };
+export type WiloSourceReport = WiloSourceSetting & {
+	source: string;
+	title: string;
+	seen: number; // What people were told about or marked in the last 30 days, like the counts below.
+	right: number;
+	wrong: number;
+	reasons: string[];
+};
+export type WiloSourcesConfig = {
+	sources: WiloSourceReport[];
+	people: { id: string; name: string }[]; // Who can test a source.
+};
+
+export const getWiloSources = (token: string): Promise<WiloSourcesConfig> =>
+	requestWiloConfig(token, 'sources');
+
+export const setWiloSources = (
+	token: string,
+	config: Record<string, WiloSourceSetting>
+): Promise<WiloSourcesConfig> => requestWiloConfig(token, 'sources', config);
+
+const requestWiloBriefGuidance = async (token: string, guidance?: string): Promise<string> => {
+	const result = await requestWiloConfig(
+		token,
+		'brief-guidance',
+		guidance === undefined ? undefined : { guidance }
+	);
 	if (typeof result?.guidance !== 'string') {
 		throw new Error('Invalid Wilo Morning Brief guidance response.');
 	}

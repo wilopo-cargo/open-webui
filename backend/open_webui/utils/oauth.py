@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Literal, Optional
 
 import aiohttp
+import httpx
 import jwt
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth, StarletteOAuth2App
@@ -81,6 +82,7 @@ from open_webui.env import (
     ENABLE_OAUTH_EMAIL_FALLBACK,
     ENABLE_OAUTH_ID_TOKEN_COOKIE,
     ENABLE_TOOL_SERVERS,
+    ERP_MCP_SERVER_ID,
     OAUTH_CLIENT_INFO_ENCRYPTION_KEY,
     OAUTH_MAX_SESSIONS_PER_USER,
     REDIS_KEY_PREFIX,
@@ -1260,7 +1262,7 @@ class OAuthClientManager(OAuthSessionRefresher):
         try:
             # Get the OAuth session
             session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user_id)
-            if not session:
+            if not session or not session.token:
                 log.debug('No OAuth session found for user %s, client_id %s', user_id, client_id)
                 return None
 
@@ -1273,12 +1275,13 @@ class OAuthClientManager(OAuthSessionRefresher):
                 refreshed_token = await self._refresh_token(session)
                 if refreshed_token:
                     return refreshed_token
+                log.warning('Token refresh failed for user %s, client_id %s', user_id, client_id)
+                if client_id == f'mcp:{ERP_MCP_SERVER_ID or "erp"}':
+                    # Keep only the connection history until the owner reconnects or disconnects.
+                    await OAuthSessions.update_session_by_id(session.id, {})
                 else:
-                    log.warning(
-                        f'Token refresh failed for user {user_id}, client_id {session.provider}, deleting session {session.id}'
-                    )
                     await OAuthSessions.delete_session_by_id(session.id)
-                    return None
+                return None
             return session.token
 
         except Exception as e:
@@ -1309,7 +1312,11 @@ class OAuthClientManager(OAuthSessionRefresher):
                 log.error(f'No OAuth client found for provider {client_id}')
                 return None
 
-            metadata = await client.load_server_metadata()
+            try:
+                metadata = await client.load_server_metadata()
+            except httpx.HTTPError as e:
+                # An unreachable server says nothing about the grant, so keep it like in any other outage.
+                raise aiohttp.ClientError('OAuth server metadata is unavailable') from e
             token_endpoint = metadata.get('token_endpoint') or client.access_token_url
             if not token_endpoint:
                 log.error(f'No token endpoint found for client_id {client_id}')

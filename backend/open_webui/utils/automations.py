@@ -164,6 +164,22 @@ async def scheduler_worker_loop(app) -> None:
 
                 for chat_id, claim_id in await claim_due_wilo_briefs(time.time_ns()):
                     asyncio.create_task(execute_wilo_brief(app, chat_id, claim_id))
+
+                from open_webui.utils.wilo_work import check_due_requests
+
+                asyncio.create_task(check_due_requests(app))
+
+                from open_webui.utils.wilo_review import review_quiet_chats
+
+                asyncio.create_task(review_quiet_chats(app))
+
+                from open_webui.utils.wilo_numbers import read_due_numbers
+
+                asyncio.create_task(read_due_numbers(app))
+
+                from open_webui.utils.wilo_urgent import post_urgent
+
+                asyncio.create_task(post_urgent(app))
             except Exception:
                 log.warning('Scheduler: Wilo poll failed')
 
@@ -452,6 +468,14 @@ async def _execute_channel_automation(
 _run_semaphore: asyncio.Semaphore | None = None
 
 
+async def wants_memory(user) -> bool:
+    """Match the chat UI's memory preference, including inherited defaults."""
+    memory = ((user.settings.ui or {}) if user.settings else {}).get('memory')
+    if memory is None:
+        memory = (await Config.get('ui.default_interface_settings') or {}).get('memory')
+    return bool(await Config.get('memories.enable') if memory is None else memory)
+
+
 async def execute_automation(
     app, automation: AutomationModel, variables: Optional[dict] = None, trigger: str = 'manual'
 ) -> None:
@@ -654,15 +678,8 @@ async def _execute_automation(
             'automation_id': automation.id,
             'background_tasks': {},
         }
-        # Match the chat UI's memory preference, including inherited defaults.
         ui_settings = (user.settings.ui or {}) if user.settings else {}
-        memory = ui_settings.get('memory')
-        if memory is None:
-            defaults = await Config.get('ui.default_interface_settings') or {}
-            memory = defaults.get('memory')
-        if memory is None:
-            memory = await Config.get('memories.enable')
-        if memory:
+        if await wants_memory(user):
             form_data.setdefault('features', {})['memory'] = True
         # Tools ask for approval the way they do when the owner chats there: the chat's own mode, else their default.
         approval_mode = ((chat.chat or {}).get('params') or {}).get('tool_approval_mode') or (
@@ -863,6 +880,8 @@ async def get_automation_tools(
 
     available = {f'{t["namespace"]}.{t["name"]}': t for t in saved}
     for key, tool in (chat_tools or {}).items():
+        if tool.get('mcp_approval_target'):
+            continue
         if tool.get('type') == 'mcp':
             client = tool.get('client')
             name = tool.get('mcp_tool_name')

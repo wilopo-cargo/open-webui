@@ -13,6 +13,7 @@ export type OutputItem = {
 	id?: string;
 	call_id?: string;
 	name?: string;
+	title?: string; // What an approval will do, written by the server.
 	display_label?: string;
 	display_labels?: { running?: string; completed?: string };
 	status?: string;
@@ -194,6 +195,38 @@ function parseJSONStringValue(value: unknown): unknown {
 	return parsed;
 }
 
+/** Characters that hide or reorder text could make a value look different from what is sent, so show their code. */
+export const showHidden = (text: string) =>
+	text.replace(/[^\P{C}\n\r\t]|[\p{Zl}\p{Zp}]/gu, (character) => {
+		const code = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+		return `[U+${code}]`;
+	});
+
+export function getToolApprovalFields(raw: unknown): { label: string; value: unknown }[] {
+	const fields: { label: string; value: unknown }[] = [];
+	const args = parseJSONStringValue(raw);
+	if (args === undefined || args === '') return fields;
+
+	const append = (value: unknown, label: string) => {
+		if (value !== null && typeof value === 'object') {
+			const isList = Array.isArray(value);
+			const entries = Object.entries(value);
+			if (entries.length || (!label && !isList)) {
+				for (const [key, child] of entries) {
+					const words = isList ? String(Number(key) + 1) : key.replace(/[_-]+/g, ' ');
+					const part = words.charAt(0).toUpperCase() + words.slice(1);
+					append(child, label ? `${label} · ${part}` : part);
+				}
+				return;
+			}
+		}
+		fields.push({ label, value: typeof value === 'string' ? showHidden(value) : value });
+	};
+
+	append(args, '');
+	return fields;
+}
+
 function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputItem) {
 	if (!callItem || !resultItem || callItem.name !== 'display_file') {
 		return null;
@@ -232,7 +265,9 @@ export function buildToolCallToken(
 ) {
 	const callId = item.call_id ?? item.id ?? '';
 	const resultItem = toolOutputByCallId[callId];
-	const status = String(item.status ?? '');
+	// A call that needs its card has no buttons of its own here, where nobody sees all of its values.
+	const status =
+		item.requires_explicit_approval && item.status === 'pending' ? 'queued' : String(item.status ?? '');
 	const isPending = status === 'pending';
 	const isDone = !!resultItem || status === 'failed' || status === 'incomplete';
 	const isExecuting = !isDone && status === 'completed';

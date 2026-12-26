@@ -3,7 +3,7 @@
 import math
 
 from open_webui.models.chat_messages import ChatMessage, _token_columns
-from open_webui.models.chats import Chat
+from open_webui.models.chats import Chat, wilo_chat_scope
 from open_webui.models.folders import Folder
 from open_webui.models.groups import group_user_memberships
 from open_webui.models.users import User
@@ -81,7 +81,16 @@ def chat_filters(db, group_id=None, query='', hide_subagents=False, model_id=Non
 
 
 def session_query(
-    db, *, start_date=None, end_date=None, group_id=None, query='', hide_subagents=False, model_id=None, chat_id=None
+    db,
+    *,
+    viewer_id: str,
+    start_date=None,
+    end_date=None,
+    group_id=None,
+    query='',
+    hide_subagents=False,
+    model_id=None,
+    chat_id=None,
 ):
     input_tokens, output_tokens = _token_columns(db.get_bind().dialect.name)
     assistant = ChatMessage.role == 'assistant'
@@ -162,7 +171,9 @@ def session_query(
         .outerjoin(User, User.id == Chat.user_id)
         .outerjoin(Folder, Folder.id == Chat.folder_id)
     )
-    return statement.where(*chat_filters(db, group_id, query, hide_subagents, model_id, start_date, end_date)), stats
+    return statement.where(
+        wilo_chat_scope(viewer_id), *chat_filters(db, group_id, query, hide_subagents, model_id, start_date, end_date)
+    ), stats
 
 
 def page_result(rows, limit):
@@ -262,9 +273,11 @@ async def list_sessions(
 
 
 async def session_messages(
-    db: AsyncSession, chat_id: str, *, start_date=None, end_date=None, group_id=None, skip=0, limit=25
+    db: AsyncSession, chat_id: str, *, viewer_id: str, start_date=None, end_date=None, group_id=None, skip=0, limit=25
 ):
-    statement, _ = session_query(db, chat_id=chat_id, start_date=start_date, end_date=end_date, group_id=group_id)
+    statement, _ = session_query(
+        db, viewer_id=viewer_id, chat_id=chat_id, start_date=start_date, end_date=end_date, group_id=group_id
+    )
     session = (await db.execute(statement)).mappings().first()
     if session is None:
         return None
@@ -341,7 +354,16 @@ def output_items(db):
 
 
 async def message_events(
-    db: AsyncSession, chat_id: str, message_id: str, *, group_id=None, start_date=None, end_date=None, skip=0, limit=20
+    db: AsyncSession,
+    chat_id: str,
+    message_id: str,
+    *,
+    viewer_id: str,
+    group_id=None,
+    start_date=None,
+    end_date=None,
+    skip=0,
+    limit=20,
 ):
     # Guard the detail independently; IDs must not bypass the active group/date scope.
     allowed = (
@@ -350,6 +372,7 @@ async def message_events(
         .where(
             Chat.id == chat_id,
             ChatMessage.id == message_id,
+            wilo_chat_scope(viewer_id),
             *message_filters(start_date, end_date),
             *chat_filters(db, group_id=group_id),
         )
@@ -411,6 +434,7 @@ async def session_trace(
     db: AsyncSession,
     chat_id: str,
     *,
+    viewer_id: str,
     start_date=None,
     end_date=None,
     group_id=None,
@@ -419,7 +443,9 @@ async def session_trace(
     view='all',
     include_chart=False,
 ):
-    statement, _ = session_query(db, chat_id=chat_id, start_date=start_date, end_date=end_date, group_id=group_id)
+    statement, _ = session_query(
+        db, viewer_id=viewer_id, chat_id=chat_id, start_date=start_date, end_date=end_date, group_id=group_id
+    )
     session = (await db.execute(statement)).mappings().first()
     if session is None:
         return None

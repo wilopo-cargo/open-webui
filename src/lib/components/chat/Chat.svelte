@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
-	import type { AppLayoutContext, MachineContext } from '$lib/types';
+	import type { AppLayoutContext, ComposerToolApproval, MachineContext } from '$lib/types';
 	import { setChatContext } from './context';
 	import WiloIcon from '$lib/components/layout/Sidebar/icons/Wilo.svelte';
 	import {
@@ -119,7 +119,8 @@
 		applyResponseStreamEvent,
 		getOutputText,
 		getPendingAskUserFromMessage,
-		setOutputText
+		setOutputText,
+		type OutputItem
 	} from './Messages/structuredOutput';
 
 	import {
@@ -248,7 +249,6 @@
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
 	// The authenticated chat response carries Wilo independently of the selectable catalog.
-	const wiloPilot = import.meta.env.VITE_MORNING_BRIEF_PROTOTYPE === 'true';
 	const wiloChat = writable<{
 		id: string;
 		model: Model | null;
@@ -285,7 +285,7 @@
 		wilo_model?: Model | null; wilo_brief?: WiloBrief; wilo_first_brief_loading?: boolean;
 	} | null) => {
 		const previous = $wiloChat;
-		const brief = wiloPilot ? detail?.wilo_brief : undefined;
+		const brief = $config?.features?.wilo_available ? detail?.wilo_brief : undefined;
 		const started = brief === 'enabled' || brief === 'paused';
 		$wiloChat = detail?.meta?.wilo === true ? {
 			id: detail.id, model: detail.wilo_model ?? null, brief,
@@ -347,6 +347,7 @@
 		}
 	};
 	$: fixedModelName = $activeWiloChat ? ($activeWiloChat.model?.name ?? 'Wilo') : '';
+	const composerToolApproval = writable<ComposerToolApproval | null>(null);
 	setChatContext({
 		chatId,
 		models: { ...models, subscribe: chatModels.subscribe },
@@ -355,7 +356,6 @@
 			wilo?.model && wilo.introId && wilo.brief
 				? {
 						...controls,
-						id: wilo.introId,
 						brief: wilo.brief
 					}
 				: null
@@ -364,6 +364,7 @@
 		toggleWiloBrief: () => void wiloAction('toggle'),
 		temporary: temporaryChat,
 		audioQueue,
+		composerToolApproval,
 		submitPrompt: (prompt) => submitHandler(prompt),
 		getCurrentDirectory: (machineId) => tabs?.getCurrentDirectory(machineId)
 	});
@@ -1058,7 +1059,10 @@
 			if (isTemporaryChatId($chatId)) {
 				if (browserApprovalMode !== 'full') return;
 				for (const interaction of browserInteractions) {
-					if (interaction.data?.tool_call) resolveBrowserInteraction(interaction, true);
+					const toolCall = interaction.data?.tool_call;
+					if (toolCall && !toolCall.requires_explicit_approval) {
+						resolveBrowserInteraction(interaction, true);
+					}
 				}
 				return;
 			}
@@ -1077,6 +1081,7 @@
 					return (
 						item?.type === 'function_call' &&
 						item?.name !== 'ask_user' &&
+						!item?.requires_explicit_approval &&
 						(item?.status === 'pending' || item?.status === 'requires_approval') &&
 						callId &&
 						!resultCallIds.has(callId)
@@ -1300,6 +1305,79 @@
 			runIds = [...(runIds ?? []), ...newRunIds];
 		}
 	};
+
+	const findComposerToolApproval = (
+		chatHistory: typeof history,
+		activeChatId: string,
+		viewerId: string | undefined,
+		ownerId: string | undefined,
+		branchPoint: string | null
+	): ComposerToolApproval | null => {
+		if (!viewerId || !chatHistory.currentId) return null;
+		const branch = createMessagesList(chatHistory, chatHistory.currentId);
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const message = branch[index];
+			if (message.id === branchPoint) break;
+			if (
+				message.role === 'assistant' &&
+				(message.user_id ?? ownerId ?? viewerId) === viewerId &&
+				Array.isArray(message.output)
+			) {
+				const output: OutputItem[] = message.output;
+				const call = output.find(
+					(item) =>
+						item?.type === 'function_call' &&
+						item.status === 'pending' &&
+						item.name !== 'ask_user' &&
+						!item.hidden &&
+						(item.call_id ?? item.id) &&
+						!output.some(
+							(result) =>
+								result.type === 'function_call_output' &&
+								result.call_id === (item.call_id ?? item.id)
+						)
+				);
+				const callId = call?.call_id ?? call?.id;
+				if (call && callId) {
+					return {
+						chatId: activeChatId,
+						messageId: message.id,
+						callId,
+						name: call.title ?? call.name ?? '',
+						arguments: call.arguments,
+						explicit: call.requires_explicit_approval === true,
+						resolve: async (approved) => {
+							try {
+								const res = await resolveChatMessageToolCall(
+									localStorage.token,
+									activeChatId,
+									message.id,
+									callId,
+									approved ? 'approve' : 'reject',
+									// The server allows only what this card showed.
+									{ title: call.title, arguments: call.arguments }
+								);
+								if ($chatId === activeChatId) onToolCallResolved(res);
+							} catch (error) {
+								toast.error(String(error));
+								if ($chatId === activeChatId) await loadChat();
+							}
+						}
+					};
+				}
+			}
+		}
+		return null;
+	};
+
+	$: $composerToolApproval =
+		!loading &&
+		isSavedChatId($chatId) &&
+		!embeddedCollapsed &&
+		!contextOnly &&
+		(!isShared || chat?.write_access)
+			? findComposerToolApproval(history, $chatId, $user?.id, chat?.user_id, branchPointMessageId)
+			: null;
 
 	const mergeFiles = (current, incoming) => {
 		const seen = new Set();
@@ -1859,6 +1937,8 @@
 				if (!modelDefaults) {
 					modelDefaults = structuredClone(defaults);
 					defaultsModelIds = modelIds;
+					// A draft from before someone connected ERP lacks its tool. In Wilo that was not their choice.
+					if ($activeWiloChat) current.selectedToolIds.push(...defaults.selectedToolIds);
 				}
 				for (const key of Object.keys(defaults)) {
 					const previous = modelDefaults[key];
@@ -1916,6 +1996,8 @@
 			selectedToolIds = selectedToolIds.filter((id) => {
 				const tool = ($tools as any[]).find((tool) => tool.id === id);
 				if (tool?.authenticated !== false) return true;
+				// Wilo offers optional connections under its latest message, not as required composer tools.
+				if ($activeWiloChat) return false;
 				const parts = id.split(':');
 				pendingOAuthTools.push({
 					id,
@@ -2330,6 +2412,7 @@
 			}
 			if (
 				interactionData?.tool_call &&
+				!interactionData.tool_call.requires_explicit_approval &&
 				isTemporaryChatId(event.chat_id) &&
 				browserApprovalMode === 'full'
 			) {
@@ -3093,6 +3176,8 @@
 					language: $settings?.audio?.stt?.language
 				};
 			}
+			// The server keeps files from a Wilo chat private.
+			if ($activeWiloChat) metadata = { ...metadata, chat_id: $activeWiloChat.id };
 
 			// Upload file to server
 			console.log('Uploading file to server...');
@@ -5217,8 +5302,8 @@
 		}
 	};
 
-	// Note chats can't be forked.
-	const forkHandler = embedded && !tabbed ? null : handleForkChat;
+	$: forkHandler =
+		(embedded && !tabbed) || $activeWiloChat || chat?.meta?.wilo_private ? null : handleForkChat;
 
 	const clearCommandInput = () => {
 		messageInput?.setText('');
@@ -7267,7 +7352,7 @@
 							<section class="m-auto max-w-md px-6 py-10 text-center text-base-900 dark:text-base-100">
 								<div class="mx-auto mb-4 w-fit [&>svg]:size-10"><WiloIcon /></div>
 								<h1 class="text-2xl font-medium tracking-tight">Kenalan dengan Wilo</h1>
-								<p class="mt-3 text-sm leading-6 text-base-600 dark:text-base-300">Wilo merangkum cuplikan email dan jadwal dari akun kerja yang kamu hubungkan. Ringkasan pertama muncul setelah satu akun terhubung, lalu setiap Senin sampai Sabtu pukul 07.30 WIB. Kamu bisa menjedanya kapan saja.</p>
+								<p class="mt-3 text-sm leading-6 text-base-600 dark:text-base-300">Wilo merangkum pekerjaan kamu dari aplikasi yang terhubung, seperti V3, email, dan kalender. Ringkasannya muncul setiap Senin sampai Sabtu pukul 07.30 WIB. Kamu bisa menjedanya kapan saja.</p>
 								<p class="mt-2 text-sm leading-6 text-base-600 dark:text-base-300">Wilo juga menyimpan tindak lanjut di Aktivitas. Kamu bisa menandainya selesai atau menghapusnya. Draf balasan hanya muncul di chat, tidak dikirim.</p>
 								<button type="button" class="mt-6 rounded-full bg-base-900 px-6 py-3 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-4 disabled:opacity-50 dark:bg-white dark:text-base-900" disabled={$wiloControls.pending} on:click={() => wiloAction('start')}>Let's go</button>
 								{#if $wiloControls.error}<p role="alert" class="mt-3 text-sm">{$wiloControls.error}</p>{/if}

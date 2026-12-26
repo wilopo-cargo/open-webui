@@ -169,6 +169,12 @@ async def list_instances(machine_id: str, user=Depends(get_verified_user)):
 
     connection, template = await template_connection(user, machine_id, 'write')
     rows = await server_request(connection, path(template['id'], '/instances'))
+    private_ids = await Chats.get_foreign_wilo_chat_ids(
+        {context.removeprefix('chat:') for row in rows if (context := row.get('context_id') or '').startswith('chat:')},
+        user.id,
+    )
+    if private_ids:
+        rows = [row for row in rows if (row.get('context_id') or '').removeprefix('chat:') not in private_ids]
     for row in rows:
         kind, _, value = (row.get('context_id') or '').partition(':')
         row['context'] = {f'{kind}_id': value} if value else {}
@@ -187,8 +193,12 @@ async def list_instances(machine_id: str, user=Depends(get_verified_user)):
 
 
 async def instance_action(machine_id, action, body, user):
+    from open_webui.models.chats import Chats
+
     connection, template = await template_connection(user, machine_id, 'write')
     context = get_machine_context(template, body.user_id or user.id, body.model_dump(exclude_none=True))
+    if context['chat_id'] and await Chats.get_foreign_wilo_chat_ids([context['chat_id']], user.id):
+        raise HTTPException(404, 'Chat not found')
     result = await server_request(
         connection,
         path(template['id'], '/instance' if action == 'delete' else '/' + action),

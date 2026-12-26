@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.chat_task_usage import ChatTaskUsage, cached_input_tokens
-from open_webui.models.chats import Chat
+from open_webui.models.chats import Chat, wilo_chat_scope
 from open_webui.runs import any_active_chat_runs
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.response import normalize_usage, usage_counter
@@ -72,7 +72,9 @@ async def get_chat_token_usage(
     internal = Chat.meta['internal'].as_boolean()
     owner_chat = (
         await db.execute(
-            select(Chat.user_id, Chat.tracks_task_usage).where(Chat.id == chat_id, internal.is_not(True))
+            select(Chat.user_id, Chat.tracks_task_usage).where(
+                Chat.id == chat_id, internal.is_not(True), wilo_chat_scope(viewer_id)
+            )
         )
     ).one_or_none()
     if not owner_chat or not owner_chat.user_id or (owner_chat.user_id != viewer_id and not admin_access):

@@ -9,7 +9,7 @@ import time
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.utils.misc import sanitize_metadata
 from pydantic import BaseModel, ConfigDict, model_validator
-from sqlalchemy import JSON, BigInteger, Column, String, Text, delete, func, select
+from sqlalchemy import JSON, BigInteger, Column, String, Text, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,16 @@ class File(Base):  # uploaded file record
 
     created_at = Column(BigInteger, index=True)  # upload timestamp
     updated_at = Column(BigInteger)
+
+
+def is_private_file(file, viewer_id: str) -> bool:
+    """A file from a Wilo chat is closed to admins, even after that chat is deleted. Sharing it still works."""
+    return file.user_id != viewer_id and (file.meta or {}).get('wilo_private') is True
+
+
+def visible_files(viewer_id: str):
+    """SQL equivalent of not is_private_file."""
+    return or_(File.user_id == viewer_id, File.meta['wilo_private'].as_boolean().is_not(True))
 
 
 class FileModel(BaseModel):
@@ -222,9 +232,11 @@ class FilesTable:
         self,
         user_id: str | None = None,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str,
     ) -> int:
         async with get_async_db_context(db) as db:
-            stmt = select(func.count(File.id))
+            stmt = select(func.count(File.id)).where(visible_files(viewer_id))
             if user_id:
                 stmt = stmt.filter_by(user_id=user_id)
             result = await db.execute(stmt)
@@ -297,9 +309,11 @@ class FilesTable:
         limit: int = 50,
         content: bool = True,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str,
     ) -> 'FileListResponse':
         async with get_async_db_context(db) as db:
-            stmt = select(*self._file_columns(content))
+            stmt = select(*self._file_columns(content)).where(visible_files(viewer_id))
             if user_id:
                 stmt = stmt.filter_by(user_id=user_id)
 
@@ -347,6 +361,8 @@ class FilesTable:
         limit: int = 100,
         content: bool = True,
         db: AsyncSession | None = None,
+        *,
+        viewer_id: str,
     ) -> list[FileModel]:
         """
         Search files with glob pattern matching, optional user filter, and pagination.
@@ -358,12 +374,13 @@ class FilesTable:
             limit: Maximum number of results to return.
             content: Whether to load each file's data.
             db: Optional database session.
+            viewer_id: Who is searching; leaves out other people's Wilo files.
 
         Returns:
             List of matching FileModel objects, ordered by created_at descending.
         """
         async with get_async_db_context(db) as db:
-            stmt = select(*self._file_columns(content))
+            stmt = select(*self._file_columns(content)).where(visible_files(viewer_id))
 
             if user_id:
                 stmt = stmt.filter_by(user_id=user_id)

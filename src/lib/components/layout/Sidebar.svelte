@@ -451,8 +451,7 @@
 		folderRegistry[folder.id]?.setFolderItems?.(false, false);
 	};
 
-	$: showWilo =
-		import.meta.env.VITE_MORNING_BRIEF_PROTOTYPE === 'true' && $config?.features?.wilo_available;
+	$: showWilo = $config?.features?.wilo_available;
 	let wiloChatId: string | null = null;
 	let openingWilo = false;
 

@@ -5,14 +5,18 @@ import base64
 import contextlib
 import logging
 from urllib.parse import urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 import aiohttp
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials
-from open_webui.utils.machines import machine_id_of
-from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE
+from open_webui.config import (
+    BYPASS_ADMIN_ACCESS_CONTROL,
+    DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE,
+    REALTIME_CALL_OUTPUT_RULES,
+)
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FORWARD_USER_INFO_HEADERS
-from open_webui.models.chats import Chats
+from open_webui.models.chats import Chats, is_owner_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.models import Models, ModelVoice
 from open_webui.routers.audio import realtime_subscription
@@ -20,10 +24,12 @@ from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_verified_user_by_token
 from open_webui.utils.headers import get_microsoft_entra_id_access_token, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.machines import machine_id_of
 from open_webui.utils.models import check_model_access, get_all_models
 from open_webui.utils.session_pool import get_session
 from open_webui.utils.subscriptions import assert_model_access as assert_subscription_model_access
 from open_webui.utils.voice_avatar import avatar_animation_tools
+from open_webui.utils.wilo_calls import update_wilo_call
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -367,6 +373,7 @@ async def realtime_call(ws: WebSocket):
     upstream = None
     tasks = []
     user = None
+    wilo_call_id = None
     subscription_transport = False
     try:
         async with asyncio.timeout(10):
@@ -401,6 +408,7 @@ async def realtime_call(ws: WebSocket):
         chat_id = auth.get('chat_id')
         if chat_id is not None and not isinstance(chat_id, str):
             raise ValueError('Invalid chat')
+        chat = None
         if chat_id:
             chat = await Chats.get_chat_by_id(chat_id)
             if not chat or chat.user_id != user.id:
@@ -416,6 +424,13 @@ async def realtime_call(ws: WebSocket):
                 subscription_model = await assert_subscription_model_access(user, model_id, prefer_personal=subscription_mode)
             except HTTPException:
                 raise ValueError('Chat model access denied') from None
+
+        async def hold_wilo_posts():
+            nonlocal wilo_call_id
+            if is_owner_wilo_chat(chat, user.id):
+                wilo_call_id = uuid4().hex
+                if not await update_wilo_call(chat_id, user.id, wilo_call_id, 'start'):
+                    raise ValueError('Chat not found')
 
         async def check_access():
             error = realtime_subscription.CallError if subscription_mode else ValueError
@@ -449,16 +464,19 @@ async def realtime_call(ws: WebSocket):
                     raise error('Chat model access revoked') from None
 
         async def check_auth():
+            error = realtime_subscription.CallError if subscription_mode else ValueError
             # Also limits a call to the provider's one-hour session lifetime.
             for _ in range(60):
                 await asyncio.sleep(_AUTH_RECHECK_SECONDS)
                 await check_access()
-            error = realtime_subscription.CallError if subscription_mode else ValueError
+                if wilo_call_id and not await update_wilo_call(chat_id, user.id, wilo_call_id, 'refresh'):
+                    break
             raise error('Call session expired. Start a new call.')
 
         if subscription_mode:
             if subscription_model is None or subscription_model['subscription']['provider'] != 'codex':
                 raise ValueError('Select a Codex subscription chat model')
+            await hold_wilo_posts()
             subscription_transport = True
             await realtime_subscription.bridge(
                 ws,
@@ -514,6 +532,7 @@ async def realtime_call(ws: WebSocket):
         voice = override.voice or config.get('audio.realtime.voice')
         if not voice_model or not voice or not config.get('audio.realtime.transcription_model'):
             raise ValueError('Configure the Realtime model, voice, and transcription model')
+        await hold_wilo_posts()
         async with asyncio.timeout(30):
             async with asyncio.timeout(15):
                 ws_url, headers = await _get_realtime_connection(config)
@@ -549,6 +568,7 @@ async def realtime_call(ws: WebSocket):
                         'output_modalities': ['audio'],
                         'instructions': (
                             (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE)
+                            + REALTIME_CALL_OUTPUT_RULES
                             + (AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else '')
                         ),
                         'audio': {
@@ -646,10 +666,17 @@ async def realtime_call(ws: WebSocket):
         with contextlib.suppress(Exception):
             await ws.send_json({'type': 'bridge.error', 'message': detail})
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if upstream is not None:
-            await upstream.close()
-        with contextlib.suppress(Exception):
-            await ws.close()
+        try:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if upstream is not None:
+                await upstream.close()
+        finally:
+            if wilo_call_id:
+                try:
+                    await update_wilo_call(chat_id, user.id, wilo_call_id, 'end')
+                except Exception as exc:
+                    log.warning('Wilo call hold could not be released; it will expire (%s)', type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await ws.close()

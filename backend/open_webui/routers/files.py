@@ -34,13 +34,14 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_db_context, get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.channels import Channels
-from open_webui.models.chats import Chats
+from open_webui.models.chats import Chats, is_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.files import (
     FileForm,
     FileListResponse,
     FileModelResponse,
     Files,
+    is_private_file,
 )
 from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledges
@@ -449,6 +450,9 @@ async def upload_file_handler(
             lambda: hashlib.sha256(contents).hexdigest()
         )
 
+        chat_id = file_metadata.get('chat_id')
+        chat = await Chats.get_chat_metadata_by_id(chat_id) if isinstance(chat_id, str) else None
+
         file_item = await Files.insert_new_file(
             user.id,
             FileForm(
@@ -464,6 +468,7 @@ async def upload_file_handler(
                         'content_type': (file.content_type if isinstance(file.content_type, str) else None),
                         'size': len(contents),
                         'file_hash': file_hash,
+                        **({'wilo_private': True} if chat and is_wilo_chat(chat) else {}),
                         'data': file_metadata,
                     },
                 }
@@ -543,14 +548,20 @@ async def list_files(
     skip = (page - 1) * PAGE_SIZE
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
 
-    return await Files.get_file_list(user_id=user_id, skip=skip, limit=PAGE_SIZE, content=content, db=db)
+    return await Files.get_file_list(
+        user_id=user_id, skip=skip, limit=PAGE_SIZE, content=content, db=db, viewer_id=user.id
+    )
 
 
 # Search Files
 
 
-async def _search_files(filename: str, content: bool, skip: int, limit: int, user_id: str | None, db: AsyncSession):
-    return await Files.search_files(user_id=user_id, filename=filename, skip=skip, limit=limit, content=content, db=db)
+async def _search_files(
+    filename: str, content: bool, skip: int, limit: int, user_id: str | None, viewer_id: str, db: AsyncSession
+):
+    return await Files.search_files(
+        user_id=user_id, filename=filename, skip=skip, limit=limit, content=content, db=db, viewer_id=viewer_id
+    )
 
 
 @router.get('/search', response_model=list[FileModelResponse])
@@ -566,7 +577,7 @@ async def search_files(
     db: AsyncSession = Depends(get_async_session),
 ):
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
-    files = await _search_files(filename, content, skip, limit, user_id, db)
+    files = await _search_files(filename, content, skip, limit, user_id, user.id, db)
     if not files:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -584,7 +595,7 @@ async def search_user_files(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await _search_files(filename, content, skip, limit, user.id, db)
+    return await _search_files(filename, content, skip, limit, user.id, user.id, db)
 
 
 # Count Files
@@ -596,7 +607,7 @@ async def count_files(
     db: AsyncSession = Depends(get_async_session),
 ):
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
-    return await Files.count_files_by_user_id(user_id=user_id, db=db)
+    return await Files.count_files_by_user_id(user_id=user_id, db=db, viewer_id=user.id)
 
 
 @router.get('/user/count', response_model=int)
@@ -604,7 +615,7 @@ async def count_user_files(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await Files.count_files_by_user_id(user_id=user.id, db=db)
+    return await Files.count_files_by_user_id(user_id=user.id, db=db, viewer_id=user.id)
 
 
 # Delete All Files
@@ -635,6 +646,11 @@ async def delete_all_files(
         )
 
 
+def _admin_can_open(user, file) -> bool:
+    """Admins can open any file except one from someone else's Wilo chat."""
+    return user.role == 'admin' and not is_private_file(file, user.id)
+
+
 # Get File By Id
 
 
@@ -648,7 +664,7 @@ async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSess
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user, db=db):
         config = await Config.get_many(
             'rag.full_context_char_threshold', 'rag.full_text_threshold_type', 'rag.tiktoken_encoding_name', db=db
         )
@@ -677,7 +693,7 @@ async def get_file_process_status(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user):
         if stream:
             MAX_FILE_PROCESSING_DURATION = 3600 * 2
 
@@ -732,7 +748,7 @@ async def get_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user, db=db):
         return {'content': file.data.get('content', '')}
     else:
         raise HTTPException(
@@ -764,7 +780,7 @@ async def update_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'write', user, db=db):
         if not form_data.content.strip():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.EMPTY_CONTENT)
 
@@ -851,7 +867,7 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user, db=db):
         try:
             if not file.path:
                 raise HTTPException(status_code=404, detail='Original file is unavailable.')
@@ -920,7 +936,7 @@ async def get_html_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user, db=db):
         try:
             file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
@@ -962,7 +978,7 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'read', user, db=db):
         file_path = file.path
 
         # Handle Unicode filenames
@@ -1024,7 +1040,7 @@ async def rename_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'write', user, db=db):
         result = await Files.update_file_name_by_id(id, form_data.filename, db=db)
         if result:
             await publish_event(
@@ -1062,7 +1078,7 @@ async def delete_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if file.user_id == user.id or _admin_can_open(user, file) or await has_access_to_file(id, 'write', user, db=db):
         # Clean up KB associations and embeddings before deleting
         knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
         for knowledge in knowledges:

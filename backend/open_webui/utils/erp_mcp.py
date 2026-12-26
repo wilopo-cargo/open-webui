@@ -1,30 +1,176 @@
-"""Strict current-turn CSV handoff for the ERP MCP server."""
+"""Current-turn attachments and explicit write approvals for the ERP MCP server."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import ipaddress
 import json
+import logging
+import re
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
+from time import time
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import aiofiles
 import aiohttp
+import httpx2
+from jsonschema import Draft202012Validator
+from mcp.types import RequestParamsMeta
 
 from open_webui.config import UPLOAD_DIR
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
     AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER,
     AIOHTTP_FILE_STREAM_CHUNK_SIZE,
+    ERP_MCP_APPROVAL_SECRET,
+    ERP_MCP_SERVER_ID,
 )
 from open_webui.models.files import Files
 from open_webui.storage.provider import Storage
+from open_webui.utils.mcp.client import OAuthTokenAuth
 from open_webui.utils.session_pool import cleanup_response, get_session
 
 MAX_STATEMENT_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024
+
+# The ERP tools that change something in V3. Any other one is hidden, so a new tool needs a decision here first.
+ERP_WRITE_TOOLS = frozenset(
+    {
+        'customer_edit', 'task_create', 'task_reassign', 'task_close', 'lead_followup_log', 'revision_draft',
+        'special_price_set',
+    }
+)
+ERP_APPROVAL_REQUIRED_META = 'wilopocargo.com/approval-required'
+ERP_RULE_ALLOWED_META = 'wilopocargo.com/rule-allowed'
+_ERP_APPROVAL_META = 'wilopocargo.com/approval'
+_ERP_UNCHANGED_META = 'wilopocargo.com/unchanged'
+_MAX_WRITE_BYTES = 32 * 1024
+
+
+def approvals_ready() -> bool:
+    """Whether the secret that ERP checks is set. Without it nothing in V3 can be changed from here."""
+    return len(ERP_MCP_APPROVAL_SECRET) >= 32
+
+
+def is_erp_write(target: tuple | None) -> bool:
+    """Whether this tool is one of ERP's changes, for the server, tool and address that need an approval."""
+    return bool(target and ERP_MCP_SERVER_ID and target[0] == ERP_MCP_SERVER_ID and target[1] in ERP_WRITE_TOOLS)
+
+
+class ERPWriteRefused(ValueError):
+    """Nothing was saved. The text says why, and can be shown as it is."""
+
+
+class ERPWriteUnknown(ValueError):
+    """The answer got lost, so ERP may or may not have saved it."""
+
+
+@dataclass
+class _Write:
+    auth: ERPApprovalAuth
+    token_sha256: str
+    attempted: bool = False
+
+
+_write = ContextVar[_Write | None]('erp_write', default=None)
+# The SDK logs the full outgoing JSON-RPC message at DEBUG.
+logging.getLogger('mcp.client.streamable_http').addFilter(lambda _record: _write.get() is None)
+
+
+def _bearer_sha256(authorization: str) -> str | None:
+    scheme, _, bearer = authorization.partition(' ')
+    if scheme != 'Bearer' or not re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', bearer):
+        return None
+    return hashlib.sha256(bearer.encode('ascii')).hexdigest()
+
+
+class ERPApprovalAuth(OAuthTokenAuth):
+    """The employee's own sign-in. It lets a change through once, and only while its approval is being used."""
+
+    def __init__(self, get_headers, audience: str):
+        super().__init__(get_headers, check_request=self._check_write)
+        self.audience = audience
+        self.endpoint = httpx2.URL(audience)
+
+    def _check_write(self, request, authorization: str) -> bool:
+        write = _write.get()
+        if write is None and request.headers.get('mcp-name') not in ERP_WRITE_TOOLS:
+            return True
+        if (
+            write is None
+            or write.auth is not self
+            or write.attempted
+            or request.method != 'POST'
+            or request.url != self.endpoint
+            or _bearer_sha256(authorization) != write.token_sha256
+        ):
+            raise httpx2.RequestError('This ERP change has no matching approval.', request=request)
+        write.attempted = True
+        return False
+
+
+def write_problem(schema: dict, arguments: dict) -> str | None:
+    """Why ERP would refuse these values anyway, for the model to correct before a person is asked to approve them."""
+    try:
+        size = len(json.dumps(arguments, ensure_ascii=False).encode())
+    except UnicodeEncodeError:
+        return 'Some of the text is not valid.'
+    if size > _MAX_WRITE_BYTES:
+        return 'This is too much text for one change.'
+    error = next(Draft202012Validator(schema).iter_errors(arguments), None)
+    if error or not all(isinstance(value, str) for value in arguments.values()):
+        return error.message if error else 'Send every value as text.'
+
+
+async def call_approved_write(
+    client, audience: str, tool: str, arguments: dict, approval_id: str, rule: dict | None = None
+) -> list[dict]:
+    """Sign exactly the values that a person approved, and send them to ERP once.
+
+    With a rule they approved this kind of action before. ERP checks its last day and counts how often it was used.
+    """
+    auth = (client.connect_kwargs or {}).get('auth')
+    if tool not in ERP_WRITE_TOOLS or not isinstance(auth, ERPApprovalAuth) or auth.audience != audience:
+        raise ERPWriteRefused('This ERP connection cannot change anything.')
+    if not approvals_ready():
+        raise ERPWriteRefused('Changes in V3 are not switched on yet. An admin has to configure the approval first.')
+    try:
+        token_sha256 = _bearer_sha256((await auth.get_headers()).get('Authorization', ''))
+    except Exception:
+        token_sha256 = None
+    if token_sha256 is None:
+        raise ERPWriteRefused('Reconnect to ERP, then ask for approval again.')
+
+    payload = {
+        'id': approval_id, 'aud': audience, 'tool': tool, 'token_sha256': token_sha256, 'arguments': arguments,
+        'exp': int(time()) + 60, **({'rule': rule} if rule else {}),
+    }
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    ).rstrip(b'=')
+    signature = base64.urlsafe_b64encode(hmac.digest(ERP_MCP_APPROVAL_SECRET, encoded, 'sha256')).rstrip(b'=')
+    meta: RequestParamsMeta = {_ERP_APPROVAL_META: (encoded + b'.' + signature).decode('ascii')}
+    write = _Write(auth, token_sha256)
+    context = _write.set(write)
+    try:
+        result = await client.call_tool_raw(tool, arguments, meta=meta)
+    except Exception:
+        if not write.attempted:
+            raise ERPWriteRefused('This was not sent. Reconnect to ERP, then ask for approval again.') from None
+        result = None
+    finally:
+        _write.reset(context)
+    if result and not result.get('isError'):
+        return client.normalize_tool_result(result)
+    if result and (result.get('_meta') or {}).get(_ERP_UNCHANGED_META) is True:
+        raise ERPWriteRefused(' '.join(str(part.get('text')) for part in result.get('content') or ()) or 'ERP refused this.')
+    raise ERPWriteUnknown('ERP did not confirm this. Tell them to check it in V3 first, and never try it again yourself.')
 
 
 class _AttachmentError(ValueError):

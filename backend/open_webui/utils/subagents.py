@@ -36,6 +36,7 @@ from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.subscriptions import get_model_overlay
 from open_webui.utils.tool_calling import strip_tool_approval_prompt
 from open_webui.utils.tool_search import strip_deferred_tools_manifest
+from open_webui.utils.wilo_calls import wait_for_wilo_call_end, wilo_call_active
 from starlette.datastructures import Headers
 
 DEFAULT_SUBAGENT_SYSTEM_PROMPT = """You are a sub-agent working on a specific task assigned by the lead agent.
@@ -57,6 +58,7 @@ _background_active: set[str] = set()
 _background_lock = asyncio.Lock()
 _foreground_semaphore: asyncio.Semaphore | None = None
 _parent_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+_wilo_call_retries: dict[str, asyncio.Task] = {}
 parallel_subagents: ContextVar[dict[str, tuple[str, asyncio.Task]] | None] = ContextVar(
     'parallel_subagents', default=None
 )
@@ -315,6 +317,18 @@ async def process_pending_internal_messages(
                     for message in pending
                     if message.get('parentId') == reply_id and is_read_while_working(message.get('meta') or {})
                 ]
+            elif pending and wilo_call_active(chat):
+                ready = [
+                    message
+                    for message in pending
+                    for meta in [message.get('meta') or {}]
+                    if meta.get('internal') is not True or meta.get('type') not in ('subagent', 'timer')
+                ]
+                if len(ready) != len(pending) and parent_chat_id not in _wilo_call_retries:
+                    _wilo_call_retries[parent_chat_id] = asyncio.create_task(
+                        _process_pending_after_wilo_call(source_request, parent_chat_id, user_id, run)
+                    )
+                pending = ready
             if not pending:
                 return
 
@@ -528,6 +542,18 @@ async def process_pending_internal_messages(
         await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
 
 
+async def _process_pending_after_wilo_call(request: Request, chat_id: str, user_id: str, run: dict) -> None:
+    try:
+        await wait_for_wilo_call_end(chat_id)
+    finally:
+        # A new call can start before the retry locks the chat.
+        _wilo_call_retries.pop(chat_id, None)
+    try:
+        await process_pending_internal_messages(request, chat_id, user_id, run)
+    except Exception:
+        log.exception('Failed to process pending internal messages after the call in chat %s', chat_id)
+
+
 async def insert_internal_message(
     request: Request, user: UserModel, chat_id: str, parent_id: str | None, content: str, meta: dict, run: dict
 ) -> None:
@@ -542,31 +568,37 @@ async def insert_internal_message(
         'meta': {'internal': True, **meta},
         'timestamp': int(time.time()),
     }
-    async with _parent_locks.setdefault(chat_id, asyncio.Lock()):
-        async with Chats._chat_transaction(chat_id) as (session, chat):
+    while True:
+        async with (
+            _parent_locks.setdefault(chat_id, asyncio.Lock()),
+            Chats._chat_transaction(chat_id) as (session, chat),
+        ):
             if not chat or chat.user_id != user.id:
                 return
-            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
-            parent = messages.get(parent_id)
-            is_active = await has_active_runs(request.app.state.redis, chat_id)
-            replies = [
-                reply
-                for reply_id, reply in messages.items()
-                if reply.get('role') == 'assistant'
-                and (is_active or reply.get('done') is not False)
-                and (parent is None or any(entry is parent for entry in get_message_list(messages, reply_id)))
-            ]
-            if replies:
-                message['parentId'] = max(replies, key=lambda reply: reply.get('timestamp', 0))['id']
-            if is_active:
-                message['meta']['status'] = 'pending'
-            if message['parentId'] in messages:
-                messages[message['parentId']].setdefault('childrenIds', []).append(message['id'])
-                await ChatMessages.upsert_message(
-                    message['parentId'], chat_id, user.id, messages[message['parentId']], db=session
-                )
-            chat.updated_at = int(time.time())
-            await ChatMessages.upsert_message(message['id'], chat_id, user.id, message, db=session)
+            if meta.get('type') != 'subagent' or not wilo_call_active(chat):
+                messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
+                parent = messages.get(parent_id)
+                is_active = await has_active_runs(request.app.state.redis, chat_id)
+                replies = [
+                    reply
+                    for reply_id, reply in messages.items()
+                    if reply.get('role') == 'assistant'
+                    and (is_active or reply.get('done') is not False)
+                    and (parent is None or any(entry is parent for entry in get_message_list(messages, reply_id)))
+                ]
+                if replies:
+                    message['parentId'] = max(replies, key=lambda reply: reply.get('timestamp', 0))['id']
+                if is_active:
+                    message['meta']['status'] = 'pending'
+                if message['parentId'] in messages:
+                    messages[message['parentId']].setdefault('childrenIds', []).append(message['id'])
+                    await ChatMessages.upsert_message(
+                        message['parentId'], chat_id, user.id, messages[message['parentId']], db=session
+                    )
+                chat.updated_at = int(time.time())
+                await ChatMessages.upsert_message(message['id'], chat_id, user.id, message, db=session)
+                break
+        await wait_for_wilo_call_end(chat_id)
 
     if is_active:
         from open_webui.socket.main import sio
