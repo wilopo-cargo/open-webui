@@ -215,6 +215,9 @@ class GoogleFixture:
         fixture = self
 
         class Client:
+            def __init__(self, *, event_caller):
+                assert event_caller
+
             async def connect(self, url, headers=None, *, httpx_client_factory=None, **kwargs):
                 try:
                     scheme, self.token = headers['Authorization'].split()
@@ -1718,9 +1721,9 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
         return {'action': 'accept', 'content': {'approval_choice': 'ALLOW_ONCE' if choice == 'PAUSE' else choice}}
 
     def handle(http_request):
-        regular = choice == 'REGULAR'
         urls.append(str(http_request.url))
-        assert urls[-1] == (MCP_URLS[GMAIL] if regular else 'https://gmailmcp.googleapis.com/mcp/v1')
+        scheduled = choice in ('REGULAR', 'UNSAVED')
+        assert urls[-1] == (MCP_URLS[GMAIL] if scheduled else 'https://gmailmcp.googleapis.com/mcp/v1')
         assert http_request.headers['Authorization'] == f'Bearer {token["access_token"]}'
         message = json.loads(http_request.content)
         method, params = message['method'], message['params']
@@ -1732,7 +1735,9 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
             })
         else:
             capability = params.get('_meta', {}).get('io.modelcontextprotocol/clientCapabilities', {})
-            assert ('form' in capability.get('elicitation', {})) is not regular
+            can_ask = 'form' in capability.get('elicitation', {})
+            # Google withholds mail from a client that can't ask, also with a saved "Always allow".
+            assert can_ask or choice == 'UNSAVED' and len(calls) >= 2
             if method == 'tools/list':
                 result.update(cacheScope='private', ttlMs=0, tools=[
                     {'name': name, 'inputSchema': {'type': 'object'}} for name in ('search_threads', 'send_email')
@@ -1740,7 +1745,7 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
             else:
                 assert method == 'tools/call' and params['name'] == 'search_threads'
                 assert params['arguments'] == args
-                if regular:
+                if choice == 'REGULAR' or not can_ask:
                     assert 'requestState' not in params and 'inputResponses' not in params
                 elif choice == 'BLOCK':
                     assert 'requestState' not in params
@@ -1756,8 +1761,8 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
                         }},
                     }
                 else:
-                    assert len(events) == 1 and params['requestState'] == state
-                    expected = {'action': 'cancel'} if choice in ('INVALID', 'PAUSE') else answer()
+                    assert len(events) == (0 if scheduled else 1) and params['requestState'] == state
+                    expected = {'action': 'cancel'} if scheduled or choice in ('INVALID', 'PAUSE') else answer()
                     assert params['inputResponses'] == {'approval_choice': expected}
                     if choice != 'ALLOW_ONCE':
                         result.update(isError=True, content=[{'type': 'text', 'text': 'The user declined.'}])
@@ -1844,13 +1849,16 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
                 spy.reset_mock()
             [(claimed_chat, claim_id)] = await wilo.claim_due_wilo_briefs(now)
             assert claimed_chat == cid
-            await _check_loading(request, cid, user=owner, expected=decision != 'REGULAR')
+            scheduled = decision in ('REGULAR', 'UNSAVED')
+            await _check_loading(request, cid, user=owner, expected=not scheduled)
             await wilo.execute_wilo_brief(app, cid, claim_id)
             # Replaying the same lease cannot read again, prompt again, or deliver twice.
             await wilo.execute_wilo_brief(app, cid, claim_id)
-            if decision == 'REGULAR':
+            if scheduled:
                 socket_call.assert_not_awaited()
-                assert not events and len(calls) == 1 and set(urls) == {MCP_URLS[GMAIL]}
+                assert not events and set(urls) == {MCP_URLS[GMAIL]}
+                # Without a saved approval: Google asks, Wilo cancels, then reads what needs no approval.
+                assert len(calls) == (1 if decision == 'REGULAR' else 3)
             else:
                 socket_call.assert_awaited_once()
                 assert events == [approval_event] and len(calls) == 2
@@ -1922,10 +1930,10 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
                     status = await request('GET', '/wilo/connections', owner)
                     assert status.status_code == 200, status.text
                     assert not await wilo.claim_due_wilo_briefs(now)
-                    if decision == 'DENY_ONCE':
+                    if later := {'DENY_ONCE': 'REGULAR', 'DECLINE': 'UNSAVED'}.get(decision):
                         # The same open socket stays eligible, but a regular run must not use it.
                         now = monday
-                        row, messages = await run('REGULAR')
+                        row, messages = await run(later)
                         assert row.wilo_next_brief_at == _ns('2025-02-25T07:30:00')
                         check_delivery(row, messages)
                 await set_enabled(False)
