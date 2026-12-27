@@ -974,7 +974,6 @@ class ChatMessageTable:
                 ChatMessage.chat_id,
                 ChatMessage.role,
                 ChatMessage.model_id,
-                ChatMessage.usage,
                 input_tokens.label('input_tokens'),
                 output_tokens.label('output_tokens'),
             ).filter(
@@ -1001,8 +1000,7 @@ class ChatMessageTable:
                 entry['chat_ids'].add(row.chat_id)
                 if row.role == 'assistant' and row.model_id:
                     entry['models'][row.model_id] += 1
-                if row.usage:
-                    entry['tokens'] += int(row.input_tokens or 0) + int(row.output_tokens or 0)
+                entry['tokens'] += int(row.input_tokens or 0) + int(row.output_tokens or 0)
 
             current = datetime.fromtimestamp(_normalize_timestamp(start_date), tz=tz).replace(
                 hour=0, minute=0, second=0, microsecond=0
@@ -1086,10 +1084,11 @@ class ChatMessageTable:
                 ChatMessage.created_at >= start_date,
                 ChatMessage.created_at <= end_date,
             )
-            result = await db.execute(stmt)
+            # Tool results can add up to hundreds of megabytes, so keep only a few messages in memory.
+            result = await db.stream(stmt, execution_options={'yield_per': 10})
 
             counts: Counter[str] = Counter()
-            for output, meta in result.all():
+            async for output, meta in result:
                 for name in _extract_tool_names(output):
                     counts[name] += 1
                 for name in _extract_tool_names(meta):
