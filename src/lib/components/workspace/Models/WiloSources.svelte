@@ -14,7 +14,7 @@
 	let status: 'busy' | 'ready' | 'load-error' | 'save-error' | 'saved' = 'busy';
 
 	const settings = (from: WiloSourcesConfig) =>
-		from.sources.map(({ source, mode, testers }) => [source, { mode, testers }] as const);
+		from.sources.map(({ source, mode, testers, connections }) => [source, { mode, testers, connections }] as const);
 	const show = (latest: WiloSourcesConfig) => {
 		config = latest;
 		saved = Object.fromEntries(settings(latest).map(([source, setting]) => [source, JSON.stringify(setting)]));
@@ -87,6 +87,49 @@
 						<ul class="list-disc pl-4 text-xs text-base-600 dark:text-base-400">
 							{#each source.reasons as reason, index (index)}<li class="break-words">{reason}</li>{/each}
 						</ul>
+					{/if}
+					{#if source.source === 'wa_waiting' && source.mode !== 'off'}
+						<fieldset class="space-y-1 px-2 text-xs text-base-600 dark:text-base-400">
+							<legend>{$i18n.t('Connections to read WhatsApp through')}</legend>
+							{#each config.connections as connection (connection.id)}
+								<label class="flex w-fit items-center gap-2">
+									<input
+										type="checkbox"
+										class="accent-blue-500"
+										value={connection.id}
+										disabled={status === 'busy'}
+										bind:group={source.connections}
+										on:change={() => (status = 'ready')}
+									/>
+									{connection.name}
+									{#if source.connections.includes(connection.id)}
+										<span>
+											{connection.read_at
+												? $i18n.t('read {{time}}, {{waiting}} waiting', {
+														time: new Date(connection.read_at * 1000).toLocaleString($i18n.language, {
+															dateStyle: 'short',
+															timeStyle: 'short'
+														}),
+														waiting: connection.waiting
+													})
+												: $i18n.t('not read yet')}
+										</span>
+									{/if}
+								</label>
+								{#if connection.unmarked.length && source.connections.includes(connection.id)}
+									<div class="break-words pl-6">
+										{$i18n.t('Skipped, no marking in the group name: {{names}}', { names: connection.unmarked.join(', ') })}
+									</div>
+								{/if}
+							{:else}
+								<div>{$i18n.t('No MCP connection with a shared key yet.')}</div>
+							{/each}
+							<div>
+								{$i18n.t(
+									"Wilo reads these every ten minutes and saves only who waits and since when. People see their own customers, not the chats. A group needs the customer's marking in its name."
+								)}
+							</div>
+						</fieldset>
 					{/if}
 					{#if source.mode === 'shadow'}
 						<details class="text-xs text-base-600 dark:text-base-400" open>

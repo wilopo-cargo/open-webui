@@ -57,7 +57,7 @@ export const setWiloTargets = (
 	config: Omit<WiloTargetsConfig, 'uncounted'>
 ): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
 
-type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[] };
+type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[]; connections: string[] };
 export type WiloSourceReport = WiloSourceSetting & {
 	source: string;
 	title: string;
@@ -69,6 +69,14 @@ export type WiloSourceReport = WiloSourceSetting & {
 export type WiloSourcesConfig = {
 	sources: WiloSourceReport[];
 	people: { id: string; name: string }[]; // Who can test a source.
+	// Where Wilo can read WhatsApp, and what it found there last time.
+	connections: {
+		id: string;
+		name: string;
+		read_at: number | null;
+		waiting: number;
+		unmarked: string[];
+	}[];
 };
 
 export const getWiloSources = (token: string): Promise<WiloSourcesConfig> =>
