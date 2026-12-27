@@ -239,6 +239,8 @@ async def _read_zernio(connection: dict, state: dict) -> None:
     accounts = [row async for page in api.pages('/accounts', platform='whatsapp') for row in page['data']]
     for id in state.keys() - {row['id'] for row in accounts}:
         del state[id]
+    if not accounts:
+        state['none'] = {'waiting': {}, 'read_at': int(time())}  # An empty state would mean that it was never read.
     connected = {row['id']: state.setdefault(row['id'], {'waiting': {}}) for row in accounts if row['status'] == 'connected'}
     for id, part in connected.items():
         try:

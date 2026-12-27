@@ -515,14 +515,20 @@ async def _check_rounds():
         begin = START + 3 * DAY
         w.clock.set(begin)
         w.zernio.chat('d2', (begin, 'Halo?'), phone='6281200000001', account='nomor-2')
+        w.zernio.chat('d3', (begin, 'Halo?'), phone='6281200000002', account='nomor-2')
+        w.erp.owns('101', '6281200000002', 42, 'PT Dua')
         await w.read(begin + MINUTE)
         w.clock.set(begin + HOUR)
         w.zernio.chat('d2', (begin, 'Halo?'), (begin + HOUR, 'Ya', 'human'), phone='6281200000001', account='nomor-2')
         w.zernio.broken = {'/conversations/d2/messages': 500}
         await w.read(begin + 2.8 * HOUR)
         await w.check(begin + 3 * HOUR)
-        assert '6281200000001' in await w.waits() and 'PT Satu' not in await w.notes()
-        w.zernio.broken = {}
+        assert '6281200000001' in await w.waits() and list(await w.notes()) == ['PT Dua']
+        # Zernio has no number any more, so nobody can wait there.
+        w.zernio.accounts = {}
+        await w.read(begin + 3.2 * HOUR)
+        await w.check(begin + 4 * HOUR)
+        assert await w.notes() == {}
 
         # Two workers: one round.
         w.clock.set(w.clock.now + 2 * TEN)
