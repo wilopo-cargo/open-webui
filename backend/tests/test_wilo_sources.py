@@ -15,7 +15,7 @@ from test_wilo_work import DAY, HOUR, MODEL, NEXT, NS, SIGNED_IN, START, World, 
 MONDAY = START.replace(day=11)
 ALL = (
     'invoice_overdue', 'invoice_due', 'quiet_customer', 'deal_late', 'lead_idle', 'finance_cleanup', 'container_delayed',
-    'container_arrived', 'no_owner', 'wa_waiting',
+    'container_arrived', 'no_owner',
 )
 
 
@@ -162,7 +162,6 @@ async def _check_notes():
             'deal_late': (row(3, label='Budi', customer=''), 'Budi', 'perkiraan transaksinya 2 Jan', 'lead/3/show'),
             'lead_idle': (row(4, label=''), 'Nomor 4', 'terakhir 2 Jan', 'lead/4/show'),
             'finance_cleanup': (row(5, state='part_paid'), 'INV-5 PT Contoh', 'baru dibayar sebagian, jatuh tempo 2 Jan', 'invoice/5/show'),
-            'wa_waiting': (row(9, label='', state='2027-01-08T08:05:09+07:00', date='2027-01-08'), 'PT Contoh', 'menunggu sejak 8 Jan pukul 08.05', 'customer/9/show'),
             'container_delayed': (row(6, label='TEMU123', state='Delay di pelabuhan', count=3), 'TEMU123', 'Delay di pelabuhan, 3 customer kamu', 'container/6'),
             'container_arrived': (row(7, label='TEMU9', state='', count=2, owing=1), 'TEMU9', 'tiba 2 Jan, 2 customer kamu, 1 masih punya tagihan', 'container/7'),
             'no_owner': (row(8, label='', state='', count=4), 'PT Contoh', 'transaksi terakhir 2 Jan, 4 invoice lewat jatuh tempo', 'customer/8/show'),
@@ -176,7 +175,7 @@ async def _check_notes():
             [item] = seen[name]['rows']
             assert (item['title'], item['note'], item['url']) == (title, note, f'https://work.wilopocargo.com/{page}'), name
         # Urgent things come first.
-        assert list(seen)[:2] == ['wa_waiting', 'container_delayed']
+        assert list(seen)[0] == 'container_delayed'
         # What MySQL or a public form can hold must not break the rest: an impossible day, a NUL, or a name like a citation.
         w.erp.give('101', 'invoice_due', row(1, state='', date='0000-00-00'))
         w.erp.give('101', 'deal_late', row(3, label='Bu\x00di'))
@@ -328,7 +327,7 @@ async def _check_brief():
         await w.check()
         first = await w.brief(posts=False)
         assert first == (
-            'Yang baru di V3 untuk kamu:\n\n'
+            'Yang baru untuk kamu:\n\n'
             '- Invoice lewat jatuh tempo (4): [INV-1 PT \\*Contoh\\*](https://work.wilopocargo.com/invoice/1/show) '
             'lewat 1-30 hari, jatuh tempo 2 Jan; [INV-2 PT Contoh](https://work.wilopocargo.com/invoice/2/show) '
             'lewat 1-30 hari, jatuh tempo 2 Jan; 2 lainnya\n'
@@ -357,7 +356,7 @@ async def _check_brief():
         assert 'Kontainer terlambat (1): [TEMU1](https://work.wilopocargo.com/container/30) Delay \\*resmi\\*, 1' in await w.brief()
         await w.check(MONDAY)
         assert await w.brief() == (
-            'Yang baru di V3 untuk kamu:\n\n- Customer sudah lama tidak kirim (1): '
+            'Yang baru untuk kamu:\n\n- Customer sudah lama tidak kirim (1): '
             '[PT Diam](https://work.wilopocargo.com/customer/20/show) kiriman terakhir 2 Jan'
         )
 
@@ -415,10 +414,10 @@ async def _check_brief():
         ):
             assert await morning(9, connected=google) == ['Dua email baru.']
         [text] = await morning(9)
-        assert text.index('Permintaan V3') < text.index('Yang baru di V3 untuk kamu:') and 'INV-50 PT Contoh' in text
+        assert text.index('Permintaan V3') < text.index('Yang baru untuk kamu:') and 'INV-50 PT Contoh' in text
         await w.check(MONDAY.replace(hour=7))
         [text] = await morning(11)
-        assert 'Permintaan V3' in text and 'Yang baru di V3' not in text
+        assert 'Permintaan V3' in text and 'Yang baru' not in text
 
     async with Shop() as w:
         # What comes only on Monday does not have to wait a week because the other days brought a lot.

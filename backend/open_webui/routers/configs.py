@@ -66,7 +66,8 @@ from open_webui.utils.wilo_ask import QUESTIONS_KEY
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY
 from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
 from open_webui.utils.wilo_tips import TIPS_KEY
-from open_webui.utils.wilo_sources import SOURCES, SOURCES_KEY, Mode, sources_report, wilo_people
+from open_webui.utils.wilo_sources import SOURCES, SOURCES_KEY, WAITING, Mode, sources_report, wilo_people
+from open_webui.utils.wilo_waiting import channels_report, forget_channels, shared_connections
 from open_webui.utils.wilo_work import REQUESTS_KEY, RequestsMode, requests_mode
 from pydantic import (
     AliasChoices,
@@ -270,11 +271,12 @@ async def set_wilo_requests(request: Request, form_data: WiloRequestsForm, user=
 class WiloSourceForm(BaseModel):
     mode: Mode
     testers: list[str] = Field(default=[], max_length=50)  # Who sees it while it is tested.
+    connections: list[str] = Field(default=[], max_length=10)  # Where Wilo reads WhatsApp. Other sources have none.
 
 
 @router.get('/wilo/sources')
 async def get_wilo_sources(user=Depends(get_admin_user)):
-    return {'sources': await sources_report(), 'people': await wilo_people()}
+    return {'sources': await sources_report(), 'people': await wilo_people(), 'connections': await channels_report()}
 
 
 @router.post('/wilo/sources')
@@ -282,6 +284,11 @@ async def set_wilo_sources(request: Request, form_data: dict[str, WiloSourceForm
     if not form_data.keys() <= SOURCES.keys():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Unknown source.')
     saved = await Config.get(SOURCES_KEY) or {}
+    if waiting := form_data.get(WAITING):
+        # One that was removed since the page was opened must not stop the admin from saving.
+        shared = await shared_connections()
+        waiting.connections = [id for id in waiting.connections if id in shared]
+        await forget_channels(waiting.connections if waiting.mode != 'off' else [])
     await Config.upsert({SOURCES_KEY: {**saved, **{name: form.model_dump() for name, form in form_data.items()}}})
     await publish_event(
         request, EVENTS.CONFIG_UPDATED, actor=user, subject_id='wilo', subject_type='config', data={'keys': [SOURCES_KEY]}

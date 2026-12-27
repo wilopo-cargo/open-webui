@@ -144,6 +144,17 @@ class WiloDevice(Base):
     created_at = Column(BigInteger, nullable=False)
 
 
+class WiloChannel(Base):
+    """Who waits for an answer in one WhatsApp connection, as Wilo last read it. Never what they wrote."""
+
+    __tablename__ = 'wilo_channel'
+
+    id = Column(Text, primary_key=True)  # The MCP connection.
+    next_read_at = Column(BigInteger, nullable=False)  # Moving this forward is also the claim.
+    # By number: when it was read, who waits since when, by phone number or by the group's name, and where to go on.
+    state = Column(JSON, nullable=False)
+
+
 class WiloAction(Base):
     """Something that a chat did in V3, after this person approved exactly these values."""
 

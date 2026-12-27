@@ -1,5 +1,6 @@
-"""More work from ERP, such as overdue invoices. Each source is switched on by itself, after people tested it."""
+"""More work, such as overdue invoices in ERP. Each source is switched on by itself, after people tested it."""
 
+import asyncio
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from open_webui.models.wilo import WiloEmployee, WiloItem
 from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_targets import DAY, day_text
+from open_webui.utils.wilo_waiting import WAITING, waiting_customers
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ _BRIEF_LINES = 5
 _NAMED = 2  # How many items a line in the brief names.
 _REASONS = 5
 _STATS = 30 * DAY
+_MATCH_SECONDS = 4  # For whose customers the chats are, after at most 15 for everything else.
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ class Source:
 
 
 SOURCES = {
-    'wa_waiting': Source('Customer menunggu balasan WhatsApp', 'customer/{}/show', 'urgent', 'customer'),
+    WAITING: Source('Customer menunggu balasan WhatsApp', 'customer/{}/show', 'urgent', 'customer'),
     'container_delayed': Source(
         'Kontainer terlambat', 'container/{}', 'urgent', 'label', 'Customernya sudah dapat broadcast dari V3.'
     ),
@@ -88,6 +91,7 @@ class _Answer(BaseModel):
     status: Literal['ok', 'not_permitted', 'failed']
     truncated: bool
     items: list[_Item]
+    kept: list[str] = []  # Items whose key begins with one of these could not be checked now.
 
 
 class WorkItems(BaseModel):
@@ -110,20 +114,31 @@ async def source_modes(user_id: str) -> dict[str, Mode]:
 
 async def read_sources(client, specs: list[dict], user_id: str) -> WorkItems | None:
     """Ask ERP for the sources this person gets. None when there is nothing to ask, or ERP has no such tool yet."""
-    spec = next((spec for spec in specs if spec['name'] == 'work_items'), None)
-    if not spec or not (modes := await source_modes(user_id)):
-        return None
+    tools, modes, answer = {spec['name']: spec for spec in specs}, await source_modes(user_id), None
     # An older ERP refuses the whole question when it does not know one of them.
-    known = spec['parameters']['properties']['sources']['items']['enum']
-    if not (wanted := [name for name in modes if name in known]):
-        return None
-    result = await client.call_tool_raw('work_items', {'sources': wanted})
-    if result.get('isError'):
-        raise ValueError('ERP could not list the work items')
-    # Names of leads come from a public form, and Postgres refuses some characters that MySQL keeps.
-    answer = WorkItems.model_validate(sanitize_data_for_db(result.get('structuredContent')))
-    if not {part.source for part in answer.sources} <= set(wanted):
-        raise ValueError('ERP answered about another source')
+    known = tools['work_items']['parameters']['properties']['sources']['items']['enum'] if 'work_items' in tools else ()
+    if wanted := [name for name in modes if name in known and name != WAITING]:
+        result = await client.call_tool_raw('work_items', {'sources': wanted})
+        if result.get('isError'):
+            raise ValueError('ERP could not list the work items')
+        # Names of leads come from a public form, and Postgres refuses some characters that MySQL keeps.
+        answer = WorkItems.model_validate(sanitize_data_for_db(result.get('structuredContent')))
+        if not {part.source for part in answer.sources} <= set(wanted):
+            raise ValueError('ERP answered about another source')
+    if WAITING in modes and 'customer_match' in tools:
+        connections = (await Config.get(SOURCES_KEY))[WAITING].get('connections') or []
+        try:
+            async with asyncio.timeout(_MATCH_SECONDS):
+                employee_id, waiting = await waiting_customers(client, connections, datetime.now(WIB))
+            answer = answer or WorkItems(employee_id=employee_id, sources=[])
+            answer.sources.append(_Answer.model_validate(waiting))
+        except Exception as error:
+            if not answer:
+                raise
+            # The other sources are fine, so keep those. The next check asks again.
+            log.warning('Wilo could not match the WhatsApp chats: %s', type(error).__name__)
+    elif WAITING in modes and answer:
+        answer.sources.append(_Answer(source=WAITING, status='not_permitted', truncated=False, items=[]))
     return answer
 
 
@@ -135,12 +150,13 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
             return  # The account is gone, or this V3 login belongs to someone else.
         for part in answer.sources:
             if part.status == 'failed':
-                log.warning('Wilo: ERP could not read %s', part.source)
+                log.warning('Wilo: %s could not be read', part.source)
                 continue
             saved = {item.source_key: item for item in await db.scalars(
                 select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.source_key.startswith(f'{part.source}:'))
             )}
             seen, records = set(), {row.record_id for row in part.items}
+            kept = tuple(f'{part.source}:{key}' for key in part.kept)
             for rank, row in enumerate(part.items):
                 key = f'{part.source}:{row.key}'
                 seen.add(key)
@@ -158,7 +174,7 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
             for key, item in saved.items():
                 # Of a list that was cut off, nobody knows what happened to the rest, unless it is there in another state.
                 gone = not part.truncated or item.data['record_id'] in records
-                if key not in seen and item.status == 'open' and gone:
+                if key not in seen and not key.startswith(kept) and item.status == 'open' and gone:
                     item.status, item.done_at = 'done', now
         await db.commit()
 
@@ -197,7 +213,8 @@ def _note(name: str, data: dict, today: date) -> str:
             overdue = f', {data["count"]} invoice lewat jatuh tempo' if data['count'] else ''
             return f'transaksi terakhir {day}{overdue}'
         case 'wa_waiting':
-            return f'menunggu sejak {day} pukul {datetime.fromisoformat(data["state"]):%H.%M}'
+            group = f' di grup {data["label"]}' if data['label'] else ''
+            return f'menunggu sejak {day} pukul {datetime.fromisoformat(data["state"]):%H.%M}{group}'
 
 
 def _open(items, modes: dict[str, Mode], now: int) -> dict[str, list[WiloItem]]:
@@ -275,7 +292,7 @@ async def brief_sources(user_id: str, now: datetime, activity: dict) -> str | No
         return None
     activity['telling'] = [item.id for rows in shown.values() for item in rows]
     more = '\n- Yang lain ada di Aktivitas' if len(found) > len(shown) else ''
-    return 'Yang baru di V3 untuk kamu:\n\n' + '\n'.join(_lines(shown, now)) + more
+    return 'Yang baru untuk kamu:\n\n' + '\n'.join(_lines(shown, now)) + more
 
 
 async def urgent_sources(user_id: str | None = None) -> dict[str, Mode]:
@@ -358,7 +375,8 @@ async def sources_report() -> list[dict]:
     return [
         {
             'source': name, 'title': source.title, 'mode': (saved.get(name) or {}).get('mode', 'off'),
-            'testers': (saved.get(name) or {}).get('testers', []), 'seen': seen[name],
+            'testers': (saved.get(name) or {}).get('testers', []),
+            'connections': (saved.get(name) or {}).get('connections', []), 'seen': seen[name],
             'right': verdicts[name, 'right'], 'wrong': verdicts[name, 'wrong'], 'reasons': reasons[name],
         }
         for name, source in SOURCES.items()

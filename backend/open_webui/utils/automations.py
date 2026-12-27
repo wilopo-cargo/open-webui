@@ -165,6 +165,10 @@ async def scheduler_worker_loop(app) -> None:
                 for chat_id, claim_id in await claim_due_wilo_briefs(time.time_ns()):
                     asyncio.create_task(execute_wilo_brief(app, chat_id, claim_id))
 
+                from open_webui.utils.wilo_waiting import read_due_chats
+
+                asyncio.create_task(read_due_chats(app))
+
                 from open_webui.utils.wilo_work import check_due_requests
 
                 asyncio.create_task(check_due_requests(app))
