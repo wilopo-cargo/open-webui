@@ -338,10 +338,21 @@ async def connect_wilo_gmail_chat(request, user, model, chat_id, connection, eve
         raise
 
 
-async def _read(source, toolkit, arguments, *, event_caller=None):
+async def _read(source, toolkit, arguments, *, event_caller=None, can_ask=True):
     url, tool, _ = _GOOGLE_SERVERS[toolkit]
     interactive = toolkit == 'gmail' and event_caller is not None
-    client = MCPClient(event_caller=event_caller, server_name='Gmail') if interactive else MCPClient()
+    asked = False
+
+    async def nobody_there(_event):
+        nonlocal asked
+        asked = True
+        return {'action': 'cancel'}
+
+    if interactive:
+        client = MCPClient(event_caller=event_caller, server_name='Gmail')
+    else:
+        # Google follows someone's saved "Always allow" for Gmail only for an app that says it can ask them.
+        client = MCPClient(event_caller=nobody_there if toolkit == 'gmail' and can_ask else None)
     try:
         async with asyncio.timeout(150 if interactive else 15):
             await client.connect(
@@ -362,10 +373,13 @@ async def _read(source, toolkit, arguments, *, event_caller=None):
             raise ValueError
         return data
     except Exception:
-        # Do not expose the OAuth token, RPC arguments or returned preview data.
-        raise ValueError('Wilo Google read failed') from None
+        if not asked:
+            # Do not expose the OAuth token, RPC arguments or returned preview data.
+            raise ValueError('Wilo Google read failed') from None
     finally:
         await client.disconnect()
+    # Nothing saved yet, and nobody is there to ask. Read what Google gives without approval.
+    return await _read(source, toolkit, arguments, can_ask=False)
 
 
 async def interactive_connections(request, user, model, *, toolkit=None):
