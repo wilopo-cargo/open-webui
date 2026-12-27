@@ -15,7 +15,8 @@ export type PyodideOutput = {
 export async function uploadGeneratedFiles(
 	output: PyodideOutput,
 	token: string,
-	maxFileSizeMB?: number | null
+	maxFileSizeMB?: number | null,
+	chatId?: string | null
 ) {
 	const files: GeneratedDownload[] = [];
 	const errors: string[] = Array.isArray(output.file_errors) && output.file_errors.every((error) => typeof error === 'string')
@@ -45,7 +46,7 @@ export async function uploadGeneratedFiles(
 			const uploaded = await uploadFile(
 				token,
 				new File([file.data], file.name.split('/').at(-1)!, { type: 'application/octet-stream' }),
-				null,
+				chatId ? { chat_id: chatId } : null,
 				false,
 				false
 			);

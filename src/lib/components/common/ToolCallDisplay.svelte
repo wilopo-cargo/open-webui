@@ -52,6 +52,7 @@
 	export let allowEmbeds = false;
 	export let className = '';
 	export let resolvable = false;
+	export let composerApprovalCallId: string | null = null;
 	export let resolving = false;
 	export let onResolve: (approved: boolean) => void = () => {};
 
@@ -353,7 +354,7 @@
 					{/if}
 				</div>
 
-				{#if needsApproval && !isAskUser}
+				{#if needsApproval && attributes.id !== composerApprovalCallId}
 					<span class="flex gap-1 shrink-0">
 						<button
 							type="button"

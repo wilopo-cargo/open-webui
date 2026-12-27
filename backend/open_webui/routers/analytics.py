@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_session
 from open_webui.models.chat_messages import ChatMessageModel, ChatMessages
 from open_webui.models.chats import Chats
@@ -137,6 +138,8 @@ async def get_messages(
 ):
     """Query messages with filters."""
     if chat_id:
+        if not await Chats.chat_exists_for_viewer(chat_id, user.id, db=db):
+            raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
         return await ChatMessages.get_messages_by_chat_id(chat_id=chat_id, db=db)
     elif model_id:
         return await ChatMessages.get_messages_by_model_id(
@@ -146,9 +149,12 @@ async def get_messages(
             skip=skip,
             limit=limit,
             db=db,
+            viewer_id=user.id,
         )
     elif user_id:
-        return await ChatMessages.get_messages_by_user_id(user_id=user_id, skip=skip, limit=limit, db=db)
+        return await ChatMessages.get_messages_by_user_id(
+            user_id=user_id, skip=skip, limit=limit, db=db, viewer_id=user.id
+        )
     else:
         # Return empty if no filter specified
         return []
@@ -336,6 +342,7 @@ async def get_model_chats(
 
     result = await Chats.get_chats_by_model_id(
         model_id=model_id,
+        viewer_id=user.id,
         filter=filter,
         skip=skip,
         limit=limit,
@@ -390,6 +397,7 @@ async def get_model_overview(
         skip=0,
         limit=10000,  # Get all chats
         db=db,
+        viewer_id=user.id,
     )
 
     history_rows = await Feedbacks.get_model_feedback_counts_by_day(
@@ -433,7 +441,7 @@ async def get_model_overview(
     # Get chat tags
     tag_counts: dict[str, int] = defaultdict(int)
     if chat_ids:
-        for tags in (await Tags.get_tags_by_resources('chat', list(chat_ids), db=db)).values():
+        for tags in (await Tags.get_tags_by_resources('chat', chat_ids, db=db)).values():
             for tag in tags:
                 tag_counts[tag['id']] += 1
 
@@ -476,6 +484,7 @@ async def get_sessions(
         raise HTTPException(400, detail='Minimum tokens must be below maximum tokens')
     return await list_sessions(
         db,
+        viewer_id=user.id,
         start_date=start_date,
         end_date=end_date,
         group_id=group_id,
@@ -507,7 +516,7 @@ async def get_session_messages(
 
     validate_session_range(start_date, end_date)
     result = await session_messages(
-        db, chat_id, start_date=start_date, end_date=end_date, group_id=group_id, skip=skip, limit=limit
+        db, chat_id, viewer_id=user.id, start_date=start_date, end_date=end_date, group_id=group_id, skip=skip, limit=limit
     )
     if result is None:
         raise HTTPException(404, detail='Session not found in this range')
@@ -530,7 +539,11 @@ async def get_session_events(
 
     validate_session_range(start_date, end_date)
     result = await message_events(
-        db, chat_id, message_id, start_date=start_date, end_date=end_date, group_id=group_id, skip=skip, limit=limit
+        db,
+        chat_id,
+        message_id,
+        viewer_id=user.id,
+        start_date=start_date, end_date=end_date, group_id=group_id, skip=skip, limit=limit
     )
     if result is None:
         raise HTTPException(404, detail='Message not found in this session')
@@ -556,6 +569,7 @@ async def get_session_trace(
     result = await session_trace(
         db,
         chat_id,
+        viewer_id=user.id,
         start_date=start_date,
         end_date=end_date,
         group_id=group_id,

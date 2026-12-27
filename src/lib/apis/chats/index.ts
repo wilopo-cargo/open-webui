@@ -66,12 +66,218 @@ export const updateChatConfig = async (token: string, config: object) => {
 	return res;
 };
 
-export type WiloToolkit = 'gmail' | 'googlecalendar';
+export const WILO_TOOLKITS = {
+	gmail: 'Gmail',
+	googlecalendar: 'Google Calendar',
+	googlesheets: 'Google Sheets',
+	erp: 'ERP'
+};
+export type WiloToolkit = keyof typeof WILO_TOOLKITS;
 export type WiloAction = { toolkit: WiloToolkit; action: 'connect' | 'reconnect' };
 export type WiloBrief = 'new' | 'enabled' | 'paused';
 type WiloStatus = { wilo_brief: WiloBrief; actions: WiloAction[] };
 export type WiloFollowUp = { id: string; text: string; done: boolean };
+export type WiloRequest = {
+	id: string;
+	title: string;
+	person: string;
+	since: number;
+	done_at: number | null;
+	url: string;
+	due: string | null;
+	late: boolean;
+};
+export type WiloScore = { on_time: number; late: number; unknown: number; excluded: number };
+type WiloPromise = {
+	team: string;
+	due_days: number;
+	goal: number;
+	period: 'week' | 'month';
+	helps: string | null; // The company target it helps.
+};
+export type WiloTarget = WiloPromise & {
+	now: WiloScore;
+	before: (WiloScore & WiloPromise) | null;
+	next: { starts_on: string; goal: null } | ({ starts_on: string } & WiloPromise) | null;
+};
+// A target for a number in V3 or a sheet. The texts are ready to show, because the brief uses the same ones.
+export type WiloNumber = {
+	id: string;
+	name: string;
+	team: string;
+	company: boolean;
+	goal: string;
+	now: string | null;
+	reached: boolean | null;
+	before: string | null;
+	from: string;
+	url: string | null;
+	partial: boolean; // V3 counted only the customers assigned to the person who set it.
+	set_by: string;
+	read_at: number | null;
+	problem: string | null;
+	starts_on: string | null; // Set while it still has to start.
+	ends_on: string | null;
+	helps: string | null; // The company target it helps.
+	helped_by: string[];
+	waiting: boolean; // A proposal for the company.
+	may_confirm: boolean;
+};
+export type WiloTeam = {
+	id: string;
+	name: string;
+	target: WiloTarget | null;
+	people: {
+		id: string;
+		name: string;
+		checked_at: number | null;
+		open: number;
+		score: WiloScore | null;
+	}[];
+	late: WiloCase[]; // Past the deadline and still open.
+	settled: WiloCase[]; // Finished too late, or taken out of the score. This period and the one before.
+};
+// Work from another place in V3, such as overdue invoices. The texts are ready to show.
+export type WiloWork = {
+	id: string;
+	title: string;
+	note: string;
+	url: string;
+	verdict: 'right' | 'wrong' | null; // What this person said about it.
+};
+export type WiloSource = {
+	source: string;
+	title: string;
+	testing: boolean; // Only the people who test it see it.
+	count: number;
+	rows: WiloWork[];
+};
+// What a browser needs for notifications, and the ones of this person that have them.
+export type WiloQuestion = {
+	id: string;
+	text: string;
+	mine: boolean;
+	person: string; // Who has to answer it, or who asked.
+	asked_at: number;
+	answer: string | null;
+	answered_at: number | null;
+};
+export type WiloApproved = {
+	id: string;
+	title: string;
+	status: 'done' | 'refused' | 'unknown';
+	at: number;
+	asked: boolean; // False when a rule allowed it.
+};
+export type WiloRules = {
+	rules: { tool: string; title: string; daily_max: number; until: string; used: number }[];
+	offers: { tool: string; title: string; times: number }[]; // What they approved often enough to stop asking.
+};
+export type WiloPush = { key: string; devices: string[]; chat: string };
+type WiloExclusion = { excluded_by: string | null; why: string | null };
+export type WiloCase = WiloExclusion & {
+	id: string;
+	title: string;
+	person: string;
+	due: string;
+	url: string;
+	done: boolean;
+	may_exclude: boolean;
+};
+export type WiloBlocker = {
+	id: string;
+	item_id: string | null;
+	reason: string;
+	asked: boolean; // A division head asks another division. The others go to someone's own leader.
+	text: string;
+	title: string | null;
+	url: string | null;
+	mine: boolean;
+	author: string;
+	shared_at: number;
+	status: 'shared' | 'confirmed' | 'rejected' | 'resolved';
+	open: boolean;
+	late: boolean; // One working day passed without an answer.
+	waits_for: string;
+	answered_by: string | null;
+	why: string | null;
+	may_answer: boolean;
+};
+export type WiloBlockers = {
+	reasons: Record<string, string>;
+	audience: string | null; // Who will read what this person shares. Null when nobody can.
+	divisions: { id: string; name: string; audience: string }[]; // Which ones this person may ask for help.
+	rows: WiloBlocker[];
+};
+export type WiloDraft = {
+	id: string;
+	text: string;
+	reason: string | null; // Set when it is a blocker and not a tip.
+	created_at: number;
+};
+export type WiloTip = {
+	id: string;
+	text: string;
+	author: string;
+	mine: boolean;
+	team: string;
+	shared_at: number;
+	checked_by: string | null;
+	wrong_by: string | null; // Wilo does not use it until it is corrected.
+	wrong_why: string | null;
+	may_check: boolean;
+	may_change: boolean;
+};
+export type WiloTips = {
+	audience: string | null; // Who will read what this person shares. Null when Wilo cannot tell.
+	drafts: WiloDraft[];
+	solved: string[]; // Their ended blockers that have no tip yet.
+	total: number; // How many this person can read. The newest are in the list.
+	tips: WiloTip[];
+	// For the leaders of a division: which other teams read its tips too.
+	open_to: { id: string; name: string; teams: { id: string; name: string; reads: boolean }[] }[];
+};
+export type WiloKnownTip = { id: string; text: string; author: string; date: string };
+type WiloTipShare = {
+	text: string;
+	audience: string;
+	draft_id?: string;
+	blocker_id?: string;
+	reason?: string;
+};
+type WiloTipChange = {
+	change: 'right' | 'wrong' | 'edit' | 'remove';
+	seen: string;
+	seen_why: string | null;
+	text?: string;
+};
+export type WiloShared = Pick<WiloActivity, 'blockers' | 'tips'>;
+type WiloBlockerShare = { text: string; audience: string } & (
+	| { item_id: string; reason: string }
+	| { to_team: string }
+);
+type WiloBlockerAnswer = { answer: 'confirmed' | 'rejected' | 'resolved'; why?: string };
 export type WiloActivity = {
+	requests: {
+		signed_in: boolean;
+		listed: boolean; // False hides the saved titles until the next check.
+		checked_at: number | null;
+		since: number | null;
+		open: WiloRequest[];
+		done_this_week: number;
+		made: WiloRequest[];
+		target: WiloTarget | null;
+		cases: (WiloRequest & WiloExclusion & { state: 'on_time' | 'late' | 'unknown' | 'excluded' })[];
+		sources: WiloSource[];
+	} | null;
+	teams?: WiloTeam[]; // Only when asked for.
+	numbers?: WiloNumber[]; // Comes with the teams.
+	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
+	tips?: WiloTips | null; // The same.
+	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
+	actions?: WiloApproved[]; // Comes with the teams. What they approved in V3 lately.
+	rules?: WiloRules | null; // Comes with the teams. Null while switched off.
+	questions?: WiloQuestion[] | null; // The same.
 	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
@@ -89,7 +295,20 @@ async function wiloRequest<T>(
 	token: string,
 	path: string,
 	method: 'GET' | 'POST',
-	body?: { enabled: boolean } | WiloActivityUpdate,
+	body?:
+		| { enabled: boolean }
+		| { why: string | null }
+		| WiloActivityUpdate
+		| WiloBlockerShare
+		| WiloBlockerAnswer
+		| WiloTipShare
+		| WiloTipChange
+		| { text: string }
+		| { answer: string | null }
+		| { tool: string; daily_max: number | null; days?: number }
+		| { verdict: 'right' | 'wrong'; why: string }
+		| { endpoint: string; on: boolean }
+		| { team_id: string; reader: string; reads: boolean },
 	signal?: AbortSignal
 ): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo/${path}`, {
@@ -99,7 +318,12 @@ async function wiloRequest<T>(
 		cache: 'no-store',
 		signal
 	});
-	if (!response.ok) throw new Error('Wilo unavailable', { cause: response.status });
+	if (!response.ok) {
+		const detail = (await response.json().catch(() => null))?.detail;
+		throw new Error(typeof detail === 'string' ? detail : 'Wilo unavailable', {
+			cause: response.status
+		});
+	}
 	return response.json();
 }
 
@@ -110,13 +334,109 @@ export const connectWilo = (token: string, toolkit: WiloToolkit) =>
 	wiloRequest<{ redirect_url: string }>(token, `connect/${toolkit}`, 'POST');
 export const setWiloBrief = (token: string, enabled: boolean) =>
 	wiloRequest<{ wilo_brief: WiloBrief }>(token, 'brief', 'POST', { enabled });
-export const getWiloActivity = (token: string, signal: AbortSignal) =>
-	wiloRequest<WiloActivity>(token, 'activity', 'GET', undefined, signal);
+export const getWiloActivity = (token: string, signal: AbortSignal, teams: boolean) =>
+	wiloRequest<WiloActivity>(token, `activity?teams=${teams}`, 'GET', undefined, signal);
 export const updateWiloActivity = (
 	token: string,
 	update: WiloActivityUpdate,
 	signal: AbortSignal
-) => wiloRequest<WiloActivity>(token, 'activity', 'POST', update, signal);
+) => wiloRequest<Omit<WiloActivity, 'requests' | 'teams'>>(token, 'activity', 'POST', update, signal);
+
+export const shareWiloBlocker = (token: string, blocker: WiloBlockerShare) =>
+	wiloRequest<WiloShared>(token, 'blockers', 'POST', blocker, AbortSignal.timeout(10000));
+export const answerWiloBlocker = (token: string, id: string, answer: WiloBlockerAnswer) =>
+	wiloRequest<WiloShared>(
+		token,
+		`blockers/${encodeURIComponent(id)}`,
+		'POST',
+		answer,
+		AbortSignal.timeout(10000)
+	);
+
+export const shareWiloTip = (token: string, tip: WiloTipShare) =>
+	wiloRequest<WiloShared>(token, 'tips', 'POST', tip, AbortSignal.timeout(10000));
+export const getKnownWiloTips = (token: string, text: string) =>
+	wiloRequest<WiloKnownTip[]>(token, 'tips/known', 'POST', { text }, AbortSignal.timeout(10000));
+export const findWiloTips = (token: string, find: string) =>
+	wiloRequest<WiloTips | null>(
+		token,
+		`tips?find=${encodeURIComponent(find)}`,
+		'GET',
+		undefined,
+		AbortSignal.timeout(10000)
+	);
+export const setWiloTipReader = (token: string, team_id: string, reader: string, reads: boolean) =>
+	wiloRequest<WiloShared>(
+		token,
+		'tips/readers',
+		'POST',
+		{ team_id, reader, reads },
+		AbortSignal.timeout(10000)
+	);
+export const changeWiloTip = (token: string, id: string, change: WiloTipChange) =>
+	wiloRequest<WiloShared>(
+		token,
+		`tips/${encodeURIComponent(id)}`,
+		'POST',
+		change,
+		AbortSignal.timeout(10000)
+	);
+
+export const setWiloDevice = (token: string, endpoint: string, on: boolean) =>
+	wiloRequest<{ push: WiloPush | null }>(token, 'devices', 'POST', { endpoint, on }, AbortSignal.timeout(10000));
+
+export const judgeWiloWork = (
+	token: string,
+	id: string,
+	verdict: 'right' | 'wrong',
+	why: string
+) =>
+	wiloRequest<Pick<WiloActivity, 'requests'>>(
+		token,
+		`items/${encodeURIComponent(id)}`,
+		'POST',
+		{ verdict, why },
+		AbortSignal.timeout(10000)
+	);
+
+/** Let Wilo do one kind of action without asking. Without a daily maximum it asks again. */
+export const setWiloRule = (token: string, tool: string, daily_max: number | null, days?: number) =>
+	wiloRequest<Pick<WiloActivity, 'rules'>>(
+		token,
+		'rules',
+		'POST',
+		{ tool, daily_max, days },
+		AbortSignal.timeout(10000)
+	);
+
+/** Answer a colleague, or take back your own question by answering null. */
+export const answerWiloQuestion = (token: string, id: string, answer: string | null) =>
+	wiloRequest<Pick<WiloActivity, 'questions'>>(
+		token,
+		`questions/${encodeURIComponent(id)}`,
+		'POST',
+		{ answer },
+		AbortSignal.timeout(10000)
+	);
+
+export const answerWiloProposal = (token: string, id: string, answer: 'confirmed' | 'rejected') =>
+	wiloRequest<Pick<WiloActivity, 'numbers'>>(
+		token,
+		`numbers/${encodeURIComponent(id)}`,
+		'POST',
+		{ answer },
+		AbortSignal.timeout(10000)
+	);
+
+// Takes a late request out of the score. Without a reason it counts again.
+export const excludeWiloCase = (token: string, id: string, why: string | null) =>
+	wiloRequest<WiloTeam[]>(
+		token,
+		`cases/${encodeURIComponent(id)}`,
+		'POST',
+		{ why },
+		AbortSignal.timeout(10000)
+	);
 
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {
@@ -1567,7 +1887,7 @@ export const resolveChatMessageToolCall = async (
 	messageId: string,
 	callId: string,
 	action: 'approve' | 'reject' | 'answer',
-	options: { answers?: unknown; timed_out?: boolean } = {}
+	options: { answers?: unknown; timed_out?: boolean; title?: string; arguments?: unknown } = {}
 ) => {
 	let error = null;
 

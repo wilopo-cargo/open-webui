@@ -171,6 +171,7 @@ def resource_queries(user, user_groups, config, admin_access=True):
     from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
     from open_webui.models.access_grants import AccessGrants
     from open_webui.models.channels import ChannelMember
+    from open_webui.models.chats import wilo_chat_scope
     from open_webui.models.folders import Folder
     from open_webui.models.shared_chats import SharedChat
     from open_webui.utils.access_control import combine_permissions, fill_missing_permissions
@@ -214,9 +215,8 @@ def resource_queries(user, user_groups, config, admin_access=True):
             allowed = or_(allowed, model.folder_id.in_(select(folders.c.id)))
         queries[kind] = select(model.id).where(allowed)
     chat = models['chat']
-    if admin and ENABLE_ADMIN_CHAT_ACCESS:
-        queries['chat'] = select(chat.id)
-    else:
+    visible_chats = select(chat.id).where(wilo_chat_scope(user.id))
+    if not (admin and ENABLE_ADMIN_CHAT_ACCESS):
         # Check the grant first so only snapshots shared with this user get parsed.
         share_mode = case((grant('shared_chat', SharedChat.chat_id), SharedChat.chat['share_mode'].as_string()))
         chats = union(
@@ -224,8 +224,9 @@ def resource_queries(user, user_groups, config, admin_access=True):
             select(chat.id).where(true() if admin else false(), chat.meta['internal'].as_boolean().is_(True)),
             select(SharedChat.chat_id).where(share_mode == 'continue'),
             select(chat.id).where(chat.folder_id.in_(select(folders.c.id))),
-        ).subquery()
-        queries['chat'] = select(chats.c.id)
+        )
+        visible_chats = visible_chats.where(chat.id.in_(chats))
+    queries['chat'] = visible_chats
     if enabled('channels'):
         channel = models['channel']
         member = (

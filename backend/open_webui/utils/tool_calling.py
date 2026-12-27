@@ -51,6 +51,7 @@ def add_tool_call_metadata(tools, *, labels=False, approval=False, language='Eng
             markers['display_labels'] = True
         if (
             approval
+            and not tool.get('mcp_approval_target')
             and not tool.get('approval_review')
             and '__approval__' not in properties
             and tool.get('tool_id') != 'builtin:search_tools'

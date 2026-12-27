@@ -201,6 +201,21 @@ async def list_run_ids_by_item_id(redis, id):
     return list(item_runs.get(id, []))
 
 
+async def get_run_item_ids(redis, run_ids: list[str]) -> dict[str, str]:
+    if not run_ids:
+        return {}
+    if redis:
+        item_ids = await redis.hmget(REDIS_RUNS_KEY, run_ids)
+        return {run_id: item_id for run_id, item_id in zip(run_ids, item_ids) if item_id}
+    wanted = set(run_ids)
+    return {
+        run_id: item_id
+        for item_id, ids in item_runs.items()
+        for run_id in ids
+        if run_id in wanted
+    }
+
+
 async def save_response_stream(
     redis,
     run_id: str | None,

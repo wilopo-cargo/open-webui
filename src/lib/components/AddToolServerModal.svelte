@@ -24,7 +24,7 @@
 		registerOAuthClient,
 		initiateOAuthRedirect
 	} from '$lib/apis/configs';
-	import { settings } from '$lib/stores';
+	import { settings, user } from '$lib/stores';
 	import AccessControlModal from '$lib/components/workspace/common/AccessControlModal.svelte';
 	import AccessButton from '$lib/components/common/AccessButton.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -77,6 +77,17 @@
 	];
 
 	let functionNameFilterList = '';
+	let alwaysAskTools = '';
+	const alwaysAskToolsId = `always-ask-tools-${uuidv4()}`;
+	$: canManageAlwaysAsk = $user?.role === 'admin' && type === 'mcp';
+	const getAlwaysAskTools = () => [
+		...new Set(
+			alwaysAskTools
+				.split(',')
+				.map((tool) => tool.trim())
+				.filter(Boolean)
+		)
+	];
 	let accessGrants = [];
 
 	let id = '';
@@ -516,10 +527,23 @@
 					return;
 				}
 
+				const importedAlwaysAskTools =
+					$user?.role === 'admin' && data.type === 'mcp'
+						? data.config?.always_ask_tools
+						: undefined;
+				if (
+					importedAlwaysAskTools !== undefined &&
+					(!Array.isArray(importedAlwaysAskTools) ||
+						importedAlwaysAskTools.some((tool: unknown) => typeof tool !== 'string'))
+				) {
+					throw new Error('Invalid always_ask_tools');
+				}
+
 				composioKey = '';
 				composioToolkitRows = [{ toolkit: '', tools: '', authConfigId: '' }];
 
 				type = data.type || 'openapi';
+				alwaysAskTools = importedAlwaysAskTools?.join(', ') ?? '';
 				if (data.url) url = data.url;
 
 				if (data.spec_type) spec_type = data.spec_type;
@@ -575,6 +599,7 @@
 						...(['', 'openapi'].includes(type) ? { forward_cookies: forwardCookies } : {}),
 						headers: headers ? JSON.parse(headers) : undefined,
 						key,
+						...(canManageAlwaysAsk ? { config: { always_ask_tools: getAlwaysAskTools() } } : {}),
 
 						info: {
 							id,
@@ -710,7 +735,8 @@
 			config: {
 				enable: enable,
 				function_name_filter_list: functionNameFilterList,
-				access_grants: accessGrants
+				access_grants: accessGrants,
+				...(canManageAlwaysAsk ? { always_ask_tools: getAlwaysAskTools() } : {})
 			},
 			info: {
 				id: id,
@@ -775,6 +801,10 @@
 		oauthResourceParameter = value?.info?.oauth_resource_parameter ?? 'auto';
 		enable = value?.config?.enable ?? true;
 		functionNameFilterList = value?.config?.function_name_filter_list ?? '';
+		alwaysAskTools =
+			type === 'mcp' && Array.isArray(value?.config?.always_ask_tools)
+				? value.config.always_ask_tools.join(', ')
+				: '';
 		accessGrants = value?.config?.access_grants ?? [];
 		if (value?.info?.id) {
 			await tick();
@@ -1503,6 +1533,30 @@
 										autocomplete="off"
 									/>
 								</div>
+							</div>
+						{/if}
+
+						{#if showAdvanced && canManageAlwaysAsk}
+							<div class="flex flex-col w-full mt-2">
+								<label for={alwaysAskToolsId} class="mb-0.5 text-xs text-base-500">
+									{$i18n.t('Always ask')}
+								</label>
+								<input
+									id={alwaysAskToolsId}
+									class={`w-full text-sm ${inputClass}`}
+									type="text"
+									bind:value={alwaysAskTools}
+									placeholder={$i18n.t('Enter comma-separated tool names')}
+									aria-describedby={`${alwaysAskToolsId}-description`}
+									autocomplete="off"
+									autocapitalize="off"
+									spellcheck={false}
+								/>
+								<p id={`${alwaysAskToolsId}-description`} class="mt-1 text-xs text-base-500">
+									{$i18n.t(
+										'Use exact tool names from the MCP server. Every listed tool requires approval in Full or Auto. Approve calls in chat only.'
+									)}
+								</p>
 							</div>
 						{/if}
 					</div>

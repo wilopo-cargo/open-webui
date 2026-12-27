@@ -418,7 +418,7 @@ def machine_headers(connection):
 
 
 async def find_machine_connection(user, machine_id, metadata=None, request=None):
-    from open_webui.models.chats import Chats
+    from open_webui.models.chats import Chats, is_foreign_wilo_chat
     from open_webui.models.users import UserModel, Users
     from open_webui.utils.access_control import has_connection_access
     from open_webui.utils.tether import get_machine_connections
@@ -428,6 +428,11 @@ async def find_machine_connection(user, machine_id, metadata=None, request=None)
     if not isinstance(user, UserModel):
         user = UserModel(**user)
     metadata = dict(metadata or {})
+    chat_id = metadata.get('chat_id')
+    saved_chat = isinstance(chat_id, str) and is_saved_chat_id(chat_id)
+    chat = await Chats.get_chat_metadata_by_id(chat_id) if saved_chat else None
+    if chat and is_foreign_wilo_chat(chat, user.id):
+        raise HTTPException(404, 'Chat not found')
 
     async def find_instance_user_connection(instance_user_id):
         # Another person's instance is reached as they would reach it, by whoever manages the machine.
@@ -442,16 +447,13 @@ async def find_machine_connection(user, machine_id, metadata=None, request=None)
     instance_user_id = metadata.pop('instance_user_id', None)
     if instance_user_id and instance_user_id != user.id:
         return await find_instance_user_connection(instance_user_id)
-    chat = None
     shared_session = None
     instance_user = user
-    chat_id = metadata.get('chat_id')
     folder_id = None
     if isinstance(chat_id, str) and chat_id.startswith(FOLDER_SESSION_ID_PREFIX):
         folder_id = get_folder_id_of_session(chat_id, user.id)
         await require_folder_panels(user, folder_id)
-    elif chat_id and is_saved_chat_id(chat_id):
-        chat = await Chats.get_chat_metadata_by_id(chat_id)
+    elif saved_chat:
         if chat is None or not await Chats.has_chat_access(chat_id, user, permission='write', chat=chat):
             if chat is None or not await has_machine_write_access(user, machine_id):
                 raise HTTPException(403, 'Chat access denied')

@@ -848,7 +848,7 @@ async def run_program(
     callable_names = [
         name
         for name, tool in __metadata__['tools'].items()
-        if name not in ('run_program', 'ask_user') and 'callable' in tool
+        if name not in ('run_program', 'ask_user') and 'callable' in tool and not tool.get('mcp_approval_target')
     ]
 
     async def call_tool(name: str, arguments: dict | None = None):

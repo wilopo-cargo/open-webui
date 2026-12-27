@@ -255,7 +255,7 @@ async def get_feedback_model_ids(user=Depends(get_admin_user), db: AsyncSession 
 
 @router.get('/feedbacks/all/ids', response_model=list[FeedbackIdResponse])
 async def get_all_feedback_ids(user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
-    return await Feedbacks.get_all_feedback_ids(db=db)
+    return await Feedbacks.get_all_feedback_ids(user.id, db=db)
 
 
 @router.delete('/feedbacks/all')
@@ -264,7 +264,7 @@ async def delete_all_feedbacks(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    success = await Feedbacks.delete_all_feedbacks(db=db)
+    success = await Feedbacks.delete_all_feedbacks(user.id, db=db)
     if success:
         await publish_event(
             request,
@@ -283,7 +283,7 @@ async def export_all_feedbacks(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await Feedbacks.get_all_feedbacks(model_id=model_id, start_date=start_date, end_date=end_date, db=db)
+    return await Feedbacks.get_all_feedbacks(user.id, model_id=model_id, start_date=start_date, end_date=end_date, db=db)
 
 
 PAGE_ITEM_COUNT = 30
@@ -344,7 +344,7 @@ async def get_feedbacks(
     if query:
         filter['query'] = query
 
-    result = await Feedbacks.get_feedback_items(filter=filter, skip=skip, limit=limit, db=db)
+    result = await Feedbacks.get_feedback_items(user.id, filter=filter, skip=skip, limit=limit, db=db)
     return result
 
 
@@ -374,10 +374,7 @@ async def create_feedback(
 
 @router.get('/feedback/{id}', response_model=FeedbackModel)
 async def get_feedback_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
-    if user.role == 'admin':
-        feedback = await Feedbacks.get_feedback_by_id(id=id, db=db)
-    else:
-        feedback = await Feedbacks.get_feedback_by_id_and_user_id(id=id, user_id=user.id, db=db)
+    feedback = await Feedbacks.get_feedback_by_id(id, user.id, db=db, admin_access=user.role == 'admin')
 
     if not feedback:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
@@ -393,10 +390,7 @@ async def update_feedback_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if user.role == 'admin':
-        feedback = await Feedbacks.update_feedback_by_id(id=id, form_data=form_data, db=db)
-    else:
-        feedback = await Feedbacks.update_feedback_by_id_and_user_id(id=id, user_id=user.id, form_data=form_data, db=db)
+    feedback = await Feedbacks.update_feedback_by_id(id, user.id, form_data, db=db, admin_access=user.role == 'admin')
 
     if not feedback:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
@@ -418,10 +412,7 @@ async def delete_feedback_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if user.role == 'admin':
-        success = await Feedbacks.delete_feedback_by_id(id=id, db=db)
-    else:
-        success = await Feedbacks.delete_feedback_by_id_and_user_id(id=id, user_id=user.id, db=db)
+    success = await Feedbacks.delete_feedback_by_id(id, user.id, db=db, admin_access=user.role == 'admin')
 
     if not success:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)

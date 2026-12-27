@@ -88,21 +88,18 @@ async def resolve_tool_approval_mode(value=None, *, is_channel_chat=False):
 
 
 def tool_permission_fingerprint(call, tool, params, metadata):
-    return hashlib.sha256(
-        JSONCodec.dumps(
-            {
-                'name': call.get('name'),
-                'tool_id': tool.get('tool_id'),
-                'type': tool.get('type'),
-                'spec': tool.get('spec'),
-                'arguments': params,
-                'machine_id': metadata.get('machine_id'),
-                'server_url': (tool.get('server') or {}).get('url'),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        ).encode()
-    ).hexdigest()
+    payload = {
+        'name': call.get('name'),
+        'tool_id': tool.get('tool_id'),
+        'type': tool.get('type'),
+        'spec': tool.get('spec'),
+        'arguments': params,
+        'machine_id': metadata.get('machine_id'),
+        'server_url': (tool.get('server') or {}).get('url'),
+    }
+    if target := tool.get('mcp_approval_target'):
+        payload['mcp_approval_target'] = target
+    return hashlib.sha256(JSONCodec.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def approval_required_from_call(call, tool):
@@ -115,11 +112,22 @@ def approval_required_from_call(call, tool):
 
 async def requires_tool_approval(form_data, metadata, call, tool, params):
     mode = metadata.get('params', {}).get('tool_approval_mode', 'full')
-    if mode == 'full' or (call.get('name') == 'ask_user' and tool.get('type') == 'builtin'):
+    forced = bool(tool.get('mcp_approval_target'))
+    if not forced and (mode == 'full' or (call.get('name') == 'ask_user' and tool.get('type') == 'builtin')):
         return False
     fingerprint = tool_permission_fingerprint(call, tool, params, metadata)
     previous_fingerprint = call.get('approval_fingerprint')
-    if call.get('approved') is True and (
+    if forced:
+        call['requires_explicit_approval'] = True
+        # Chat output is user-writable. Only the resolve endpoint can grant this call.
+        if previous_fingerprint == fingerprint and metadata.get('tool_approval_grant') == (
+            call.get('call_id'),
+            fingerprint,
+        ):
+            metadata.pop('tool_approval_grant')
+            call['approved'] = True
+            return False
+    elif call.get('approved') is True and (
         previous_fingerprint == fingerprint or (previous_fingerprint is None and mode == 'ask')
     ):
         return False
@@ -129,7 +137,7 @@ async def requires_tool_approval(form_data, metadata, call, tool, params):
     if approval_changed:
         call['permission_review'] = {'reason': 'call_changed'}
         return True
-    if mode != 'auto':
+    if forced or mode != 'auto':
         return True
     try:
         config = await Config.get_many(

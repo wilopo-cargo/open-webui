@@ -32,8 +32,10 @@ NS = 1_000_000_000
 
 
 def item(type, created_at, actor, object, target=None, **data):
+    # One person can add several people in the same second. The page stops working when two rows share an id.
+    member = (data.get('member') or {}).get('id', '')
     return {
-        'id': f'{type}:{object["id"]}:{created_at}:{actor.get("id")}',
+        'id': f'{type}:{object["id"]}:{created_at}:{actor.get("id")}:{member}',
         'type': type,
         'created_at': created_at,
         'actor': actor,

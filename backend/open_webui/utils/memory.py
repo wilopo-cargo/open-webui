@@ -6,8 +6,8 @@ import re
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
-from open_webui.models.chats import Chat, Chats
+from sqlalchemy import and_, select
+from open_webui.models.chats import Chat, Chats, _wilo_chat_id, wilo_chat_scope
 from open_webui.models.config import Config
 from open_webui.models.folders import Folder, FolderModel, Folders
 from open_webui.models.memories import Memories
@@ -266,11 +266,19 @@ async def get_memory_folder(user, metadata: dict | None) -> FolderModel | None:
 
 
 async def get_chat_search_condition(user, metadata: dict | None):
-    """Past chats this chat may look up: its folder's if that is Folder only, else all but Folder only folders'."""
+    """Past chats this chat may look up: its folder's if that is Folder only, else all but Folder only folders'.
+
+    Only Wilo looks up Wilo. Admins can open a normal chat, so its AI must not copy private text into it.
+    """
     folder = await get_memory_folder(user, metadata)
     if is_folder_only(folder):
         return Chat.folder_id == folder.id
-    return ~select(Folder.id).where(Folder.id == Chat.folder_id, Folder.data['memory'].as_string() == 'folder').exists()
+    condition = ~select(Folder.id).where(
+        Folder.id == Chat.folder_id, Folder.data['memory'].as_string() == 'folder'
+    ).exists()
+    if (metadata or {}).get('chat_id') != _wilo_chat_id(user.id):
+        condition = and_(condition, wilo_chat_scope(None))
+    return condition
 
 
 def is_folder_only(folder: FolderModel | None) -> bool:

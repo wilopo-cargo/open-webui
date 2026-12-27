@@ -729,7 +729,11 @@ try:
     MCP_INITIALIZE_TIMEOUT = int(MCP_INITIALIZE_TIMEOUT)
 except (ValueError, TypeError):
     MCP_INITIALIZE_TIMEOUT = 10
+# Where Wilo expects the ERP service and V3. Only a test setup has other addresses.
+ERP_ORIGIN = (os.getenv('ERP_ORIGIN') or 'https://core.wilopocargo.com').strip().rstrip('/')
+V3_URL = (os.getenv('V3_URL') or 'https://work.wilopocargo.com').strip().rstrip('/')
 ERP_MCP_SERVER_ID = os.getenv('ERP_MCP_SERVER_ID', '').strip()
+ERP_MCP_APPROVAL_SECRET = os.getenv('ERP_MCP_APPROVAL_SECRET', '').encode('utf-8')
 
 
 # AIOHTTP Connection Pool
@@ -1235,7 +1239,10 @@ if OFFLINE_MODE:
 
 # Pyodide file persistence
 
-ENABLE_PYODIDE_FILE_PERSISTENCE = os.getenv('ENABLE_PYODIDE_FILE_PERSISTENCE', 'false').lower() == 'true'
+# Python that keeps files runs on the app's own address, so code from the AI could answer an approval as the person.
+ENABLE_PYODIDE_FILE_PERSISTENCE = (
+    os.getenv('ENABLE_PYODIDE_FILE_PERSISTENCE', 'false').lower() == 'true' and not ERP_MCP_APPROVAL_SECRET
+)
 
 # Audit logging
 

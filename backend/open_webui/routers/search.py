@@ -9,7 +9,7 @@ from open_webui.internal.db import get_async_session, strip_nul_from_json
 from open_webui.models.access_grants import AccessGrant, AccessGrants, team_principal
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
-from open_webui.models.chats import Chat, chat_message_list, chat_search_content_query
+from open_webui.models.chats import Chat, chat_message_list, chat_search_content_query, wilo_chat_scope
 from open_webui.models.config import Config
 from open_webui.models.folders import Folder, Folders
 from open_webui.models.groups import Groups
@@ -283,11 +283,16 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                 await db.execute(
                     select(
                         SharedChat.id, SharedChat.chat_id, SharedChat.chat['share_mode'].as_string().label('share_mode')
-                    ).where(granted('shared_chat', SharedChat.chat_id))
+                    )
+                    .join(Chat, Chat.id == SharedChat.chat_id)
+                    .where(granted('shared_chat', SharedChat.chat_id), wilo_chat_scope(None))
                 )
             ).all()
         continue_shared = [shared_chat.chat_id for shared_chat in shared_chats if shared_chat.share_mode == 'continue']
-        live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared))
+        live_access = and_(
+            wilo_chat_scope(user.id),
+            or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared)),
+        )
         live_ids = select(Chat.id).where(live_access)
         rank = (
             title_rank(Chat.title, query)

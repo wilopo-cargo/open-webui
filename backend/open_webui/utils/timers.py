@@ -23,6 +23,7 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.tool_calling import strip_tool_approval_prompt
 from open_webui.utils.tool_search import strip_deferred_tools_manifest
+from open_webui.utils.wilo_calls import wilo_call_active
 from sqlalchemy import select
 from starlette.datastructures import Headers
 
@@ -280,28 +281,18 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
         message_list = []
         parent_lock = _parent_locks.setdefault(parent_chat_id, asyncio.Lock())
         async with parent_lock:
-            async with get_async_db() as db:
-                stmt = select(Chat).where(Chat.id == parent_chat_id, Chat.user_id == timer.user_id)
-                if db.bind.dialect.name == 'postgresql':
-                    stmt = stmt.with_for_update()
-                result = await db.execute(stmt)
-                parent = result.scalar_one_or_none()
-                if not parent:
-                    await _set_timer_state(timer_id, 'error', timer_error='parent chat no longer exists')
+            async with Chats._chat_transaction(parent_chat_id) as (db, parent):
+                if not parent or parent.user_id != timer.user_id:
+                    _update_timer_row(await db.get(Chat, timer_id), 'error', timer_error='parent chat no longer exists')
                     return
-                if await has_active_runs(app.state.redis, parent_chat_id):
-                    timer_row = await db.get(Chat, timer_id)
-                    if timer_row:
-                        timer_meta = timer_row.meta or {}
-                        timer_row.meta = {
-                            **timer_meta,
-                            'status': 'pending',
-                            'timer_claim_id': None,
-                            'timer_started_at': None,
-                        }
-                        timer_row.timer_at = time.time_ns()
-                        timer_row.updated_at = int(time.time())
-                    await db.commit()
+                if wilo_call_active(parent) or await has_active_runs(app.state.redis, parent_chat_id):
+                    _update_timer_row(
+                        await db.get(Chat, timer_id),
+                        'pending',
+                        timer_at=time.time_ns(),
+                        timer_claim_id=None,
+                        timer_started_at=None,
+                    )
                     return
 
                 messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=db) or {}
@@ -351,16 +342,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                         )
                 parent.current_message_id = assistant_message_id
                 parent.updated_at = int(time.time())
-                timer_row = await db.get(Chat, timer_id)
-                if timer_row:
-                    timer_row.meta = {
-                        **(timer_row.meta or {}),
-                        'status': 'completed',
-                        'timer_completed_at': int(time.time_ns()),
-                    }
-                    timer_row.timer_at = None
-                    timer_row.updated_at = int(time.time())
-                await db.commit()
+                _update_timer_row(await db.get(Chat, timer_id), 'completed', timer_completed_at=time.time_ns())
 
         await sio.emit(
             'events',
@@ -442,12 +424,14 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
             )
 
 
+def _update_timer_row(row: Chat | None, status: str, *, timer_at: int | None = None, **fields) -> None:
+    if row:
+        row.meta = {**(row.meta or {}), 'status': status, **fields}
+        row.timer_at = timer_at
+        row.updated_at = int(time.time())
+
+
 async def _set_timer_state(timer_id: str, status: str, **fields) -> None:
     async with get_async_db() as db:
-        row = await db.get(Chat, timer_id)
-        if not row:
-            return
-        row.meta = {**(row.meta or {}), 'status': status, **fields}
-        row.timer_at = None
-        row.updated_at = int(time.time())
+        _update_timer_row(await db.get(Chat, timer_id), status, **fields)
         await db.commit()

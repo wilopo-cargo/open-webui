@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import math
+from collections.abc import Collection
 from contextlib import AsyncExitStack
 from typing import Optional
 from urllib.parse import urlsplit
@@ -11,7 +12,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from mcp import Client
 from mcp.client import advertise
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ElicitRequestFormParams, ElicitResult
+from mcp.types import ElicitRequestFormParams, ElicitResult, RequestParamsMeta
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
     AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER,
@@ -60,18 +61,20 @@ class OAuthTokenAuth(httpx2.Auth):
 
     requires_request_body = True
 
-    def __init__(self, get_headers):
+    def __init__(self, get_headers, *, check_request=None):
         self.get_headers = get_headers
+        self.check_request = check_request
 
     async def async_auth_flow(self, request):
         headers = httpx2.Headers(await self.get_headers())
         authorization = headers.get('Authorization')
         if not authorization:
             raise httpx2.RequestError('No OAuth access token available', request=request)
+        allow_retry = self.check_request is None or self.check_request(request, authorization)
         request.headers.update(headers)
         response = yield request
 
-        if response.status_code == 401:
+        if allow_retry and response.status_code == 401:
             headers = httpx2.Headers(await self.get_headers())
             if headers.get('Authorization') == authorization:
                 headers = httpx2.Headers(await self.get_headers(refresh=True))
@@ -95,6 +98,7 @@ class MCPClient:
         self.server_name = server_name
         self.instructions: Optional[str] = None
         self.tool_definitions: dict[str, dict] = {}
+        self.approval_required_tools: Collection[str] = ()
 
     async def elicit(self, context, params):
         try:
@@ -242,8 +246,10 @@ class MCPClient:
 
         return tool_specs
 
-    async def call_tool_raw(self, function_name: str, function_args: dict) -> dict:
-        if not self.client and self.connect_kwargs:
+    async def call_tool_raw(
+        self, function_name: str, function_args: dict, *, meta: RequestParamsMeta | None = None
+    ) -> dict:
+        if not self.client and self.connect_kwargs and meta is None:
             # The session ends for good when the server drops it, e.g. on a restart.
             await self.connect(**self.connect_kwargs)
         if not self.client:
@@ -254,7 +260,13 @@ class MCPClient:
         if AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER is not None and AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER > 0:
             tool_call_timeout = AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER
 
-        result = await self.client.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
+        if meta is None:
+            result = await self.client.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
+        else:
+            # Use the session directly so the SDK cannot resend a signed call.
+            result = await self.client.session.call_tool(
+                function_name, function_args, read_timeout_seconds=tool_call_timeout, meta=meta
+            )
         if not result:
             raise Exception('No result returned from MCP tool call.')
 

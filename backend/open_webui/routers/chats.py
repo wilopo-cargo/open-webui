@@ -46,6 +46,7 @@ from open_webui.models.chats import (
     MessageStats,
     _wilo_chat_id,
     is_owner_wilo_chat,
+    is_wilo_chat,
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
@@ -62,7 +63,7 @@ from open_webui.runs import (
 from open_webui.utils.access_control import has_permission, validate_access_grants
 from open_webui.utils.access_control.files import get_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_move_access, has_folder_write_access
-from open_webui.utils.auth import bearer_security, get_admin_user, get_current_user, get_verified_user
+from open_webui.utils.auth import bearer_security, get_admin_user, get_current_user, get_human_user, get_verified_user
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
@@ -72,9 +73,22 @@ from open_webui.utils.subscriptions import assert_model_access as assert_subscri
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
 from open_webui.utils.tool_search import DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT, validate_decisions_config
 from open_webui.utils.wilo import (
-    GOOGLE_TOOLS, NS, brief_state, interactive_connections, next_wilo_brief_ns, reload_wilo_chat, wilo_actions,
-    wilo_intro, wilo_link,
+    NS, WILO_AUTH_URLS, brief_state, idle_wilo_leaf, interactive_connections, next_wilo_brief_ns,
+    reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
 )
+from open_webui.utils.wilo_blockers import (
+    Answer, BlockerChanged, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
+)
+from open_webui.utils.wilo_targets import exclude_case, teams_view
+from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
+from open_webui.utils.wilo_sources import Verdict, judge_item
+from open_webui.utils.wilo_actions import RuleTool, actions_view, rules_view, set_rule
+from open_webui.utils.wilo_ask import answer as answer_question, questions_view, take_back
+from open_webui.utils.wilo_urgent import push_view, set_device
+from open_webui.utils.wilo_tips import (
+    Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
+)
+from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -190,6 +204,24 @@ async def can_read_shared_chat(user, shared, db: AsyncSession) -> bool:
         permission='read',
         db=db,
     )
+
+
+def chat_not_found() -> HTTPException:
+    return HTTPException(status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+
+async def _visible_chat_or_404(id: str, viewer_id: str, db: AsyncSession):
+    chat = await Chats.get_chat_by_id(id, db=db, viewer_id=viewer_id)
+    if not chat:
+        raise chat_not_found()
+    return chat
+
+
+async def _owner_or_admin_chat(id: str, user, db: AsyncSession):
+    chat = await _visible_chat_or_404(id, user.id, db)
+    if chat.user_id == user.id or (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
+        return chat
+    return None
 
 
 async def chat_responses(chats, tags=None, db=None) -> list[ChatResponse]:
@@ -830,16 +862,8 @@ async def export_single_chat_stats(
         )
 
     try:
-        chat = await Chats.get_chat_by_id(chat_id, db=db)
-
+        chat = await _owner_or_admin_chat(chat_id, user, db)
         if not chat:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=ERROR_MESSAGES.NOT_FOUND,
-            )
-
-        # Verify the chat belongs to the user (unless admin)
-        if chat.user_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
@@ -924,13 +948,15 @@ async def get_user_chat_list_by_user_id(
         filter['direction'] = direction
 
     chats = await Chats.get_chat_list_by_user_id(
-        user_id, include_archived=True, filter=filter, skip=skip, limit=limit, db=db
+        user_id, include_archived=True, filter=filter, skip=skip, limit=limit, db=db, viewer_id=user.id
     )
     return await add_active_state_to_chat_list(request, chats, db=db)
 
 
 @router.post('/wilo')
-async def get_or_create_wilo_chat(user=Depends(get_verified_user)):
+async def get_or_create_wilo_chat(request: Request, user=Depends(get_verified_user)):
+    if not await get_available_wilo_model(request, user):
+        raise _wilo_error(404, ERROR_MESSAGES.NOT_FOUND)
     chat = await Chats.get_or_create_wilo_chat(user.id)
     if not chat:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
@@ -968,10 +994,8 @@ async def start_wilo(request: Request, response: Response, user=Depends(get_veri
         if not is_owner_wilo_chat(chat, user.id):
             raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
         if chat.wilo_next_brief_at is None:
-            leaf = await Chats.wilo_leaf(session, chat)
-            if busy or (leaf and leaf['role'] == 'user') or chat_id in await ChatMessages.get_in_progress_chats(
-                [chat_id], db=session
-            ):
+            leaf = await idle_wilo_leaf(session, chat)
+            if busy or leaf is False:
                 raise _wilo_error(409, detail='Wilo is busy')
             now = time.time_ns()
             chat.wilo_next_brief_at = next_wilo_brief_ns(now)
@@ -1004,15 +1028,15 @@ async def connect_wilo(toolkit: str, request: Request, response: Response, user=
     chat, model = await _wilo_access(request, response, user)
     if chat.wilo_next_brief_at is None:
         raise _wilo_error(409, detail='Wilo has not started')
-    if toolkit not in GOOGLE_TOOLS:
+    if toolkit not in WILO_AUTH_URLS:
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
-    source = (await interactive_connections(request, user, model)).get(toolkit)
+    source = (await interactive_connections(request, user, model, toolkit=toolkit)).get(toolkit)
     if not source or source.get('failed'):
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
     if not source.get('action'):
         raise _wilo_error(409, detail='Connection changed')
     try:
-        return {'redirect_url': await wilo_link(request, user, source, chat.id)}
+        return {'redirect_url': await wilo_link(request, user, toolkit, source, chat.id)}
     except Exception:
         raise _wilo_error(502, detail='Connection unavailable') from None
 
@@ -1053,9 +1077,268 @@ def _activity_view(chat):
 
 
 @router.get('/wilo/activity')
-async def get_wilo_activity(request: Request, response: Response, user=Depends(get_verified_user)):
-    chat, _ = await _wilo_access(request, response, user)
-    return _activity_view(chat)
+async def get_wilo_activity(
+    request: Request, response: Response, teams: bool = False, user=Depends(get_verified_user)
+):
+    chat, model = await _wilo_access(request, response, user)
+    activity = {**_activity_view(chat), 'requests': await requests_view(user, model)}
+    if not teams:
+        return activity
+    # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
+    return {
+        **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
+        'push': await push_view(user.id), 'actions': await actions_view(user.id),
+        'rules': await rules_view(user.id), 'questions': await questions_view(user.id), **await _shared_view(user.id),
+    }
+
+
+async def _shared_view(user_id: str) -> dict:
+    return {'blockers': await blockers_view(user_id), 'tips': await tips_view(user_id)}
+
+
+class WiloBlockerForm(BaseModel):
+    item_id: str | None = None  # The request they are stuck on.
+    to_team: str | None = None  # Or the division they ask for help.
+    reason: Reason | None = None  # Why they are stuck. Only for a request.
+    text: str
+    audience: str  # Who will read it, as the employee was told.
+
+
+class WiloBlockerAnswerForm(BaseModel):
+    answer: Answer
+    why: str = ''
+
+
+def _blocker_error(error: BlockerError):
+    return _wilo_error(409 if isinstance(error, BlockerChanged) else 400, detail=str(error))
+
+
+@router.post('/wilo/blockers')
+async def share_wilo_blocker(
+    form_data: WiloBlockerForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    _, model = await _wilo_access(request, response, user)
+    form, item_id = form_data, None
+    if not form.to_team:
+        if not form.reason:
+            raise _wilo_error(400, detail='Pilih dulu kenapa macet.')
+        item_id, lists = form.item_id, await requests_view(user, model)
+        if not lists or not any(row['id'] == item_id for row in lists['open']):
+            raise _wilo_error(409, detail='Permintaan ini sudah tidak ada di daftarmu.')
+    try:
+        await share_blocker(
+            user.id, form.reason or 'waiting_team', form.text, item_id, form.audience, to_team=form.to_team
+        )
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
+
+
+@router.post('/wilo/blockers/{blocker_id}')
+async def answer_wilo_blocker(
+    blocker_id: str,
+    form_data: WiloBlockerAnswerForm,
+    request: Request,
+    response: Response,
+    user=Depends(get_verified_user),
+):
+    await _wilo_access(request, response, user)
+    try:
+        if not await answer_blocker(user.id, blocker_id, form_data.answer, form_data.why):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
+
+
+class WiloQuestionForm(BaseModel):
+    answer: str | None  # None takes back a question that nobody answered yet.
+
+
+@router.post('/wilo/questions/{question_id}')
+async def answer_wilo_question(
+    question_id: str, form_data: WiloQuestionForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        if form_data.answer is None:
+            done = await take_back(user.id, question_id)
+        else:
+            done = await answer_question(user.id, question_id, form_data.answer)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    if not done:
+        raise _wilo_error(409, detail='Pertanyaan ini sudah dijawab atau dibatalkan.')
+    return {'questions': await questions_view(user.id)}
+
+
+class WiloRuleForm(BaseModel):
+    tool: RuleTool
+    daily_max: int | None = Field(default=None, ge=1, le=20)  # None stops the rule.
+    days: int = Field(default=30, ge=1, le=90)
+
+
+@router.post('/wilo/rules')
+async def set_wilo_rule(form_data: WiloRuleForm, request: Request, response: Response, user=Depends(get_human_user)):
+    # Only in someone's own browser session, so the AI cannot allow itself anything.
+    await _wilo_access(request, response, user)
+    if not await set_rule(user.id, form_data.tool, form_data.daily_max, form_data.days):
+        raise _wilo_error(409, detail='Setujui dulu beberapa kali di chat, baru Wilo bisa jalan tanpa tanya.')
+    return {'rules': await rules_view(user.id)}
+
+
+class WiloTipForm(BaseModel):
+    text: str
+    audience: str  # Who will read it, as the employee was told.
+    draft_id: str | None = None
+    blocker_id: str | None = None  # The blocker it solved.
+    reason: Reason | None = None  # Set when the draft is a blocker, which goes to their leader.
+
+
+@router.post('/wilo/tips')
+async def share_wilo_tip(
+    form_data: WiloTipForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    form = form_data
+    try:
+        if form.reason:
+            await share_blocker(user.id, form.reason, form.text, None, form.audience, draft_id=form.draft_id or '')
+        else:
+            await share_tip(user.id, form.text, form.audience, form.draft_id, form.blocker_id)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
+
+
+@router.get('/wilo/tips')
+async def find_wilo_tips(
+    request: Request, response: Response, find: str = Query('', max_length=100), user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    return await tips_view(user.id, find)
+
+
+class WiloKnownTipsForm(BaseModel):
+    text: str = Field(max_length=1000)
+
+
+@router.post('/wilo/tips/known')
+async def get_known_wilo_tips(
+    form_data: WiloKnownTipsForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    return await known_tips(user.id, form_data.text)
+
+
+class WiloTipReaderForm(BaseModel):
+    team_id: str
+    reader: str
+    reads: bool
+
+
+@router.post('/wilo/tips/readers')
+async def set_wilo_tip_reader(
+    form_data: WiloTipReaderForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    if not await set_tip_reader(user.id, form_data.team_id, form_data.reader, form_data.reads):
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return await _shared_view(user.id)
+
+
+class WiloTipChangeForm(BaseModel):
+    change: Change
+    seen: str = ''  # The text this person read.
+    seen_why: str | None = None  # What it said was wrong with it.
+    text: str = ''  # What is wrong, or the corrected tip.
+
+
+@router.post('/wilo/tips/{tip_id}')
+async def change_wilo_tip(
+    tip_id: str, form_data: WiloTipChangeForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        done = form_data.change == 'remove' and await drop_draft(user.id, tip_id)
+        if not done and not await change_tip(
+            user.id, tip_id, form_data.change, form_data.seen, form_data.seen_why, form_data.text
+        ):
+            raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return await _shared_view(user.id)
+
+
+class WiloDeviceForm(BaseModel):
+    endpoint: str
+    on: bool
+
+
+@router.post('/wilo/devices')
+async def set_wilo_device(
+    form_data: WiloDeviceForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    if not await set_device(user.id, form_data.endpoint, form_data.on):
+        raise _wilo_error(400, detail='Browser ini belum didukung.')
+    return {'push': await push_view(user.id)}
+
+
+class WiloVerdictForm(BaseModel):
+    verdict: Verdict
+    why: str = ''  # What is wrong with it.
+
+
+@router.post('/wilo/items/{item_id}')
+async def judge_wilo_item(
+    item_id: str, form_data: WiloVerdictForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    _, model = await _wilo_access(request, response, user)
+    try:
+        why = shareable(form_data.why, 'Tulis dulu apa yang salah.') if form_data.verdict == 'wrong' else None
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    if not await judge_item(user.id, item_id, form_data.verdict, why):
+        raise _wilo_error(409, detail='Ini sudah tidak ada di daftarmu.')
+    return {'requests': await requests_view(user, model)}
+
+
+class WiloProposalForm(BaseModel):
+    answer: Literal['confirmed', 'rejected']
+
+
+@router.post('/wilo/numbers/{number_id}')
+async def answer_wilo_proposal(
+    number_id: str, form_data: WiloProposalForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        if not await answer_proposal(user.id, number_id, form_data.answer):
+            raise _wilo_error(409, detail='Usulan ini baru saja berubah. Periksa lagi.')
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    return {'numbers': await numbers_view(user.id)}
+
+
+class WiloCaseForm(BaseModel):
+    why: str | None  # Why it does not count. None counts it again.
+
+
+@router.post('/wilo/cases/{item_id}')
+async def exclude_wilo_case(
+    item_id: str, form_data: WiloCaseForm, request: Request, response: Response, user=Depends(get_verified_user)
+):
+    await _wilo_access(request, response, user)
+    try:
+        why = None if form_data.why is None else shareable(form_data.why, 'Tulis alasannya dulu.')
+    except BlockerError as error:
+        raise _blocker_error(error) from None
+    if (changed := await exclude_case(user.id, item_id, why)) is None:
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    if not changed:
+        raise _wilo_error(409, detail='Permintaan ini sudah berubah. Periksa lagi daftarnya.')
+    return await teams_view(user.id)
 
 
 @router.post('/wilo/activity')
@@ -1313,6 +1596,8 @@ async def get_chat_search_snippet(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    if not await Chats.is_chat_owner(id, user.id, db=db):
+        raise chat_not_found()
     snippets = await Chats.get_chat_search_snippets([id], user.id, text, db=db)
     return snippets.get(id)
 
@@ -1451,7 +1736,7 @@ async def get_all_user_tags(user=Depends(get_verified_user), db: AsyncSession = 
 async def get_all_user_chats_in_db(user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
     if not ENABLE_ADMIN_EXPORT:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-    return await chat_responses(await Chats.get_chats(db=db), db=db)
+    return await chat_responses(await Chats.get_chats(user.id, db=db), db=db)
 
 
 # Get Archived Chats
@@ -1628,16 +1913,14 @@ async def get_shared_chat_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED if user else ERROR_MESSAGES.INVALID_TOKEN,
         )
 
-    # Fallback: admins can also access any chat directly by chat ID
-    chat = None
+    # Admins can also read ordinary chats directly by chat ID.
     if user is not None and user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
-        chat = await Chats.get_chat_by_id(share_id, db=db)
-        if chat:
-            data = await shared_chat_response(chat, user, db=db)
-            data['write_access'] = await Chats.has_chat_access(chat.id, user, db=db, permission='write', chat=chat)
-            return data
+        chat = await _visible_chat_or_404(share_id, user.id, db)
+        data = await shared_chat_response(chat, user, db=db)
+        data['write_access'] = await Chats.has_chat_access(chat.id, user, db=db, permission='write', chat=chat)
+        return data
 
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
+    raise chat_not_found()
 
 
 # Get Chats By Tags
@@ -1678,7 +1961,7 @@ async def compact_chat_by_id(
 ):
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
+        raise chat_not_found()
 
     if await has_active_runs(request.app.state.redis, id):
         raise HTTPException(
@@ -1730,8 +2013,12 @@ class ChatChildResponse(BaseModel):
 
 
 @router.get('/{id}/children', response_model=list[ChatChildResponse])
-async def get_chat_children(request: Request, id: str, user=Depends(get_verified_user)):
+async def get_chat_children(
+    request: Request, id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
+):
     """The user's sub-agents and scheduled timers of a chat."""
+    if not await Chats.has_chat_access(id, user, db=db):
+        raise chat_not_found()
     children = await Chats.get_children_by_parent_id(id, user.id)
     in_progress_chats = await ChatMessages.get_in_progress_chats([child.id for child in children])
     results = []
@@ -1851,7 +2138,7 @@ async def get_chat_by_id(
             )
         return data
 
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
+    raise chat_not_found()
 
 
 # Update Chat By Id
@@ -1866,8 +2153,8 @@ async def update_chat_by_id(
     db: AsyncSession = Depends(get_async_session),
 ):
     normalize_machine_id(form_data.chat)
-    chat = await Chats.get_chat_by_id(id, db=db)
-    if chat and chat.user_id != user.id:
+    chat = await _visible_chat_or_404(id, user.id, db)
+    if chat.user_id != user.id:
         if form_data.variables is not None or form_data.folder_id is not None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
         if not (
@@ -1886,49 +2173,43 @@ async def update_chat_by_id(
                     status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.DEFAULT('Invalid title')
                 )
             form_data.chat['title'] = title.strip()
-    if chat:
-        if machine_id_of(form_data.chat) != machine_id_of(chat.chat):
-            await require_chat_folder_machine(chat.folder_id, machine_id_of(form_data.chat))
-            machine_id = machine_id_of(form_data.chat)
-            if chat.user_id != user.id and machine_id and machine_id.startswith('template:'):
-                await template_connection(user, machine_id)
-        directory = form_data.chat.get('working_directory')
-        if directory and directory != (chat.chat or {}).get('working_directory'):
-            folder_directory = await get_folder_directory(chat.folder_id)
-            if folder_directory and directory != folder_directory:
-                raise HTTPException(status.HTTP_409_CONFLICT, 'Chats in this folder start in its directory')
-        set_message_authors(form_data.chat, user)
-        touch = 'history' in form_data.chat or 'messages' in form_data.chat
-        chat = await Chats.update_chat_by_id(id, form_data.chat, db=db, touch=touch)
-        if form_data.variables is not None:
-            chat = (
-                await Chats.update_chat_variables_by_id(
-                    id,
-                    form_data.variables,
-                    db=db,
-                    touch=False,
-                )
-                or chat
+    if machine_id_of(form_data.chat) != machine_id_of(chat.chat):
+        await require_chat_folder_machine(chat.folder_id, machine_id_of(form_data.chat))
+        machine_id = machine_id_of(form_data.chat)
+        if chat.user_id != user.id and machine_id and machine_id.startswith('template:'):
+            await template_connection(user, machine_id)
+    directory = form_data.chat.get('working_directory')
+    if directory and directory != (chat.chat or {}).get('working_directory'):
+        folder_directory = await get_folder_directory(chat.folder_id)
+        if folder_directory and directory != folder_directory:
+            raise HTTPException(status.HTTP_409_CONFLICT, 'Chats in this folder start in its directory')
+    set_message_authors(form_data.chat, user)
+    touch = 'history' in form_data.chat or 'messages' in form_data.chat
+    chat = await Chats.update_chat_by_id(id, form_data.chat, db=db, touch=touch)
+    if form_data.variables is not None:
+        chat = (
+            await Chats.update_chat_variables_by_id(
+                id,
+                form_data.variables,
+                db=db,
+                touch=False,
             )
-        if chat is not None and 'history' not in chat.chat:
-            # Clients replace their chat with this response, so it carries the messages too.
-            chat = await Chats.get_chat_by_id(id) or chat
+            or chat
+        )
+    if chat is not None and 'history' not in chat.chat:
+        # Clients replace their chat with this response, so it carries the messages too.
+        chat = await Chats.get_chat_by_id(id) or chat
 
-        await publish_event(
-            request,
-            EVENTS.CHAT_UPDATED,
-            actor=user,
-            subject_id=id,
-            data={'title': chat.title},
-        )
-        data = await shared_chat_response(chat, user, db=db)
-        data['write_access'] = await Chats.has_chat_access(id, user, db=db, permission='write', chat=chat)
-        return data
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
+    await publish_event(
+        request,
+        EVENTS.CHAT_UPDATED,
+        actor=user,
+        subject_id=id,
+        data={'title': chat.title},
+    )
+    data = await shared_chat_response(chat, user, db=db)
+    data['write_access'] = await Chats.has_chat_access(id, user, db=db, permission='write', chat=chat)
+    return data
 
 
 # Update Chat Params
@@ -1943,10 +2224,7 @@ async def update_chat_params(
     db: AsyncSession = Depends(get_async_session),
 ):
     if not await Chats.is_chat_owner(id, user.id, db=db):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
+        raise chat_not_found()
 
     chat = await Chats.update_chat_params_by_id(id, form_data)
     if chat is None:
@@ -1977,7 +2255,7 @@ async def add_chat_messages_by_id(
 ):
     """Append new messages without reading or returning the whole chat; stored ids are left untouched."""
     if not await Chats.is_chat_owner(id, user.id, db=db):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+        raise chat_not_found()
     stored = await ChatMessages.get_messages_map_by_message_ids(id, list(form_data.messages), db=db)
     messages = {mid: message for mid, message in form_data.messages.items() if mid not in stored}
     if not messages:
@@ -2014,15 +2292,8 @@ async def update_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
-
+    chat = await _owner_or_admin_chat(id, user, db)
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
-
-    if chat.user_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
@@ -2087,15 +2358,8 @@ async def delete_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
-
+    chat = await _owner_or_admin_chat(id, user, db)
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
-
-    if chat.user_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
@@ -2133,15 +2397,8 @@ async def send_chat_message_event_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
-
+    chat = await _owner_or_admin_chat(id, user, db)
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
-
-    if chat.user_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
@@ -2191,23 +2448,14 @@ async def delete_chat_by_id(
 ):
     # Authorize before any side effect: cancelling a chat's in-flight tasks must
     # not be reachable for a chat the caller may not delete.
-    if user.role == 'admin':
-        chat = await Chats.get_chat_by_id(id, db=db)
-        if chat and chat.user_id != user.id and not ENABLE_ADMIN_CHAT_ACCESS:
-            chat = None
-    else:
-        if not await has_permission(user.id, 'chat.delete', await Config.get('user.permissions')):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-            )
-        chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
-
-    if not chat:
+    if user.role != 'admin' and not await has_permission(user.id, 'chat.delete', await Config.get('user.permissions')):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
+    chat = await _owner_or_admin_chat(id, user, db)
+    if not chat:
+        raise chat_not_found()
 
     # Cancel any in-flight LLM tasks (streaming, title/tags generation) before
     # deleting the chat to prevent orphaned requests.
@@ -2243,10 +2491,9 @@ async def get_pinned_status_by_id(
     id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
-    if chat:
-        return chat.pinned
-    else:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
+    if not chat:
+        raise chat_not_found()
+    return chat.pinned
 
 
 # Pin Chat By Id
@@ -2268,7 +2515,7 @@ async def pin_chat_by_id(
         )
         return await chat_response(chat, db=db)
     else:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
+        raise chat_not_found()
 
 
 # Clone Chat
@@ -2295,6 +2542,8 @@ async def fork_chat_by_id(
     chat = await Chats.get_accessible_chat_by_id(id, user, db=db)
     if not chat:
         chat = ChatResponse.model_validate(await get_shared_chat_by_id(id, user=user, db=db))
+    if is_wilo_chat(chat):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     is_snapshot = chat.id == chat.share_id
     is_owner = chat.user_id == user.id
@@ -2424,6 +2673,9 @@ async def clone_chat_by_id(
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if chat:
+        if is_wilo_chat(chat):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
         updated_chat = {
             **chat.chat,
             'originalChatId': chat.id,
@@ -2463,7 +2715,7 @@ async def clone_chat_by_id(
                 detail=ERROR_MESSAGES.DEFAULT(),
             )
     else:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
+        raise chat_not_found()
 
 
 # Clone Shared Chat By Id
@@ -2498,15 +2750,14 @@ async def clone_shared_chat_by_id(
     if shared and shared.chat.get('share_mode') == 'continue' and await can_read_shared_chat(user, shared, db=db):
         chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
 
-    # Fallback: admins can also access any chat directly by chat ID
+    # Admins can also read ordinary chats directly by chat ID.
     if not chat and user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
-        chat = await Chats.get_chat_by_id(id, db=db)
+        chat = await _visible_chat_or_404(id, user.id, db)
 
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
+        raise chat_not_found()
+    if is_wilo_chat(chat):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     updated_chat = {
         **(await shared_chat_response(chat, user, db=db))['chat'],
@@ -2579,7 +2830,7 @@ async def archive_chat_by_id(
         )
         return await chat_response(chat, db=db)
     else:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
+        raise chat_not_found()
 
 
 # Share chat
@@ -2598,8 +2849,8 @@ async def share_chat_by_id(
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-    if (chat.meta or {}).get('wilo') is True:
+        raise chat_not_found()
+    if is_wilo_chat(chat):
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     # If a share already exists, re-snapshot it
@@ -2644,7 +2895,7 @@ async def delete_shared_chat_by_id(
 ):
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+        raise chat_not_found()
 
     await SharedChats.delete_by_chat_id(id, db=db)
 
@@ -2679,16 +2930,10 @@ async def update_shared_chat_access_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
-        chat = await Chats.get_chat_by_id(id, db=db)
-    else:
-        chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
+    chat = await _owner_or_admin_chat(id, user, db)
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
-    if (chat.meta or {}).get('wilo') is True:
+        raise chat_not_found()
+    if is_wilo_chat(chat):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     form_data.access_grants = await validate_access_grants(
@@ -2719,15 +2964,9 @@ async def get_shared_chat_access_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
-        chat = await Chats.get_chat_by_id(id, db=db)
-    else:
-        chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
+    chat = await _owner_or_admin_chat(id, user, db)
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
+        raise chat_not_found()
 
     grants = await AccessGrants.get_grants_by_resource('shared_chat', id, db=db)
     return [
@@ -2778,34 +3017,28 @@ async def update_chat_folder_id_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
-    if chat and chat.user_id != user.id:
-        if not await has_folder_move_access(user.id, chat.folder_id, form_data.folder_id, db=db):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
-    if chat:
-        # Wilo chats remain outside folders so folder sharing cannot widen access.
-        if (chat.meta or {}).get('wilo') is True and form_data.folder_id is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-        # None is allowed: it moves the chat out of any folder.
-        if form_data.folder_id is not None and not await has_folder_write_access(user.id, form_data.folder_id, db=db):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=ERROR_MESSAGES.NOT_FOUND,
-            )
-
-        chat = await Chats.update_chat_folder_id_by_id_and_user_id(id, user.id, form_data.folder_id, db=db)
-        await publish_event(
-            request,
-            EVENTS.CHAT_FOLDER_UPDATED,
-            actor=user,
-            subject_id=id,
-            data={'folder_id': form_data.folder_id},
-        )
-        if chat.user_id != user.id:
-            return await shared_chat_response(chat, user, db=db)
-        return await chat_response(chat, db=db)
-    else:
+    chat = await _visible_chat_or_404(id, user.id, db)
+    if chat.user_id != user.id and not await has_folder_move_access(user.id, chat.folder_id, form_data.folder_id, db=db):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.DEFAULT())
+
+    # Wilo chats remain outside folders so folder sharing cannot widen access.
+    if is_wilo_chat(chat) and form_data.folder_id is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    # None is allowed: it moves the chat out of any folder.
+    if form_data.folder_id is not None and not await has_folder_write_access(user.id, form_data.folder_id, db=db):
+        raise chat_not_found()
+
+    chat = await Chats.update_chat_folder_id_by_id_and_user_id(id, user.id, form_data.folder_id, db=db)
+    await publish_event(
+        request,
+        EVENTS.CHAT_FOLDER_UPDATED,
+        actor=user,
+        subject_id=id,
+        data={'folder_id': form_data.folder_id},
+    )
+    if chat.user_id != user.id:
+        return await shared_chat_response(chat, user, db=db)
+    return await chat_response(chat, db=db)
 
 
 # Get Chat Tags By Id
@@ -2819,10 +3052,9 @@ async def get_chat_tags_by_id(id: str, user=Depends(get_verified_user), db: Asyn
         db=db,
     )
 
-    if chat:
-        return await Tags.get_tags_by_resource('chat', id, db=db)
-    else:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
+    if not chat:
+        raise chat_not_found()
+    return await Tags.get_tags_by_resource('chat', id, db=db)
 
 
 # Add Chat Tag By Id
@@ -2833,14 +3065,9 @@ async def get_chat_with_tag_access(id: str, user, db: AsyncSession):
 
     Tags are the chat owner's records, so a folder editor's change is made in the owner's tags.
     """
-    chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
-    if chat:
-        return chat
-    chat = await Chats.get_chat_by_id(id, db=db)
-    if (
-        chat
-        and chat.folder_id
-        and (user.role == 'admin' or await has_folder_write_access(user.id, chat.folder_id, db=db))
+    chat = await _visible_chat_or_404(id, user.id, db)
+    if chat.user_id == user.id or (
+        chat.folder_id and (user.role == 'admin' or await has_folder_write_access(user.id, chat.folder_id, db=db))
     ):
         return chat
     return None

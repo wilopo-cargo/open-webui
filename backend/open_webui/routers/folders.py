@@ -1060,6 +1060,8 @@ async def update_folder_chat_status(
     if not await Chats.update_chat_folder_status_by_id(
         chat_id, id, None if has_write else user.id, form_data.status, db=db
     ):
+        if not await Chats.chat_exists_for_viewer(chat_id, user.id, db=db):
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
         raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     await publish_event(
         request,
@@ -1093,6 +1095,8 @@ async def update_folder_chat_priority(
     if not await Chats.update_chat_folder_priority_by_id(
         chat_id, id, None if has_write else user.id, form_data.priority, db=db
     ):
+        if not await Chats.chat_exists_for_viewer(chat_id, user.id, db=db):
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
         raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     await publish_event(
         request,

@@ -19,6 +19,9 @@ class ResolveToolCallForm(BaseModel):
     action: Literal['approve', 'reject', 'answer']
     answers: Any | None = None
     timed_out: bool = False
+    # What the card showed, for a call that only a person can allow.
+    title: str | None = None
+    arguments: str | None = None
 
 
 def pending_tool_calls(output):
@@ -71,13 +74,12 @@ async def resolve_tool_call_output(
     form_data: ResolveToolCallForm,
     user,
     db: AsyncSession | None = None,
+    *,
+    human: bool,
 ) -> dict:
     chat = await Chats.get_accessible_chat_by_id(chat_id, user, db=db, permission='write')
     if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
     async with Chats.edit_message_output(chat_id, message_id) as message:
         if not message:
@@ -127,18 +129,21 @@ async def resolve_tool_call_output(
             # The running agent client consumes this persisted response. Do not start a model/tool loop.
             return {'chat': chat, 'output': output, 'resume': None}
 
+        explicit_approval = function_call.get('requires_explicit_approval') is True
         if (
             any(
                 item.get('type') == 'function_call_output' and item.get('call_id') == form_data.call_id
                 for item in output
             )
             or function_call.get('status') not in {'pending', 'queued', 'requires_approval'}
-            or function_call.get('approved') is True
+            or (not explicit_approval and function_call.get('approved') is True)
         ):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Tool call has already been resolved.')
 
         active = any(
-            item.get('approved') is True or item.get('status') == 'in_progress' for item in pending_tool_calls(output)
+            item.get('status') == 'in_progress'
+            or (item.get('approved') is True and item.get('requires_explicit_approval') is not True)
+            for item in pending_tool_calls(output)
         )
 
         if form_data.action == 'approve':
@@ -146,8 +151,20 @@ async def resolve_tool_call_output(
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST, detail='ask_user requires an answer or deny.'
                 )
-            function_call['status'] = 'queued'
-            function_call['approved'] = True
+            if explicit_approval:
+                if not human:
+                    # An API key or an automation could otherwise approve what the AI itself asked for.
+                    raise HTTPException(403, 'A person has to approve this.')
+                # Leave the call pending until the request with the grant reserves it.
+                if active or function_call['status'] == 'queued':
+                    raise HTTPException(409, 'This tool call is not ready for approval.')
+                shown = form_data.title, form_data.arguments
+                if shown != (function_call.get('title'), function_call.get('arguments')):
+                    raise HTTPException(409, 'This changed after it was shown. Look at it again.')
+                function_call.pop('approved', None)
+            else:
+                function_call['status'] = 'queued'
+                function_call['approved'] = True
         elif form_data.action == 'reject':
             function_call['status'] = 'rejected'
             output.append(
@@ -187,9 +204,14 @@ async def resolve_tool_call_output(
         message['done'] = False
         pending = pending_tool_calls(output)
         resume = None
+        approval_grant = None
         if not active:
             if form_data.action == 'approve':
                 resume = 'tools'
+                # A saved call can be written through the API without saying that it needs a person. It gets no grant,
+                # so it still cannot run. Only what a person allowed above, on its card, gets one.
+                if explicit_approval:
+                    approval_grant = (form_data.call_id, function_call.get('approval_fingerprint'))
             elif not pending:
                 output.append(tool_continuation())
                 resume = 'model'
@@ -198,7 +220,10 @@ async def resolve_tool_call_output(
                 mode = ((chat.chat or {}).get('params') or {}).get('tool_approval_mode') or (
                     (message.get('meta') or {}).get('params') or {}
                 ).get('tool_approval_mode')
-                if mode == 'auto':
+                if mode == 'auto' or (
+                    mode == 'full'
+                    and (explicit_approval or any(item.get('requires_explicit_approval') for item in pending))
+                ):
                     resume = 'tools'
 
     event_emitter = await get_event_emitter(
@@ -212,7 +237,7 @@ async def resolve_tool_call_output(
     if event_emitter:
         await event_emitter({'type': 'chat:completion', 'data': {'output': output}})
 
-    return {'chat': chat, 'output': output, 'resume': resume}
+    return {'chat': chat, 'output': output, 'resume': resume, 'approval_grant': approval_grant}
 
 
 async def build_tool_approval_resume_payload(chat_id: str, message_id: str, chat=None) -> dict:

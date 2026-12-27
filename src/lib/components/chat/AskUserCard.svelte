@@ -20,6 +20,7 @@
 		question: string;
 		options: AskUserOption[];
 		allow_other?: boolean;
+		recommended?: boolean;
 	};
 
 	type DraftAnswer =
@@ -229,7 +230,7 @@
 												{option.description}
 											</span>
 										</Tooltip>
-										{#if optionIndex === 0}
+										{#if optionIndex === 0 && question.recommended !== false}
 											<span
 												class="shrink-0 rounded-full bg-base-200/70 px-1.5 py-0.5 text-[0.625rem] text-base-500 dark:bg-base-0/[0.08] dark:text-base-400"
 											>

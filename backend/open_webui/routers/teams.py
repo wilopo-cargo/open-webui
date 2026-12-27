@@ -20,11 +20,13 @@ from open_webui.models.teams import (
     TeamResponse,
     TeamRole,
     Teams,
+    team_chain_ids,
     team_permission,
 )
 from open_webui.models.tools import Tool
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.wilo_targets import COMPANY_KEY
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,6 +69,20 @@ async def require_team(
     return team
 
 
+async def require_unlocked(user, db, *team_ids: Optional[str]) -> None:
+    """Leaders see the V3 requests of the people in the company's teams, so only admins decide who is in them."""
+    company = await Config.get(COMPANY_KEY, db=db)
+    if user.role == 'admin' or not company:
+        return
+    # Leaving a team above the company means leaving the company's teams too.
+    above = await team_chain_ids(db, company)
+    for team_id in filter(None, team_ids):
+        if team_id in above or company in await team_chain_ids(db, team_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Only an admin can change the company's teams."
+            )
+
+
 async def require_parent_owner(parent_id: Optional[str], user, db) -> None:
     """Placing a team under a parent takes owning that parent too."""
     if parent_id:
@@ -101,6 +117,7 @@ async def create_team(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.UNAUTHORIZED)
 
     await require_parent_owner(form_data.parent_id, user, db)
+    await require_unlocked(user, db, form_data.parent_id)
     try:
         team = await Teams.insert_new_team(user.id, form_data, db=db)
     except TeamMembershipError as e:
@@ -221,6 +238,7 @@ async def update_team_by_id(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     if moved:
         await require_parent_owner(form_data.parent_id, user, db)
+        await require_unlocked(user, db, id, form_data.parent_id)
     try:
         team = await Teams.update_team_by_id(id, form_data, db=db)
     except TeamMembershipError as e:
@@ -244,6 +262,7 @@ async def add_team_members(
     db: AsyncSession = Depends(get_async_session),
 ):
     await require_team(id, user, db, permission='manage_members', writable=True)
+    await require_unlocked(user, db, id)
     added = await Teams.add_members(id, form_data.user_ids, invited_by=user.id, db=db)
     if added:
         await publish_event(request, EVENTS.TEAM_MEMBER_ADDED, actor=user, subject_id=id, data={'user_ids': added})
@@ -256,6 +275,7 @@ async def join_team_by_id(
 ):
     # Anyone who can see a team can join it; joining also joins the teams above it.
     team = await require_team(id, user, db, visible=True, writable=True)
+    await require_unlocked(user, db, id)
     if team.role is None and await Teams.add_members(id, [user.id], db=db):
         await publish_event(request, EVENTS.TEAM_MEMBER_ADDED, actor=user, subject_id=id, data={'user_ids': [user.id]})
     return await Teams.get_team_response(id, user.id, db=db)
@@ -275,6 +295,7 @@ async def remove_team_members(
     # and only owners remove owners.
     leaving = form_data.user_ids == [user.id]
     team = await require_team(id, user, db, permission=None if leaving else 'manage_members', writable=True)
+    await require_unlocked(user, db, id)
     if not leaving and user.role != 'admin' and team.role != 'owner':
         for user_id in form_data.user_ids:
             if await Teams.is_team_owner(id, user_id, db=db):
@@ -297,6 +318,7 @@ async def update_team_member_role(
     db: AsyncSession = Depends(get_async_session),
 ):
     await require_team(id, user, db, owner=True, writable=True)
+    await require_unlocked(user, db, id)
     try:
         changed = await Teams.set_member_role(id, form_data.user_ids, form_data.role, db=db)
     except TeamMembershipError as e:
@@ -314,6 +336,7 @@ async def update_team_member_role(
 
 async def set_team_archived(request: Request, id: str, user, db, archived: bool):
     await require_team(id, user, db, owner=True)
+    await require_unlocked(user, db, id)
     try:
         team = await Teams.set_archived(id, user.id if archived else None, db=db)
     except TeamMembershipError as e:
@@ -350,6 +373,7 @@ async def delete_team_by_id(
     db: AsyncSession = Depends(get_async_session),
 ):
     team = await require_team(id, user, db, owner=True)
+    await require_unlocked(user, db, id)
     result = await Teams.delete_team_by_id(id, db=db)
     if result:
         await publish_event(request, EVENTS.TEAM_DELETED, actor=user, subject_id=id, data={'name': team.name})

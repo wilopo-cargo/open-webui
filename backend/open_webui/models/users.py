@@ -893,6 +893,9 @@ class UsersTable:
             from open_webui.models.notifications import delete_user_notifications
 
             await delete_user_notifications(id, db=session)
+            from open_webui.models.wilo import delete_wilo_work
+
+            await delete_wilo_work(id, db=session)
             from open_webui.models.chat_views import ChatViewState
 
             await session.execute(delete(ChatViewState).where(ChatViewState.user_id == id))

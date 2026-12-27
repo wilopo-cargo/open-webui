@@ -38,6 +38,7 @@ _TEST_ENV = {
     'ENABLE_TOOLS': 'false',
     'ENABLE_FUNCTIONS': 'false',
     'ERP_MCP_SERVER_ID': 'wilopo-erp',
+    'ERP_MCP_APPROVAL_SECRET': 'fixture-only-approval-key-with-32-bytes',
     'WEBUI_SECRET_KEY': 'test-only-composio-signing-key-never-use-in-production',
     'WEBUI_JWT_SECRET_KEY': '',
     'GLOBAL_LOG_LEVEL': '',
@@ -887,7 +888,10 @@ def _in_process_mcp_client_class(
                 else (app_specs if app_specs is not None else _APP_TOOL_SPECS)
             )
             self.tool_definitions = {spec['name']: copy.deepcopy(spec) for spec in specs}
-            return copy.deepcopy(specs)
+            return [
+                {key: copy.deepcopy(value) for key, value in spec.items() if key != 'annotations'}
+                for spec in specs
+            ]
 
         async def call_tool(self, function_name, function_args):
             self.calls.append((function_name, copy.deepcopy(function_args)))
@@ -2990,6 +2994,7 @@ async def test_erp_mcp_statement_reconcile_relays_owned_current_turn_bytes(app_m
         statement_spec = {
             'name': 'statement_reconcile',
             'description': 'Reconcile one statement.',
+            'annotations': {'readOnlyHint': True},
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -3146,6 +3151,7 @@ async def test_erp_mcp_statement_reconcile_rejects_untrusted_attachment_referenc
     statement_spec = {
         'name': 'statement_reconcile',
         'description': 'Reconcile one statement.',
+        'annotations': {'readOnlyHint': True},
         'parameters': {
             'type': 'object',
             'properties': {'file_id': {'type': 'string'}, 'target_account_id': {'type': 'string'}},
@@ -3562,7 +3568,13 @@ async def test_mcp_httpx2_transport_negotiates_legacy_tools_and_blocks_cross_ori
                 }
             elif method == 'tools/list':
                 response['result'] = {
-                    'tools': [{'name': 'echo', 'inputSchema': {'type': 'object', 'additionalProperties': True}}]
+                    'tools': [
+                        {
+                            'name': 'echo',
+                            'inputSchema': {'type': 'object', 'additionalProperties': True},
+                            'annotations': {'readOnlyHint': False},
+                        }
+                    ]
                 }
             elif method == 'tools/call':
                 response['result'] = {
@@ -3590,6 +3602,7 @@ async def test_mcp_httpx2_transport_negotiates_legacy_tools_and_blocks_cross_ori
         await client.connect(f'{url}/mcp', headers=headers, auth=auth, httpx_client_factory=factory)
         assert client.instructions == 'Use account-scoped tools.'
         assert [spec['name'] for spec in await client.list_tool_specs()] == ['echo']
+        assert client.tool_definitions['echo']['annotations']['readOnlyHint'] is False
         result = await client.call_tool('echo', arguments)
         assert len(result) == 1
         assert json.loads(result[0]['text']) == arguments
@@ -4501,6 +4514,569 @@ async def test_stream_error_or_disabled_tool_choice_never_executes_mcp_tool(app_
             assert any(item.get('type') == 'function_call_output' and item.get('status') == 'completed' for item in output)
     finally:
         await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
+
+
+def _set_approval_test_erp_oauth(request):
+    from unittest.mock import AsyncMock
+
+    request.app.state.oauth_client_manager = SimpleNamespace(
+        get_oauth_token=AsyncMock(return_value={'access_token': 'fixture-erp-token'}),
+    )
+
+
+@pytest.mark.parametrize(
+    ('mode', 'action', 'automatic'),
+    [
+        ('full', 'approve', False),
+        ('full', 'approve', True),
+        ('auto', 'approve', True),
+        ('ask', 'approve', False),
+        ('auto', 'reject', True),
+        ('full', 'change', False),
+        ('full', 'no-grant', False),
+        ('full', 'approve', 'customer'),
+        ('full', 'change', 'customer'),
+        ('full', 'no-grant', 'customer'),
+        ('full', 'reject', 'customer'),
+        ('full', 'dialog', 'customer'),
+        ('full', 'robot', 'customer'),
+        ('full', 'invalid', 'customer'),
+        ('full', 'queued', 'customer'),
+        ('full', 'forged', 'customer'),
+        ('full', 'swapped', 'customer'),
+        ('full', 'retitled', 'customer'),
+        ('full', 'rule', 'customer'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_native_mcp_always_ask_in_saved_chat(app_modules, monkeypatch, mode, action, automatic):
+    from contextlib import asynccontextmanager
+
+    from fastapi import HTTPException
+    from open_webui.utils import tool_approval
+    from starlette.responses import StreamingResponse
+
+    middleware = app_modules.middleware
+    user = _user('alice')
+    server_id = 'wilopo-erp' if automatic else 'shared'
+    customer = automatic == 'customer'
+    edit_name = 'customer_edit' if customer else 'update_note'
+    edit_args = {'customer_id': '23', 'customer': 'PT  Contoh', 'note': ' review first\n'} if customer else {'note': 'review first'}
+    if action == 'invalid':
+        edit_args.pop('customer')
+    connection = _native_connection(server_id)
+    if automatic:
+        connection['auth_type'] = 'oauth_2.1_static'
+    else:
+        connection['config']['always_ask_tools'] = ['update_note']
+    specs = [
+        {
+            'name': name,
+            'description': name,
+            'annotations': {'readOnlyHint': name == 'read_note' or not automatic},
+            'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}},
+        }
+        for name in (edit_name, 'read_note')
+    ]
+    if customer:
+        specs[0]['_meta'] = {'wilopocargo.com/approval-required': True}
+        specs[0]['parameters']['properties'].update(customer_id={'type': 'string'}, customer={'type': 'string'})
+        specs[0]['parameters']['required'] = ['customer_id', 'customer']
+        specs[0]['inputSchema'] = specs[0]['parameters']
+
+        rules = {'now': 'a rule' if action == 'rule' else None, 'used': []}
+
+        async def act(user_id, client, target, arguments, call, rule):
+            assert (user_id, target[:3]) == (user.id, (server_id, edit_name, connection['url']))
+            assert call == 'approval-message:call-update'
+            rules['used'].append(rule)
+            return await client.call_tool(edit_name, arguments)
+
+        async def rule_for(call_metadata, tool, definition, arguments):
+            assert call_metadata is metadata and tool == edit_name and definition['_meta'] == specs[0]['_meta']
+            assert arguments == edit_args
+            return rules['now']
+
+        monkeypatch.setattr(middleware, 'run_action', act)
+        monkeypatch.setattr(middleware, 'usable_rule', rule_for)
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, form, metadata, model = _prepare_chat_payload(
+        monkeypatch, app_modules, [connection], user, [f'server:mcp:{server_id}'], client_class=client_class
+    )
+    if automatic:
+        _set_approval_test_erp_oauth(request)
+    await middleware.process_chat_payload(request, form, user, metadata, model)
+    request.app.state.redis = None
+    metadata.update(chat_id='approval-chat', message_id='approval-message', user_id=user.id)
+    metadata['params']['tool_approval_mode'] = mode
+    form['metadata'] = metadata
+    saved = {'role': 'assistant', 'model': model['id'], 'user_id': user.id}
+    emitted = []
+
+    async def emit(event):
+        emitted.append(copy.deepcopy(event))
+
+    async def save(_chat_id, _message_id, update, **_kwargs):
+        saved.update(copy.deepcopy(update))
+
+    async def load(*_args, **_kwargs):
+        return copy.deepcopy(saved)
+
+    async def accessible_chat(*_args, **_kwargs):
+        return SimpleNamespace(user_id=user.id, chat={'params': {'tool_approval_mode': mode}})
+
+    @asynccontextmanager
+    async def edit_output(*_args, **_kwargs):
+        yield saved
+
+    async def no_result(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(middleware.Chats, 'get_message_by_id_and_message_id', load)
+    monkeypatch.setattr(middleware.Chats, 'upsert_message_to_chat_by_id_and_message_id', save)
+    monkeypatch.setattr(middleware.Chats, 'get_accessible_chat_by_id', accessible_chat)
+    monkeypatch.setattr(middleware.Chats, 'edit_message_output', edit_output)
+    monkeypatch.setattr(middleware, 'emit_chat_goal', no_result)
+    monkeypatch.setattr(tool_approval, 'get_event_emitter', no_result)
+
+    call = {
+        'index': 0, 'id': 'call-update', 'type': 'function',
+        'function': {'name': f'{server_id}_{edit_name}', 'arguments': json.dumps(edit_args)},
+    }
+
+    async def chunks():
+        yield f'data: {json.dumps({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": None}]})}\n\n'
+        yield 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+        yield 'data: [DONE]\n\n'
+
+    ctx = {
+        'request': request, 'form_data': form, 'user': user, 'model': model, 'metadata': metadata,
+        'events': [], 'tasks': None, 'event_emitter': emit, 'event_caller': None,
+    }
+    client = client_class.instances[0]
+    try:
+        if action == 'dialog':
+
+            async def allow(*_args, **_kwargs):
+                return True
+
+            metadata['chat_id'] = 'temporary:browser'
+            call_item = {'call_id': 'call-update', **call['function']}
+            _, error, _, _ = await middleware.execute_tool_call(form, metadata, allow, call_item)
+            assert 'saved chat' in error
+            assert client.calls == []
+            return
+        if action == 'invalid':
+            # Nobody is asked to approve what ERP would refuse anyway.
+            call_item = {'call_id': 'call-update', **call['function']}
+            _, error, _, _ = await middleware.execute_tool_call(form, metadata, None, call_item)
+            assert "'customer' is a required property" in error and call_item['status'] == 'failed'
+            assert client.calls == []
+            return
+        if action == 'rule':
+            # They allowed this in advance, so nobody is asked.
+            call_item = {'call_id': 'call-update', **call['function']}
+            await middleware.execute_tool_call(form, metadata, None, call_item)
+            assert client.calls == [(edit_name, edit_args)] and rules['used'] == ['a rule']
+            assert call_item['status'] == 'completed' and 'requires_explicit_approval' not in call_item
+            return
+
+        await middleware.streaming_chat_response_handler(StreamingResponse(chunks(), media_type='text/event-stream'), ctx)
+        item = next(item for item in saved['output'] if item.get('call_id') == 'call-update')
+        assert client.calls == []
+        assert item['status'] == 'pending'
+        assert item.get('title') == ('Ubah data customer PT Contoh' if customer else None)
+        assert item['requires_explicit_approval'] is True
+        assert json.loads(item['arguments']) == edit_args
+        assert any(
+            item.get('status') == 'pending' and item.get('call_id') == 'call-update'
+            for event in emitted for item in event.get('data', {}).get('output', [])
+        )
+
+        if customer:
+            rules['now'] = 'a rule'  # Made while the card waits. The card still needs its own answer.
+
+        if action == 'retitled':
+            item['title'] = 'Catat follow-up Budi'  # Someone wrote it through the API before the card was shown.
+        card = {'title': item.get('title'), 'arguments': item['arguments']}
+
+        async def resolve(decision, human=True):
+            return await tool_approval.resolve_tool_call_output(
+                metadata['chat_id'], metadata['message_id'],
+                tool_approval.ResolveToolCallForm(call_id='call-update', action=decision, **card), user, human=human,
+            )
+
+        async def resume(resolution):
+            metadata['tool_approval_grant'] = resolution['approval_grant']
+            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+
+        if action == 'queued':
+            # The second change waits behind the first one. Its card says what it is too.
+            second = {
+                **copy.deepcopy(item), 'id': 'call-2', 'call_id': 'call-2', 'status': 'in_progress',
+                'arguments': json.dumps({**edit_args, 'customer': 'PT Kedua'}),
+            }
+            for field in ('title', 'approval_fingerprint'):
+                del second[field]
+            await middleware.pause_for_tool_approval('approval-chat', 'approval-message', [item, second], form, metadata)
+            assert [(call['status'], call['title']) for call in saved['output']] == [
+                ('pending', 'Ubah data customer PT Contoh'), ('queued', 'Ubah data customer PT Kedua'),
+            ]
+            return
+        if action == 'forged':
+            # Whoever writes the chat through the API can leave out that this needs a person. It still does, also when
+            # the browser of that person allows everything that does not say so.
+            for human in (False, True):
+                item.pop('requires_explicit_approval', None)
+                resolution = await resolve('approve', human=human)
+                assert resolution['approval_grant'] is None
+                await resume(resolution)
+                assert client.calls == [] and item['status'] == 'pending' and 'approved' not in item
+            return
+        if action == 'swapped':
+            # It says something else than the card did, so what they answered does not count.
+            item['arguments'] = json.dumps({**edit_args, 'customer_id': '24'})
+            with pytest.raises(HTTPException) as refused:
+                await resolve('approve')
+            assert refused.value.status_code == 409 and item['status'] == 'pending' and client.calls == []
+            return
+        if action == 'retitled':
+            await resume(await resolve('approve'))
+            assert client.calls == [] and (item['status'], item['title']) == ('pending', 'Ubah data customer PT Contoh')
+            card.update(title=item['title'])
+            await resume(await resolve('approve'))
+            assert client.calls == [(edit_name, edit_args)]
+            return
+
+        if action == 'robot':
+            with pytest.raises(HTTPException) as refused:
+                await resolve('approve', human=False)
+            assert refused.value.status_code == 403 and item['status'] == 'pending' and client.calls == []
+            # Saying no needs no person.
+            await resolve('reject', human=False)
+        elif action == 'no-grant':
+            item['approved'] = True
+            await middleware.resume_tool_calls(request, form, user, model, metadata, saved)
+        else:
+            resolution = await resolve('reject' if action == 'reject' else 'approve')
+            if action == 'change':
+                item['arguments'] = json.dumps({**edit_args, 'note': 'different'})
+            if resolution['resume'] == 'tools':
+                await resume(resolution)
+        if action in ('change', 'no-grant'):
+            assert client.calls == [] and item['status'] == 'pending'
+            assert item.get('approved') is not True
+        else:
+            assert client.calls == ([(edit_name, edit_args)] if action == 'approve' else [])
+            assert not customer or rules['used'] == ([None] if action == 'approve' else [])
+            with pytest.raises(HTTPException) as duplicate:
+                await resolve('approve')
+            assert duplicate.value.status_code == 409
+
+        if mode == 'full':
+            read_call = {'call_id': 'call-read', 'name': f'{server_id}_read_note', 'arguments': '{}'}
+            await middleware.execute_tool_call(form, metadata, None, read_call)
+            assert client.calls[-1] == ('read_note', {})
+    finally:
+        await middleware.disconnect_mcp_clients(metadata.get('mcp_clients', {}))
+
+
+@pytest.mark.parametrize('policy', ['manual', 'erp', 'other', 'marked-erp', 'marked-other'])
+@pytest.mark.asyncio
+async def test_native_mcp_always_ask_filters_proxy_tools(app_modules, monkeypatch, policy):
+    user = _user('alice')
+    server_id = 'wilopo-erp' if policy in {'erp', 'marked-erp'} else 'shared'
+    connection = _native_connection(server_id)
+    if server_id == 'wilopo-erp':
+        connection['auth_type'] = 'oauth_2.1_static'
+    elif policy == 'manual':
+        connection['config']['always_ask_tools'] = ['update_note']
+    specs = [
+        {'name': name, 'parameters': {'type': 'object', 'properties': {}}}
+        for name in ('update_note', 'read_note', 'unclassified', 'customer_edit', 'task_close')
+    ]
+    specs[0]['annotations'] = {'readOnlyHint': False}
+    specs[1]['annotations'] = {'readOnlyHint': True}
+    # A missing ERP marker must not let the tool use the generic read path.
+    specs[3]['annotations'] = {'readOnlyHint': policy != 'marked-erp'}
+    specs[4]['annotations'] = {'readOnlyHint': False}
+    if policy.startswith('marked-'):
+        for spec in (specs[0], specs[3], specs[4]):
+            spec['_meta'] = {'wilopocargo.com/approval-required': True}
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, _, _, _ = _prepare_chat_payload(
+        monkeypatch, app_modules, [connection], user, [], client_class=client_class
+    )
+    if server_id == 'wilopo-erp':
+        _set_approval_test_erp_oauth(request)
+    client, available = await app_modules.tool_utils.connect_mcp_server(request, server_id, user, {})
+    expected = {
+        'manual': {'read_note', 'unclassified', 'customer_edit', 'task_close'},
+        'erp': {'read_note'},
+        'other': {'update_note', 'read_note', 'unclassified', 'customer_edit', 'task_close'},
+        'marked-erp': {'read_note'},
+        'marked-other': {'read_note', 'unclassified'},
+    }[policy]
+    try:
+        assert {spec['name'] for spec in available} == expected
+        assert set(client.tool_definitions) == expected
+        assert await client.call_tool('read_note', {}) == {'provider': 'native', 'tool': 'read_note'}
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.parametrize(
+    'outcome', ['approve', 'other-tool', 'rule', 'no-secret', 'rotated', '401', 'redirect', 'refused', 'unclear', 'unapproved']
+)
+@pytest.mark.asyncio
+async def test_erp_write_wire_uses_one_bound_proof(app_modules, monkeypatch, caplog, outcome):
+    import base64
+    import hashlib
+    import hmac
+    from uuid import uuid4
+
+    from open_webui.utils.mcp import client as mcp_client
+
+    erp_mcp = app_modules.erp_mcp
+    user = _user('alice')
+    server_id = 'wilopo-erp'
+    connection = {**_native_connection(server_id), 'auth_type': 'oauth_2.1_static'}
+    request, _, _, _ = _prepare_chat_payload(
+        monkeypatch, app_modules, [connection], user, [], client_class=mcp_client.MCPClient
+    )
+    original_token = current_token = 'fixture-user-erp-bearer'
+    secret = b'fixture-only-approval-key-with-32-bytes'
+    tool = 'task_close' if outcome in {'other-tool', 'rule'} else 'customer_edit'
+    rule = {'id': str(uuid4()), 'daily_max': '5', 'until': '2027-03-20'} if outcome == 'rule' else None
+    args = {'task_id': '29124', 'task': 'Revisi  marking'} if tool == 'task_close' else {
+        'customer_id': '23',
+        'customer': 'PT Contoh',
+        'name': 'Ünï Customer',
+        'email': 'buyer@example.test',
+        'recipient_name': '私 Receiver',
+        'address': '  Jl. Mawar 1\n',
+        'province_id': '011',
+        'city_id': ' 7 ',
+        'district_id': '٣',
+        'phone': '+62 812-0000',
+        'whatsapp': '08.12',
+        'note': '  Grüße 私 🚢\r\n\t',
+    }
+    approval_id = str(uuid4())
+    sent = []
+    refreshes = []
+
+    async def oauth_token(user_id, client_id, force_refresh=False):
+        assert (user_id, client_id) == (user.id, f'mcp:{server_id}')
+        if force_refresh:
+            refreshes.append(client_id)
+        return {'access_token': 'another-token' if force_refresh else current_token}
+
+    def transport(http_request):
+        if http_request.method != 'POST':
+            return httpx2.Response(405)
+        message = json.loads(http_request.content)
+        method = message['method']
+        response = {'jsonrpc': '2.0', 'id': message.get('id')}
+        if method == 'server/discover':
+            response['error'] = {'code': -32601, 'message': 'Legacy server'}
+        elif method == 'initialize':
+            response['result'] = {
+                'protocolVersion': '2025-06-18',
+                'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'ERP fixture', 'version': '1'},
+            }
+        elif method == 'notifications/initialized':
+            return httpx2.Response(202)
+        elif method == 'tools/list':
+            response['result'] = {
+                'tools': [
+                    {
+                        'name': tool,
+                        'inputSchema': {'type': 'object'},
+                        'annotations': {'readOnlyHint': False},
+                        '_meta': {'wilopocargo.com/approval-required': True},
+                    }
+                ]
+            }
+        else:
+            assert method == 'tools/call'
+            sent.append((http_request.url.path, http_request.headers['Authorization'], message['params']))
+            if outcome == '401':
+                return httpx2.Response(401)
+            if outcome == 'redirect':
+                return httpx2.Response(307, headers={'Location': '/other'})
+            refusal = {
+                'refused': 'This task is already resolved.', 'unclear': 'unexpected database error with private@example.test',
+            }.get(outcome)
+            response['result'] = {
+                'content': [{'type': 'text', 'text': refusal or 'Saved.'}],
+                'isError': refusal is not None,
+                **({'_meta': {'wilopocargo.com/unchanged': True}} if outcome == 'refused' else {}),
+            }
+        return httpx2.Response(200, json=response)
+
+    request.app.state.oauth_client_manager = SimpleNamespace(get_oauth_token=oauth_token)
+    monkeypatch.setattr(erp_mcp, 'ERP_MCP_APPROVAL_SECRET', b'short' if outcome == 'no-secret' else secret)
+    monkeypatch.setattr(erp_mcp, 'time', lambda: 1000)
+    monkeypatch.setattr(
+        mcp_client, 'create_httpx_client',
+        lambda **kwargs: httpx2.AsyncClient(transport=httpx2.MockTransport(transport), **kwargs),
+    )
+    client, _ = await app_modules.tool_utils.connect_mcp_server(
+        request, server_id, user, {}, include_chat_only=True
+    )
+    try:
+        if outcome == 'rotated':
+            send = client.client.session.call_tool
+
+            async def rotate_and_send(*call_args, **kwargs):
+                nonlocal current_token
+                current_token = 'rotated-token'
+                return await send(*call_args, **kwargs)
+
+            monkeypatch.setattr(client.client.session, 'call_tool', rotate_and_send)
+
+        with caplog.at_level(logging.DEBUG, logger='mcp.client.streamable_http'):
+            async with asyncio.timeout(3):
+                if outcome in {'approve', 'other-tool', 'rule'}:
+                    saved = await erp_mcp.call_approved_write(client, connection['url'], tool, args, approval_id, rule)
+                    assert saved == [{'type': 'text', 'text': 'Saved.'}]
+                elif outcome == 'unapproved':
+                    # A newer server gets the tool's name as a header, which stops any other way to it before it leaves.
+                    auth, bearer = client.connect_kwargs['auth'], f'Bearer {original_token}'
+                    for name in ('task_get', tool):
+                        http_request = httpx2.Request('POST', connection['url'], headers={'mcp-name': name})
+                        if name == 'task_get':
+                            assert auth._check_write(http_request, bearer) is True
+                        else:
+                            with pytest.raises(httpx2.RequestError):
+                                auth._check_write(http_request, bearer)
+                            # One approval lets one request through, whoever tries again.
+                            write = erp_mcp._Write(auth, erp_mcp._bearer_sha256(bearer))
+                            context = erp_mcp._write.set(write)
+                            try:
+                                assert auth._check_write(http_request, bearer) is False
+                                with pytest.raises(httpx2.RequestError):
+                                    auth._check_write(http_request, bearer)
+                            finally:
+                                erp_mcp._write.reset(context)
+                    for wrong_tool, audience in (('task_get', connection['url']), (tool, 'https://other.test/mcp')):
+                        with pytest.raises(erp_mcp.ERPWriteRefused):
+                            await erp_mcp.call_approved_write(client, audience, wrong_tool, args, approval_id)
+                else:
+                    expected, message = {
+                        'no-secret': (erp_mcp.ERPWriteRefused, 'not switched on yet'),
+                        'rotated': (erp_mcp.ERPWriteRefused, 'was not sent'),
+                        'refused': (erp_mcp.ERPWriteRefused, '^This task is already resolved.$'),
+                        # Nobody knows whether these were saved, so nothing says that they were not.
+                        '401': (erp_mcp.ERPWriteUnknown, 'did not confirm'),
+                        'redirect': (erp_mcp.ERPWriteUnknown, 'did not confirm'),
+                        'unclear': (erp_mcp.ERPWriteUnknown, 'did not confirm'),
+                    }[outcome]
+                    with pytest.raises(expected, match=message) as error:
+                        await erp_mcp.call_approved_write(client, connection['url'], tool, args, approval_id)
+                    assert 'private@example.test' not in str(error.value)
+
+        assert not refreshes
+        if outcome in {'no-secret', 'rotated', 'unapproved'}:
+            assert sent == []
+            return
+        (path, authorization, params), = sent
+        assert path == '/mcp' and authorization == f'Bearer {original_token}'
+        assert params['name'] == tool and params['arguments'] == args
+        proof = params['_meta']['wilopocargo.com/approval']
+        encoded, signature = proof.encode().split(b'.')
+        assert signature == base64.urlsafe_b64encode(hmac.digest(secret, encoded, 'sha256')).rstrip(b'=')
+        claims = json.loads(base64.urlsafe_b64decode(encoded + b'=' * (-len(encoded) % 4)))
+        assert claims == {
+            'id': approval_id,
+            'arguments': args,
+            'aud': connection['url'],
+            'tool': tool,
+            'token_sha256': hashlib.sha256(original_token.encode()).hexdigest(),
+            'exp': 1060,
+            **({'rule': rule} if rule else {}),
+        }
+        assert original_token not in caplog.text and proof not in caplog.text
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'problem'),
+    [
+        ({'task_id': '23', 'task': 'Revisi'}, None),
+        ({'task_id': '23'}, "'task' is a required property"),
+        ({'task_id': 23, 'task': 'Revisi'}, "23 is not of type 'string'"),
+        ({'task_id': '23', 'task': None}, "None is not of type 'string'"),
+        ({'task_id': '23', 'task': 'Revisi', 'status': 'x'}, 'Additional properties are not allowed'),
+        ({'task_id': '23', 'task': 'x' * 32 * 1024}, 'too much text'),
+        ({'task_id': '23', 'task': '\ud800'}, 'not valid'),
+    ],
+)
+def test_erp_write_is_corrected_before_anyone_approves_it(app_modules, arguments, problem):
+    text = {'type': 'string'}
+    schema = {
+        'type': 'object', 'properties': {'task_id': text, 'task': text}, 'required': ['task_id', 'task'],
+        'additionalProperties': False,
+    }
+    found = app_modules.erp_mcp.write_problem(schema, arguments)
+    assert found is None if problem is None else problem in found
+    if problem is None:
+        assert app_modules.erp_mcp.write_problem({'type': 'object'}, {'task_id': 23}) == 'Send every value as text.'
+
+
+def test_another_server_can_have_a_tool_with_the_same_name(app_modules):
+    is_erp_write = app_modules.erp_mcp.is_erp_write
+    assert is_erp_write(('wilopo-erp', 'task_close', 'https://erp.test/mcp', None))
+    assert not is_erp_write(('shared', 'task_close', 'https://erp.test/mcp', None)) and not is_erp_write(None)
+
+
+@pytest.mark.parametrize('ready', [True, False])
+@pytest.mark.asyncio
+async def test_erp_offers_only_the_write_tools_that_both_sides_agree_on(app_modules, monkeypatch, ready):
+    user, server_id = _user('alice'), 'wilopo-erp'
+    if not ready:
+        monkeypatch.setattr(app_modules.erp_mcp, 'ERP_MCP_APPROVAL_SECRET', b'too short')
+    connection = {**_native_connection(server_id), 'auth_type': 'oauth_2.1_static'}
+    specs = [
+        {
+            'name': name, 'parameters': {'type': 'object', 'properties': {}}, 'annotations': {'readOnlyHint': read_only},
+            **({'_meta': {'wilopocargo.com/approval-required': True}} if marked else {}),
+        }
+        for name, read_only, marked in (
+            ('task_get', True, False),
+            ('customer_edit', False, True),
+            ('task_create', False, False),  # ERP does not ask for an approval.
+            ('task_close', True, True),  # It says that it only reads, so nobody would be asked.
+            ('salary_edit', False, True),  # Not on our list.
+        )
+    ]
+    client_class = _in_process_mcp_client_class(native_specs=specs)
+    request, _, _, _ = _prepare_chat_payload(monkeypatch, app_modules, [connection], user, [], client_class=client_class)
+    _set_approval_test_erp_oauth(request)
+    client, available = await app_modules.tool_utils.connect_mcp_server(
+        request, server_id, user, {}, include_chat_only=True
+    )
+    try:
+        writes = {'customer_edit'} if ready else set()
+        assert {spec['name'] for spec in available} == set(client.tool_definitions) == {'task_get'} | writes
+        assert set(client.approval_required_tools) >= writes
+    finally:
+        await client.disconnect()
+
+
+def test_mcp_always_ask_config_requires_a_list_of_tool_names(app_modules):
+    connection = _native_connection()
+    connection['config']['always_ask_tools'] = ['update_note']
+    parsed = app_modules.configs.ToolServerConnection.model_validate(connection)
+    assert parsed.model_dump()['config']['always_ask_tools'] == ['update_note']
+
+    for malformed in ('update_note', ['update_note', 1]):
+        connection['config']['always_ask_tools'] = malformed
+        with pytest.raises(ValidationError):
+            app_modules.configs.ToolServerConnection.model_validate(connection)
 
 
 @pytest.mark.asyncio
