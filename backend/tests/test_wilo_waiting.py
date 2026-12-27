@@ -261,6 +261,8 @@ async def _check_waiting():
             'a person after the greeting': ([ask, (at(10, 0, 3), 'Halo', None), (at(10, 9), 'Sudah', None)], None),
             'a person who is quick after a reminder': ([ask, (at(10, 5), 'Halo kak?'), (at(10, 5, 6), 'Sudah', None)], None),
             'the greeting between two messages': ([(at(10, 0, 0), 'Halo'), (at(10, 0, 2), 'Mau tanya'), (at(10, 0, 4), 'Halo', None)], '10.00'),
+            'the greeting that comes back': ([ask, (at(10, 0, 2), 'Halo', None), (at(10, 30), 'Kak?'), (at(10, 30, 2), 'Halo', None)], '10.00'),
+            'two pictures from the app': ([ask, (at(10, 0, 5), '', None), (at(10, 5), '', None)], None),
             'a broadcast': ([ask, (at(11), 'Promo', 'broadcast')], '10.00'),
             'more than one page': ([(at(10, minute), f'Pesan {minute}') for minute in range(25)], '10.00'),
             'an answer on the second page': ([ask, (at(10, 1), 'Ya', 'human'), *((at(11, n), 'Halo?') for n in range(30))], '11.00'),
@@ -343,6 +345,15 @@ async def _check_groups():
         await w.read(end)
         await w.check(end)
         assert await w.waits() == {} == await w.notes()
+
+    # Nobody could read the groups for longer than that. The old wait was answered meanwhile, so the new question is its own.
+    async with Desk() as w:
+        w.groups.group('1@g.us', '88/WC-CONTOH', (NOON - DAY, 'anita', 'Halo?'))
+        await w.read(NOON)
+        later = NOON + 17 * DAY
+        w.groups.group('1@g.us', '88/WC-CONTOH', (NOON - DAY, 'anita', 'Halo?'), (NOON + MINUTE, 'Me', 'Ya'), (later - HOUR, 'anita', 'Baru?'))
+        await w.read(later)
+        assert await w.waits() == {'88/WC-CONTOH': '13.00'}
 
 
 async def _check_people():
@@ -480,7 +491,7 @@ async def _check_rounds():
         late = fine + HOUR + 2 * TEN
         await w.read(late)
         await w.check(late)
-        item = (await w.items())['wa_waiting:c1:' + str(int((NOON - 4 * HOUR).timestamp()))]
+        item = (await w.items())['wa_waiting:zernio:nomor-1:c1:' + str(int((NOON - 4 * HOUR).timestamp()))]
         assert sorted(await w.notes()) == ['Anita', 'PT Satu'] and item.last_seen_at < late.timestamp()
         w.groups.group('1@g.us', '88/WC-CONTOH', (NOON - 4 * HOUR, 'anita', 'Halo?'), (late, 'Me', 'Halo'))
         await w.read(late + TEN)
@@ -499,6 +510,19 @@ async def _check_rounds():
         w.zernio.accounts = {'nomor-2': 'connected'}
         await w.read(w.clock.now + TEN)
         assert set((await w.states())['zernio']) == {'nomor-2'}
+
+        # Someone answers, and just then the chat cannot be read. Nobody is told that it still waits.
+        begin = START + 3 * DAY
+        w.clock.set(begin)
+        w.zernio.chat('d2', (begin, 'Halo?'), phone='6281200000001', account='nomor-2')
+        await w.read(begin + MINUTE)
+        w.clock.set(begin + HOUR)
+        w.zernio.chat('d2', (begin, 'Halo?'), (begin + HOUR, 'Ya', 'human'), phone='6281200000001', account='nomor-2')
+        w.zernio.broken = {'/conversations/d2/messages': 500}
+        await w.read(begin + 2.8 * HOUR)
+        await w.check(begin + 3 * HOUR)
+        assert '6281200000001' in await w.waits() and 'PT Satu' not in await w.notes()
+        w.zernio.broken = {}
 
         # Two workers: one round.
         w.clock.set(w.clock.now + 2 * TEN)
@@ -537,6 +561,37 @@ async def _check_settings():
         assert await w.notes() == {}
         await w.choose('off')
         assert await w.read(NOON + HOUR) == [] and await w.states() == {}
+
+    # Off and on again. Until Zernio is read once, its list stays, and nobody is told twice. The groups go on.
+    async with Desk() as w:
+        w.zernio.chat('c1', (NOON - 4 * HOUR, 'Halo?'), phone='6281200000001')
+        w.groups.group('1@g.us', '88/WC-CONTOH', (NOON - 4 * HOUR, 'anita', 'Halo?'))
+        w.erp.owns('101', '6281200000001', 41, 'PT Satu')
+        w.erp.owns('101', '88/WC-CONTOH', 7, 'Anita')
+        await w.read(NOON)
+        await w.check()
+        assert sorted(await w.notes()) == ['Anita', 'PT Satu'] and await w.brief()
+        await w.choose('off')
+        await w.choose('on')
+        w.groups.group('1@g.us', '88/WC-CONTOH', (NOON - 4 * HOUR, 'anita', 'Halo?'), (NOON, 'Me', 'Ya'))
+        for path in ('/accounts', '/conversations'):  # Not even its numbers, and then a number without its chats.
+            w.zernio.broken = {path: 503}
+            await w.read(w.clock.now + TEN)
+            await w.check(w.clock.now + NEXT)
+            assert list(await w.notes()) == ['PT Satu'], path
+        w.zernio.broken = {}
+        await w.read(w.clock.now + TEN)
+        await w.check(w.clock.now + NEXT)
+        assert list(await w.notes()) == ['PT Satu'] and await w.brief() is None
+        # A new number that cannot be read yet does not hold up the other one.
+        w.zernio.accounts = {'nomor-1': 'connected', 'baru': 'connected'}
+        w.zernio.chat('c1', (NOON - 4 * HOUR, 'Halo?'), (NOON, 'Ya', 'human'), phone='6281200000001')
+        for number in range(3):
+            w.zernio.chat(f'x{number}', (NOON, 'Halo?'), phone=f'628120000001{number}', account='baru')
+        w.zernio.broken = {f'/conversations/x{number}/messages': 500 for number in range(3)}
+        await w.read(w.clock.now + TEN)
+        await w.check(w.clock.now + NEXT)
+        assert 'read_at' not in (await w.states())['zernio']['baru'] and await w.notes() == {}
 
 
 async def _check_working_hours():

@@ -91,7 +91,7 @@ class _Answer(BaseModel):
     status: Literal['ok', 'not_permitted', 'failed']
     truncated: bool
     items: list[_Item]
-    kept: set[str] = set()  # Items of before that could not be checked now.
+    kept: list[str] = []  # Items whose key begins with one of these could not be checked now.
 
 
 class WorkItems(BaseModel):
@@ -156,6 +156,7 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
                 select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.source_key.startswith(f'{part.source}:'))
             )}
             seen, records = set(), {row.record_id for row in part.items}
+            kept = tuple(f'{part.source}:{key}' for key in part.kept)
             for rank, row in enumerate(part.items):
                 key = f'{part.source}:{row.key}'
                 seen.add(key)
@@ -173,7 +174,7 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
             for key, item in saved.items():
                 # Of a list that was cut off, nobody knows what happened to the rest, unless it is there in another state.
                 gone = not part.truncated or item.data['record_id'] in records
-                if key not in seen and key.partition(':')[2] not in part.kept and item.status == 'open' and gone:
+                if key not in seen and not key.startswith(kept) and item.status == 'open' and gone:
                     item.status, item.done_at = 'done', now
         await db.commit()
 

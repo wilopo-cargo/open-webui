@@ -58,6 +58,7 @@ class _Message(NamedTuple):
     at: float
     by: Literal['customer', 'staff', 'app']  # app: from the WhatsApp Business app, by a person or its automatic greeting.
     closing: bool = False
+    text: str = ''  # Of the app, because its automatic message is the same every time. Never saved.
 
 
 class _GroupMessage(BaseModel):
@@ -175,15 +176,22 @@ async def forget_channels(keep: list[str]) -> None:
 
 def _unanswered(messages) -> tuple[list[int] | None, bool]:
     """Oldest first: when the open wait began and its last message, and whether an answer was there to begin after."""
-    wait, answered = None, False
+    wait, answered, automatic = None, False, set()
     for message in messages:
         if message.by == 'customer':
             if not message.closing:
                 wait = [wait[0] if wait else int(message.at), int(message.at)]
-        # The app greets by itself, right after the first message. Anything later is a person.
-        elif message.by == 'staff' or wait and message.at - wait[0] > _GREETING_SECONDS:
+        # The app greets by itself right after the first message, and can repeat that text. Anything else is a person.
+        elif message.by == 'app' and wait and message.at - wait[0] <= _GREETING_SECONDS:
+            automatic |= {message.text} - {''}
+        elif message.by == 'staff' or wait and message.text not in automatic:
             wait, answered = None, True
     return wait, answered
+
+
+def _recent(part: dict, oldest: int) -> dict[str, list]:
+    """Who waited after the last round. Not a wait of which even the last message is too old to be read again."""
+    return {id: row for id, row in part.get('waiting', {}).items() if row[2] >= oldest}
 
 
 def _row(who: str, wait: list[int], answered: bool, before: list | None) -> list:
@@ -231,9 +239,10 @@ async def _read_zernio(connection: dict, state: dict) -> None:
     accounts = [row async for page in api.pages('/accounts', platform='whatsapp') for row in page['data']]
     for id in state.keys() - {row['id'] for row in accounts}:
         del state[id]
-    for id in (row['id'] for row in accounts if row['status'] == 'connected'):
+    connected = {row['id']: state.setdefault(row['id'], {'waiting': {}}) for row in accounts if row['status'] == 'connected'}
+    for id, part in connected.items():
         try:
-            await _read_account(api, id, state.setdefault(id, {'waiting': {}}))
+            await _read_account(api, id, part)
         except Exception as error:
             if isinstance(error, _ZernioError) and error.status == 429:
                 raise  # Too many requests. The other numbers wait for the next round too.
@@ -243,7 +252,7 @@ async def _read_zernio(connection: dict, state: dict) -> None:
 async def _read_account(api: _Zernio, account: str, part: dict) -> None:
     """Zernio lists what changed, oldest change first. `since` moves along, so a round that stops goes on from there."""
     oldest, failed = int(time()) - KEEP_SECONDS, 0
-    part['waiting'] = {id: row for id, row in part['waiting'].items() if row[2] >= oldest}
+    part['waiting'] = _recent(part, oldest)
     again = {id: row for id, row in part.get('again', {}).items() if row[1] >= oldest}
     part['again'] = dict(again)
     since = part.get('since') or datetime.fromtimestamp(int(time()) - _FIRST_SECONDS, UTC).isoformat()
@@ -296,7 +305,7 @@ def _zernio_message(row: dict) -> _Message | None:
         files = {file.get('type') for file in row.get('attachments') or ()}
         return _Message(at, 'customer', files == {'sticker'} or not files and _closing(row.get('message') or ''))
     by = {'human': 'staff', 'api': 'staff', None: 'app'}.get(row.get('sentVia'))
-    return _Message(at, by) if by else None
+    return _Message(at, by, text=row.get('message') or '') if by else None
 
 
 async def _read_groups(app, id: str, connection: dict, state: dict) -> None:
@@ -304,12 +313,13 @@ async def _read_groups(app, id: str, connection: dict, state: dict) -> None:
     from open_webui.utils.tools import _connect_mcp_server
 
     now = datetime.fromtimestamp(int(time()), UTC)
+    oldest = int(now.timestamp()) - KEEP_SECONDS
     names, messages, page = {}, defaultdict(list), 0
     client, _ = await _connect_mcp_server(_build_request(app), id, None, {}, connection)
     try:
         while page is not None:
             result = await client.call_tool_raw('list_messages_in_range', {
-                'since': datetime.fromtimestamp(now.timestamp() - KEEP_SECONDS, UTC).isoformat(), 'until': now.isoformat(),
+                'since': datetime.fromtimestamp(oldest, UTC).isoformat(), 'until': now.isoformat(),
                 'groups_only': True, 'limit': 1000, 'page': page,
             })
             if result.get('isError'):
@@ -339,7 +349,7 @@ async def _read_groups(app, id: str, connection: dict, state: dict) -> None:
         for row in rows:
             places[row.sender_jid].add(markings.get(jid, jid))
     staff = {sender for sender, seen in places.items() if len(seen) > 1}
-    before, waiting = state.get('groups', {}).get('waiting', {}), {}
+    before, waiting = _recent(state.get('groups', {}), oldest), {}
     for jid in markings:
         wait, answered = _unanswered(
             _Message(row.time.timestamp(), 'staff' if row.sender == 'Me' or row.sender_jid in staff else 'customer',
@@ -372,12 +382,25 @@ async def waiting_customers(client, connections: list[str], now: datetime) -> tu
     """This employee's own customers who wait longer than two working hours, in the shape of ERP's other sources."""
     async with get_async_db() as db:
         channels = await db.scalars(select(WiloChannel).where(WiloChannel.id.in_(connections)))
-        parts = [part for channel in channels for part in channel.state.values()]
-    fresh, stale = [], []
-    for part in parts:
-        (fresh if part.get('read_at', 0) > now.timestamp() - FRESH_SECONDS else stale).append(part)
+        states = {channel.id: channel.state for channel in channels}
     before = _two_working_hours_ago(now, await Config.get(HOLIDAYS_KEY) or ())
-    chats = sorted((began, id, chat) for part in fresh for id, (chat, began, _) in part['waiting'].items() if began < before)
+    chats, kept = [], []
+    for connection in connections:
+        # Until the first round of a connection or a number is done, nobody knows who is still missing.
+        if not states.get(connection):
+            kept.append(f'{connection}:')
+        for number, part in states.get(connection, {}).items():
+            if not part.get('read_at'):
+                kept.append(f'{connection}:{number}:')
+                continue
+            stale = part['read_at'] <= now.timestamp() - FRESH_SECONDS
+            for id, (chat, began, _) in part['waiting'].items():
+                key = f'{connection}:{number}:{id}:{began}'
+                if stale or id in part.get('again', ()):
+                    kept.append(key)  # It could not be read, often right after someone answered.
+                elif began < before:
+                    chats.append((began, key, chat))
+    chats.sort()
     asked, customers = list(dict.fromkeys(chat for _, _, chat in chats)), {}
     for start in range(0, len(asked) or 1, _MATCH):  # Also without any, because the answer says who this employee is.
         result = await client.call_tool_raw('customer_match', {'chats': asked[start:start + _MATCH]})
@@ -387,18 +410,15 @@ async def waiting_customers(client, connections: list[str], now: datetime) -> tu
         for match in answer.matches:
             customers.setdefault(match.chat, match)
     items = []
-    for began, id, chat in chats:
+    for began, key, chat in chats:
         if match := customers.get(chat):
             at = datetime.fromtimestamp(began, WIB)
             items.append({
-                'key': f'{id}:{began}', 'record_id': match.customer_id, 'label': '' if chat.isdigit() else chat,
+                'key': key, 'record_id': match.customer_id, 'label': '' if chat.isdigit() else chat,
                 'customer_id': match.customer_id, 'customer': match.customer, 'state': at.isoformat(),
                 'date': at.date().isoformat(), 'count': 0, 'owing': 0,
             })
-    # Of what could not be read this hour, nobody knows who was answered meanwhile.
-    kept = [f'{id}:{began}' for part in stale for id, (_, began, _) in part['waiting'].items()]
-    status = 'ok' if parts or not connections else 'failed'
-    return answer.employee_id, {'source': WAITING, 'status': status, 'truncated': False, 'items': items, 'kept': kept}
+    return answer.employee_id, {'source': WAITING, 'status': 'ok', 'truncated': False, 'items': items, 'kept': kept}
 
 
 async def channels_report() -> list[dict]:
