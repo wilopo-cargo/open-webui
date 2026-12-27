@@ -351,8 +351,8 @@ async def _read(source, toolkit, arguments, *, event_caller=None, can_ask=True):
     if interactive:
         client = MCPClient(event_caller=event_caller, server_name='Gmail')
     else:
-        # Google follows someone's saved "Always allow" only for an app that says it can ask them.
-        client = MCPClient(event_caller=nobody_there if can_ask else None)
+        # Google follows someone's saved "Always allow" for Gmail only for an app that says it can ask them.
+        client = MCPClient(event_caller=nobody_there if toolkit == 'gmail' and can_ask else None)
     try:
         async with asyncio.timeout(150 if interactive else 15):
             await client.connect(

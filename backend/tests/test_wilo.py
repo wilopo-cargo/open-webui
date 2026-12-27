@@ -216,7 +216,7 @@ class GoogleFixture:
 
         class Client:
             def __init__(self, *, event_caller):
-                assert event_caller
+                self.can_ask = event_caller is not None
 
             async def connect(self, url, headers=None, *, httpx_client_factory=None, **kwargs):
                 try:
@@ -224,6 +224,7 @@ class GoogleFixture:
                     assert scheme == 'Bearer' and self.token in fixture.verified
                     self.user, self.toolkit = fixture.tokens[self.token]
                     assert url == MCP_URLS[self.toolkit] and httpx_client_factory is not None
+                    assert self.can_ask is (self.toolkit == GMAIL)
                     assert not kwargs.get('auth') and not kwargs.get('tether')
                 except (AssertionError, KeyError, ValueError) as error:
                     fixture.errors.append(str(error))
