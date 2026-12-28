@@ -229,4 +229,4 @@ async def brief_actions(user_id: str, now: datetime, activity: dict) -> str | No
     ]
     if len(rows) > _BRIEF_LINES:
         lines.append(f'- {len(rows) - _BRIEF_LINES} lainnya di Aktivitas')
-    return f'Yang sudah saya kerjakan di V3 tanpa tanya dulu ({len(rows)}):\n\n' + '\n'.join(lines)
+    return f'Yang udah aku kerjain di V3 tanpa nanya dulu ({len(rows)}):\n\n' + '\n'.join(lines)

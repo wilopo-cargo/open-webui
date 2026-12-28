@@ -857,9 +857,9 @@ async def _check_brief():
 
         # An old list is never presented as today's. After a week without V3, the brief stops mentioning it.
         content, _ = await brief(21, check=False)
-        assert content == 'Saya belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
+        assert content == 'Aku belum bisa cek permintaan di V3 hari ini. Data terakhir ada di Aktivitas.'
         # After two days the list itself is hidden too, so the brief no longer points to it.
-        assert (await brief(23, check=False))[0] == 'Saya belum bisa cek permintaan di V3 hari ini.'
+        assert (await brief(23, check=False))[0] == 'Aku belum bisa cek permintaan di V3 hari ini.'
         assert (await brief(29, check=False))[0] is None and await w.titles() == []
 
         # With nothing open there is nothing to say.
@@ -882,7 +882,7 @@ async def _check_brief():
         w.erp.close(4, datetime(2027, 1, 11, 7, 10, tzinfo=WIB))
         w.erp.close(1, datetime(2027, 1, 11, 10, 0, tzinfo=WIB))
         w.erp.down = True
-        assert (await brief(12))[0].startswith('Saya belum bisa cek')
+        assert (await brief(12))[0].startswith('Aku belum bisa cek')
         w.erp.down = False
         w.erp.close(2, datetime(2027, 1, 13, 8, 0, tzinfo=WIB))
         await w.check(datetime(2027, 1, 13, 9, 50, tzinfo=WIB))

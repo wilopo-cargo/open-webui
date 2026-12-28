@@ -251,7 +251,7 @@ async def _check_rules():
         activity = {}
         line = await w.line(activity)
         assert line.endswith(
-            'Yang sudah saya kerjakan di V3 tanpa tanya dulu (5):\n\n- Tutup tugas Revisi marking, selesai\n'
+            'Yang udah aku kerjain di V3 tanpa nanya dulu (5):\n\n- Tutup tugas Revisi marking, selesai\n'
             '- Tutup tugas Revisi marking, ditolak V3\n- Tutup tugas Revisi marking, belum pasti, cek di V3\n'
             '- Tutup tugas Revisi marking, selesai\n- Tutup tugas Revisi marking, selesai'
         ), line
@@ -261,7 +261,7 @@ async def _check_rules():
         for _ in range(7):
             await w.act(rule=rule)
         line = await w.line(activity)
-        assert 'tanpa tanya dulu (7)' in line and line.count('- Tutup tugas') == 5 and '- 2 lainnya di Aktivitas' in line
+        assert 'tanpa nanya dulu (7)' in line and line.count('- Tutup tugas') == 5 and '- 2 lainnya di Aktivitas' in line
         response = await w.request('GET', '/chats/wilo/activity?teams=true', 'alice')
         assert [row['asked'] for row in response.json()['actions']] == [False] * 10
 
