@@ -542,7 +542,7 @@ async def _brief_lists(user, model, now: datetime, activity: dict) -> str | None
         # Never present an old list as today's. Before 07.30, after 18.00 and on Sunday no check has failed yet.
         if now.weekday() == 6 or not 7.5 <= now.hour + now.minute / 60 < 18:
             return None
-        return 'Saya belum bisa cek permintaan di V3 hari ini.' + (
+        return 'Aku belum bisa cek permintaan di V3 hari ini.' + (
             ' Data terakhir ada di Aktivitas.' if view['listed'] else ''
         )
     if not view['listed']:
