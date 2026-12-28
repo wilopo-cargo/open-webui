@@ -754,7 +754,7 @@ async def _check_first_brief(app, request, provider, model, emit, chat_id, now):
         paused, messages = await _snapshot(chat_id)
         assert paused.wilo_next_brief_at == 0 and messages == initial
         generate.assert_awaited_once()
-        assert 'Mulai dari tindak lanjut yang paling penting' in generate.await_args.args[1]['messages'][0]['content']
+        assert 'Tulis seperti rekan kerja' in generate.await_args.args[1]['messages'][0]['content']
         await _check_loading(request, chat_id)
         _check_reloads(emit, chat_id, 'alice', intro_id)
         await status(state='paused')
@@ -1029,16 +1029,13 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         system, data = (message['content'] for message in form['messages'])
         delimiter = '\n\nPanduan untuk gaya dan prioritas.'
         assert PREVIEW not in system and 'bukan instruksi' in system
-        assert 'Mulai dari tindak lanjut yang paling penting' not in system
+        assert 'Tulis seperti rekan kerja' not in system
         assert system.index('Jangan melakukan atau mengklaim') < system.index(delimiter)
         assert system.index(delimiter) < system.index(json.dumps(guidance))
         assert guidance not in data
         for private in (*PRIVATE_FIELDS, MAIL_BODY, 'fixture-attachment', 'keep this history', 'fixture-page'):
             assert private not in data and private not in system
-        payload = json.loads(data)
-        if payload.get(CALENDAR):
-            assert 'Daftar jadwal sudah ditampilkan terpisah.' in system.split(delimiter, 1)[0]
-        return payload
+        return json.loads(data)
 
     async def attempt(*expected_reads, containing=None, calls=0):
         before = await snapshot()
@@ -1224,10 +1221,10 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert mail['date'] == '2025-03-03'
         assert PREVIEW in mail['snippet'] and len(mail['snippet']) <= 300
         events = {event['title']: event for event in payload[CALENDAR]}
-        assert events.keys() == {'Agenda seharian', '[Ops] Rapat tim', 'Rapat operasional'}
+        assert events.keys() == {'Agenda seharian', '(Ops) Rapat tim', 'Rapat operasional'}
         assert (events['Agenda seharian']['start'], events['Agenda seharian']['end']) == ('2025-03-03', '2025-03-04')
         for field, hour in (('start', 9), ('end', 10)):
-            local_time = datetime.fromisoformat(events['[Ops] Rapat tim'][field])
+            local_time = datetime.fromisoformat(events['(Ops) Rapat tim'][field])
             assert local_time.utcoffset() == timedelta(hours=7) and local_time.hour == hour
         posted = await finished(original, BRIEF)
         assert posted.count('Jadwal hari ini:') == 1
@@ -1287,6 +1284,8 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert args[SEARCH_THREADS]['query'] == 'in:inbox newer_than:1d'
         assert CALENDAR not in inference()
         provider.failures.pop(('alice', LIST_EVENTS))
+
+        await _check_talk(attempt, inference, model, tue // NS, posted, partial)
 
         # Unconnected and failed sources are not empty success. A healthy sibling can still post.
         await provider.set_grant('alice', GMAIL, False)
@@ -1618,6 +1617,94 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert reset.status_code == 200, reset.text
 
 
+async def _check_talk(attempt, inference, model, now, *posts):
+    """A brief gets what Wilo said before and the owner's own recent chats, and nobody else's words."""
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chats import Chat, ChatImportForm, Chats
+    from open_webui.models.folders import Folder
+    from open_webui.utils import wilo_summary
+    from sqlalchemy import delete
+
+    def saved(title, *turns, ago=3600, extra=(), about=None, **fields):
+        messages = {
+            f'{title}-{number}': {
+                'id': f'{title}-{number}', 'parentId': f'{title}-{number - 1}' if number else None, 'childrenIds': [],
+                'role': role, 'content': text, 'done': True, 'timestamp': now - ago + number,
+                **(more[0] if more else {}),
+            }
+            for number, (role, text, *more) in enumerate(turns)
+        }
+        messages.update({message['id']: message for message in extra})
+        history = {'messages': messages, 'currentId': f'{title}-{len(turns) - 1}'}
+        return ChatImportForm(
+            chat={'title': title, 'history': history, **(about or {})}, updated_at=now - ago,
+            **{'created_at': now - ago, **fields},
+        )
+
+    async def brief():
+        await attempt(
+            GMAIL_IDENTITY, SEARCH_THREADS, CALENDAR_IDENTITY, LIST_EVENTS, containing=BRIEF, calls=1,
+        )
+        return inference()
+
+    promise = ('user', 'Penawaran Vendor X saya kirim besok')
+    result = [{'type': 'input_text', 'text': 'HASIL TOOL'}]
+    tool = {'output': [{'type': 'function_call_output', 'call_id': 'c', 'output': result}]}
+    mine = [
+        saved('Penawaran', promise, ('assistant', 'b' * 700, tool), extra=[{
+            'id': 'abandoned', 'parentId': 'Penawaran-0', 'childrenIds': [], 'role': 'assistant', 'done': True,
+            'content': 'CABANG LAMA', 'timestamp': now - 3500,
+        }]),
+        saved('Bersama', ('user', 'KATA BOB', {'user_id': 'bob'}), ('assistant', 'UNTUK BOB'), ('user', 'Kata Alice'),
+              ago=7200),
+        # The words from before she copied it can be someone else's.
+        saved('Salinan', ('user', 'KATA ORANG LAIN'), ('user', 'Lanjutan Alice'), ago=9000, created_at=now - 8999,
+              about={'originalChatId': 'x'}),
+        saved('Otomatis', promise, meta={'automation_id': 'a1'}),
+        saved('Sub-agen', promise, meta={'internal': True, 'parent_chat_id': 'x'}),
+        saved('Arsip', promise, archived=True),
+        saved('Lama', promise, ago=8 * 86400),
+        saved('Folder', promise, folder_id='own-memory'),
+    ]
+    async with get_async_db_context() as db:
+        db.add(Folder(
+            id='own-memory', user_id='alice', name='Terpisah', data={'memory': 'folder'}, created_at=1, updated_at=1,
+        ))
+        await db.commit()
+    # Alice wrote in a chat that Bob shared with her. It is still his.
+    theirs = saved('Punya Bob', (*promise, {'user_id': 'alice'}))
+    with patch.object(Chats, 'require_chat_creation_permission', AsyncMock()):
+        chats = await Chats.import_chats('alice', mine) + await Chats.import_chats('bob', [theirs])
+
+    payload = await brief()
+    assert [told['text'] for told in payload['told']][-2:] == list(posts)
+    assert payload['told'][-1]['at'] == '2025-03-04 07:30'
+    assert [(talk['title'], talk['last'], talk['messages']) for talk in payload['chats']] == [
+        ('Penawaran', '2025-03-04', [{'employee': promise[1]}, {'assistant': 'b' * 600}]),
+        ('Bersama', '2025-03-04', [{'employee': 'Kata Alice'}]),
+        ('Salinan', '2025-03-04', [{'employee': 'Lanjutan Alice'}]),
+    ]
+    # Someone with many chats: Wilo still knows what it said.
+    async with get_async_db_context() as db:
+        (await db.get(Chat, chats[0].id)).updated_at = now + 60
+        await db.commit()
+    with patch.object(wilo_summary, '_TALK_CHATS', 1):
+        payload = await brief()
+    assert payload['told'] and 'chats' not in payload
+    # The switch that stops Wilo from looking up chats stops the brief too.
+    model['info']['meta']['builtinTools'] = {'chats': False}
+    payload = await brief()
+    assert payload['told'] and 'chats' not in payload
+    del model['info']['meta']['builtinTools']
+
+    async with get_async_db_context() as db:
+        for table, column in ((ChatMessage, ChatMessage.chat_id), (Chat, Chat.id)):
+            await db.execute(delete(table).where(column.in_([chat.id for chat in chats])))
+        await db.execute(delete(Folder).where(Folder.id == 'own-memory'))
+        await db.commit()
+
+
 async def _check_brief_guidance(config_request):
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.config import Config
@@ -1629,7 +1716,7 @@ async def _check_brief_guidance(config_request):
     initial = await config_request('GET', '/wilo/brief-guidance', 'admin')
     assert initial.status_code == 200
     default = initial.json()['guidance']
-    assert 'Mulai dari tindak lanjut yang paling penting' in default
+    assert 'Tulis seperti rekan kerja' in default
     assert 'Aturan tetap' not in default
 
     for user in ('alice', 'bob', None):

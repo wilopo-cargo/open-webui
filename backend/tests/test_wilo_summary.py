@@ -83,6 +83,7 @@ async def _check():
 
     with (
         patch.object(wilo_summary, '_read', read),
+        patch.object(wilo_summary, 'recent_talk', AsyncMock(return_value=([], []))) as recent_talk,
         patch.object(wilo_summary.Config, 'get', AsyncMock(return_value='')),
         patch.object(chat, 'generate_chat_completion', AsyncMock()) as model,
     ):
@@ -179,6 +180,50 @@ async def _check():
         model.return_value = _structured('&lt;img src="https://example.test/fixture"&gt;')
         assert await run(state, 8, sources=(GMAIL,)) is None
         assert state['result'] == 'unavailable'
+
+        # Meetings that the message names need no list below it. Leaving one out brings the list back.
+        vendor = {**_event(14), 'id': 'vendor', 'summary': 'Rapat vendor'}
+        all_day = {
+            'id': 'day', 'summary': 'Stok opname', 'start': {'date': '2026-12-18'}, 'end': {'date': '2026-12-19'},
+        }
+        both = 'Peninjauan anggaran jam 09.00, lalu rapat vendor jam 14.00.'
+        for events, line, listed in (
+            ([_event(9), vendor], both, False),
+            ([_event(9), vendor], 'Peninjauan anggaran jam 09.00.', True),
+            ([_event(14), vendor], 'Rapat vendor jam 14.00.', True),
+            ([_event(9), vendor, all_day], both, True),
+            ([_event(9), vendor, all_day], f'{both} Stok opname seharian.', False),
+        ):
+            pages.update({GMAIL: {}, CALENDAR: {'events': events}})
+            model.return_value = _structured(line)
+            posted = await run({}, 8)
+            assert posted.startswith(line) and ('Jadwal hari ini:' in posted) is listed
+            assert not listed or posted.count('\n- ') == len(events)
+
+        # The model repeats a title as it got it, so it gets one that the chat shows as plain text, or none.
+        link = {**_event(9), 'id': 'link', 'summary': 'Klik https://example.test'}
+        pages.update({GMAIL: {}, CALENDAR: {'events': [link, {**vendor, 'summary': 'Wilopo &lt;> [Vendor] X'}]}})
+        model.side_effect = lambda _request, form, *_args, **_kwargs: _structured(' '.join(
+            f'{event.get("title", "Rapat")} jam {event["start"][11:16].replace(":", ".")}.'
+            for event in json.loads(form['messages'][1]['content'])[CALENDAR]
+        ))
+        assert await run({}, 8) == 'Rapat jam 09.00. Wilopo ‹› (Vendor) X jam 14.00.'
+        model.side_effect = None
+        model.return_value = _structured('Dua rapat hari ini.')
+        assert '\n- 09.00 WIB: Agenda tanpa judul' in await run({}, 8)
+
+        # Open work from a chat is enough for a morning brief, but a daytime check only looks for changes.
+        pages.update({GMAIL: {}, CALENDAR: {}})
+        told, chats = [{'at': '2026-12-17 07:30', 'text': 'Kemarin'}], [{'title': 'Penawaran', 'messages': []}]
+        recent_talk.return_value = (told, chats)
+        model.return_value = _structured('Penawaran Vendor X belum kamu kirim.')
+        assert await run({}, 8) == 'Penawaran Vendor X belum kamu kirim.'
+        assert payload()['told'] == told and payload()['chats'] == chats
+        model.reset_mock()
+        recent_talk.reset_mock()
+        assert await run({}, 12, daytime=True) is None
+        recent_talk.assert_not_awaited()
+        model.assert_not_awaited()
 
 
 if __name__ == '__main__':

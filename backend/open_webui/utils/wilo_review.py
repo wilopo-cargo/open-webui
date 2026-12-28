@@ -12,10 +12,10 @@ from open_webui.models.chats import Chat, Chats
 from open_webui.models.memories import Memories
 from open_webui.models.wilo import WiloTip
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.misc import get_content_from_message, get_message_list
+from open_webui.utils.misc import get_message_list
 from open_webui.utils.wilo import _owner_model
 from open_webui.utils.wilo_blockers import BlockerError, Reason
-from open_webui.utils.wilo_summary import completion_text
+from open_webui.utils.wilo_summary import completion_text, own_lines
 from open_webui.utils.wilo_tips import SORTING, load_tips_company, save_draft
 
 log = logging.getLogger(__name__)
@@ -132,15 +132,8 @@ async def _review(app, chat_id: str, since: int) -> None:
     if (chat.chat or {}).get('originalChatId'):
         since = max(since, chat.created_at - 1)
     unread = [message for message in messages if (message.get('timestamp') or 0) > since]
-    new, lines, theirs = unread[:_MESSAGES], [], False
-    for message in new:
-        if asks := message.get('role') == 'user':
-            # Others can write in a shared chat, and finished background work also arrives as a message.
-            theirs = (message.get('user_id') or chat.user_id) == chat.user_id and not (message.get('meta') or {}).get('internal')
-        content = get_content_from_message(message)
-        if theirs and isinstance(content, str) and content.strip() and (asks or message.get('role') == 'assistant'):
-            # What the assistant wrote is only there to understand the answer to it.
-            lines.append({'employee' if asks else 'assistant': content.strip()[: 1200 if asks else 300]})
+    new = unread[:_MESSAGES]
+    lines = own_lines(new, chat.user_id)
     if any('employee' in line for line in lines):
         user, model = await _owner_model(_build_request(app), chat.user_id)
         if not model:
