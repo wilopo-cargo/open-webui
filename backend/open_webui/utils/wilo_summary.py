@@ -368,7 +368,10 @@ def own_lines(messages: list[dict], owner: str, answer_chars: int = 300) -> list
 
 
 async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tuple[list[dict], list[dict]]:
-    """Wilo's last posts, and this person's chats of the past week that Wilo may also look up in its own chat."""
+    """Wilo's last posts, and this person's chats of the past week that Wilo may also look up in its own chat.
+
+    Without read_chats only the posts, and nothing that the person wrote.
+    """
     from open_webui.utils.memory import get_chat_search_condition
 
     since = int((now - timedelta(days=7)).timestamp())
@@ -416,7 +419,7 @@ async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tu
             elif not chat.copy_of or message['at'] >= chat.created_at:
                 messages.append(message)
             before = message['role']
-        if lines := own_lines(messages, user.id, 600)[-_TALK_LINES:]:
+        if read_chats and (lines := own_lines(messages, user.id, 600)[-_TALK_LINES:]):
             last = datetime.fromtimestamp(chat.updated_at, now.tzinfo).date().isoformat()
             talk.append({'title': _preview_text(chat.title or ''), 'last': last, 'messages': lines})
     return told[-_TOLD:], talk

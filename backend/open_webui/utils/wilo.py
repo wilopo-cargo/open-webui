@@ -628,12 +628,14 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
                             event_caller = approve
                     now = datetime.fromtimestamp(time_ns() // NS, WIB)
-                    builtin = ((model.get('info') or {}).get('meta') or {}).get('builtinTools') or {}
+                    # The two switches of the preset that also decide whether Wilo can look up chats in its own chat.
+                    meta = (model.get('info') or {}).get('meta') or {}
+                    read_chats = (meta.get('capabilities') or {}).get('builtin_tools', True) and (
+                        meta.get('builtinTools') or {}
+                    ).get('chats', True)
                     content = await summarize(
                         request, user, chat_id, sources, now, still_allowed,
-                        gmail_event_caller=event_caller, activity=activity, daytime=daytime,
-                        # The preset's Chat History switch also decides whether Wilo can look them up in its chat.
-                        read_chats=builtin.get('chats', True),
+                        gmail_event_caller=event_caller, activity=activity, daytime=daytime, read_chats=read_chats,
                     )
                     if not await still_allowed():
                         content = None

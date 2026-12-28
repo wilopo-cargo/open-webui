@@ -1620,7 +1620,7 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
 async def _check_talk(attempt, inference, model, now, *posts):
     """A brief gets what Wilo said before and the owner's own recent chats, and nobody else's words."""
     from open_webui.internal.db import get_async_db_context
-    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chat_messages import ChatMessage, ChatMessages
     from open_webui.models.chats import Chat, ChatImportForm, Chats
     from open_webui.models.folders import Folder
     from open_webui.utils import wilo_summary
@@ -1676,6 +1676,7 @@ async def _check_talk(attempt, inference, model, now, *posts):
     theirs = saved('Punya Bob', (*promise, {'user_id': 'alice'}))
     with patch.object(Chats, 'require_chat_creation_permission', AsyncMock()):
         chats = await Chats.import_chats('alice', mine) + await Chats.import_chats('bob', [theirs])
+        asked = await Chats.get_or_create_wilo_chat('carol')
 
     payload = await brief()
     assert [told['text'] for told in payload['told']][-2:] == list(posts)
@@ -1692,11 +1693,31 @@ async def _check_talk(attempt, inference, model, now, *posts):
     with patch.object(wilo_summary, '_TALK_CHATS', 1):
         payload = await brief()
     assert payload['told'] and 'chats' not in payload
-    # The switch that stops Wilo from looking up chats stops the brief too.
-    model['info']['meta']['builtinTools'] = {'chats': False}
-    payload = await brief()
-    assert payload['told'] and 'chats' not in payload
-    del model['info']['meta']['builtinTools']
+    # The switches that stop Wilo from looking up chats stop the brief too.
+    for switch in ({'builtinTools': {'chats': False}}, {'capabilities': {'builtin_tools': False}}):
+        assert 'chats' in await brief()
+        model['info']['meta'].update(switch)
+        payload = await brief()
+        assert payload['told'] and 'chats' not in payload
+        for key in switch:
+            del model['info']['meta'][key]
+
+    # What someone asks Wilo itself is a chat like any other. With the switch off, only Wilo's own posts are left.
+    turns = ('assistant', 'Pagi'), ('user', 'Cek resi R1'), ('assistant', 'Sudah tiba')
+    for number, (role, text) in enumerate(turns):
+        await ChatMessages.upsert_message(f'm{number}', asked.id, 'carol', {
+            'id': f'm{number}', 'parentId': f'm{number - 1}' if number else None, 'childrenIds': [],
+            'role': role, 'content': text, 'done': True, 'timestamp': now + number,
+        })
+    async with get_async_db_context() as db:
+        row = await db.get(Chat, asked.id)
+        row.current_message_id, row.updated_at = 'm2', now
+        await db.commit()
+    carol, at = SimpleNamespace(id='carol', role='user'), datetime.fromtimestamp(now, ZoneInfo('Asia/Jakarta'))
+    told, talk = await wilo_summary.recent_talk(carol, asked.id, at, True)
+    assert [post['text'] for post in told] == ['Pagi']
+    assert [chat['messages'] for chat in talk] == [[{'employee': 'Cek resi R1'}, {'assistant': 'Sudah tiba'}]]
+    assert await wilo_summary.recent_talk(carol, asked.id, at, False) == (told, [])
 
     async with get_async_db_context() as db:
         for table, column in ((ChatMessage, ChatMessage.chat_id), (Chat, Chat.id)):
