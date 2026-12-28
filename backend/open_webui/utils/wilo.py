@@ -46,8 +46,8 @@ def wilo_intro(name: str | None) -> str:
     greeting = f'Halo {name}' if name else 'Halo'
     return (
         f'{greeting}, saya Wilo, asisten kamu di Wilopo. Setiap pagi kerja, saya akan merangkum yang perlu kamu '
-        'perhatikan dari aplikasi yang terhubung, seperti V3, email, dan kalender. Kamu juga bisa langsung bertanya '
-        'di sini.'
+        'perhatikan dari aplikasi yang terhubung, seperti V3, email, dan kalender, dan dari chat kamu di Open WebUI '
+        'seminggu terakhir. Kamu juga bisa langsung bertanya di sini.'
     )
 
 
@@ -628,9 +628,14 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
                             event_caller = approve
                     now = datetime.fromtimestamp(time_ns() // NS, WIB)
+                    # The two switches of the preset that also decide whether Wilo can look up chats in its own chat.
+                    meta = (model.get('info') or {}).get('meta') or {}
+                    read_chats = (meta.get('capabilities') or {}).get('builtin_tools', True) and (
+                        meta.get('builtinTools') or {}
+                    ).get('chats', True)
                     content = await summarize(
                         request, user, chat_id, sources, now, still_allowed,
-                        gmail_event_caller=event_caller, activity=activity, daytime=daytime,
+                        gmail_event_caller=event_caller, activity=activity, daytime=daytime, read_chats=read_chats,
                     )
                     if not await still_allowed():
                         content = None
