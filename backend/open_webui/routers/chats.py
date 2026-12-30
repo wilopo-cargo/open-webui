@@ -84,7 +84,7 @@ from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_sources import Verdict, judge_item
 from open_webui.utils.wilo_actions import RuleTool, actions_view, rules_view, set_rule
 from open_webui.utils.wilo_ask import answer as answer_question, questions_view, take_back
-from open_webui.utils.wilo_urgent import push_view, set_device
+from open_webui.utils.wilo_urgent import ALERTS_KEY, push_view, set_device
 from open_webui.utils.wilo_tips import (
     Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
 )
@@ -989,6 +989,7 @@ async def start_wilo(request: Request, response: Response, user=Depends(get_veri
     owner_chat, model = await _wilo_access(request, response, user)
     chat_id = owner_chat.id
     busy = owner_chat.wilo_next_brief_at is None and await has_active_runs(request.app.state.redis, chat_id)
+    intro = wilo_intro(user.name, bool(await Config.get(ALERTS_KEY)))
     intro_id = None
     async with Chats._chat_transaction(chat_id) as (session, chat):
         if not is_owner_wilo_chat(chat, user.id):
@@ -999,7 +1000,7 @@ async def start_wilo(request: Request, response: Response, user=Depends(get_veri
                 raise _wilo_error(409, detail='Wilo is busy')
             now = time.time_ns()
             chat.wilo_next_brief_at = next_wilo_brief_ns(now)
-            intro_id = await Chats.append_wilo_message(session, chat, leaf, wilo_intro(user.name), now // NS)
+            intro_id = await Chats.append_wilo_message(session, chat, leaf, intro, now // NS)
             chat.meta = {
                 **chat.meta,
                 'wilo_intro_id': intro_id,
@@ -1041,10 +1042,6 @@ async def connect_wilo(toolkit: str, request: Request, response: Response, user=
         raise _wilo_error(502, detail='Connection unavailable') from None
 
 
-class WiloDaytime(BaseModel, extra='forbid'):
-    daytime: StrictBool
-
-
 class WiloAddItem(BaseModel, extra='forbid', str_strip_whitespace=True):
     text: str = Field(min_length=1, max_length=200)
 
@@ -1065,9 +1062,8 @@ def _activity_view(chat):
     running = 'wilo_claim_id' in chat.meta
     due = chat.meta.get('wilo_first_regular_at', chat.wilo_next_brief_at)
     if running and 'wilo_first_regular_at' not in chat.meta:
-        due = next_wilo_brief_ns(time.time_ns(), daytime=activity.get('daytime'))
+        due = next_wilo_brief_ns(time.time_ns())
     return {
-        'daytime': activity.get('daytime', False),
         'items': [{k: item[k] for k in ('id', 'text', 'done')} for item in activity.get('items', [])],
         'last_at': activity.get('last_at'),
         'result': activity.get('result'),
@@ -1087,7 +1083,7 @@ async def get_wilo_activity(
     # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
     return {
         **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
-        'push': await push_view(user.id), 'actions': await actions_view(user.id),
+        'push': await push_view(user.id), 'alerts': bool(await Config.get(ALERTS_KEY)), 'actions': await actions_view(user.id),
         'rules': await rules_view(user.id), 'questions': await questions_view(user.id), **await _shared_view(user.id),
     }
 
@@ -1343,8 +1339,7 @@ async def exclude_wilo_case(
 
 @router.post('/wilo/activity')
 async def update_wilo_activity(
-    request: Request, response: Response, form: WiloDaytime | WiloAddItem | WiloSetDone | WiloRemoveItem,
-    user=Depends(get_verified_user),
+    request: Request, response: Response, form: WiloAddItem | WiloSetDone | WiloRemoveItem, user=Depends(get_verified_user),
 ):
     owner_chat, _ = await _wilo_access(request, response, user)
     async with Chats._chat_transaction(owner_chat.id) as (_, chat):
@@ -1354,21 +1349,7 @@ async def update_wilo_activity(
             raise _wilo_error(409, 'Wilo has not started')
         activity = dict(chat.meta.get('wilo_activity', {}))
         items = list(activity.get('items', []))
-        if isinstance(form, WiloDaytime):
-            if form.daytime == activity.get('daytime', False):
-                return _activity_view(chat)
-            activity['daytime'] = form.daytime
-            due = next_wilo_brief_ns(time.time_ns(), daytime=form.daytime)
-            if 'wilo_first_regular_at' in chat.meta:
-                chat.meta = {**chat.meta, 'wilo_first_regular_at': due}
-            elif chat.meta.get('wilo_claim_window') == 'daytime':
-                # Turning checks off also invalidates a pending daytime delivery.
-                chat.meta = {k: v for k, v in chat.meta.items() if not k.startswith('wilo_claim_')}
-                chat.wilo_next_brief_at = due
-            elif chat.wilo_next_brief_at and 'wilo_claim_id' not in chat.meta:
-                if not form.daytime or chat.wilo_next_brief_at > due:
-                    chat.wilo_next_brief_at = due
-        elif isinstance(form, WiloAddItem):
+        if isinstance(form, WiloAddItem):
             if any(not item['done'] and item['text'].casefold() == form.text.casefold() for item in items):
                 return _activity_view(chat)
             items.append({'id': str(uuid4()), 'text': form.text, 'done': False})
@@ -1403,9 +1384,7 @@ async def set_wilo_brief(
             raise _wilo_error(409, detail='Wilo has not started')
         changed = form_data.enabled != (chat.wilo_next_brief_at > 0)
         if changed:
-            chat.wilo_next_brief_at = next_wilo_brief_ns(
-                time.time_ns(), daytime=chat.meta.get('wilo_activity', {}).get('daytime')
-            ) if form_data.enabled else 0
+            chat.wilo_next_brief_at = next_wilo_brief_ns(time.time_ns()) if form_data.enabled else 0
             chat.meta = {
                 k: v
                 for k, v in chat.meta.items()

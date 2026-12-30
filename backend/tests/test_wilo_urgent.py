@@ -77,6 +77,7 @@ class Watch(Shop):
             for key, value in values.items():
                 setattr(chat, key, value)
             await db.commit()
+            return chat.meta
 
     async def says(self, role, user='alice', **about):
         """Add a message to the end of the chat."""
@@ -127,6 +128,7 @@ async def _check_posts():
             '[TEMU31](https://work.wilopocargo.com/container/31) Delay, 1 customer kamu; 1 lainnya. '
             'Customernya sudah dapat broadcast dari V3.'
         ), text
+        assert len((await w.edit() or {}).get('wilo_activity', {}).get('spoke_at', ())) == 1  # Counts with what Wilo says about email.
         # The brief mentions only what Wilo did not post. Bob has nothing.
         assert await w.post() == [] and len(await w.messages('bob')) == 1 and len(await w.messages()) == 2
         brief = await w.brief()

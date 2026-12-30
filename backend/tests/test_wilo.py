@@ -530,9 +530,15 @@ async def _check_connections(request, callback, provider, connections, model, ch
         await link(404)
     connections[0] = mail_connection
     filters = mail_connection['config']
-    for names in ('', '*', 'send_email', f'{SEARCH_THREADS},send_email', [SEARCH_THREADS, 'send_email']):
+    for names in (
+        '', None, '*', 'send_email', 'get_thread', f'{SEARCH_THREADS},send_email', [SEARCH_THREADS, 'send_email'],
+        f'{SEARCH_THREADS},get_thread,send_email',
+    ):
         filters['function_name_filter_list'] = names
         await actions((calendar_connect,))
+    # Opening a whole email is the one thing that an admin can add.
+    filters['function_name_filter_list'] = f'{SEARCH_THREADS}, get_thread'
+    await actions((calendar_connect,), GMAIL_IDENTITY)
     filters['function_name_filter_list'] = SEARCH_THREADS
 
     duplicate = work_connection(GMAIL, 'another-mail')
@@ -952,13 +958,6 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
     ):
         assert wilo.next_wilo_brief_ns(instant) == slot
 
-    noon, afternoon = (_ns(f'2025-03-04T{hour}:00:00') for hour in (12, 16))
-    for instant, slot in (
-        (tue - 1, tue), (tue, noon), (noon, afternoon), (afternoon, wed),
-        (_ns('2025-03-01T16:00:00'), mon), (_ns('2025-03-02T10:00:00'), mon),
-    ):
-        assert wilo.next_wilo_brief_ns(instant, daytime=True) == slot
-
     async def snapshot(cid=chat_id):
         return await _snapshot(cid)
 
@@ -1354,8 +1353,8 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
             return response.json()
 
         status = await activity()
-        assert not status['daytime'] and status['next_at'] == wed // NS and status['result'] == 'posted'
-        for bad in ({'text': '  '}, {'text': 'x' * 201}, {'daytime': 'true'}, {'text': 'x', 'daytime': True}):
+        assert status['next_at'] == wed // NS and status['result'] == 'posted'
+        for bad in ({'text': '  '}, {'text': 'x' * 201}, {'daytime': True}, {'text': 'x', 'done': True}):
             assert (await request('POST', '/wilo/activity', json=bad)).status_code == 422
         [item] = (await activity(text='  Cek biaya pengiriman  '))['items']
         assert item['text'] == 'Cek biaya pengiriman' and not item['done']
@@ -1364,28 +1363,13 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert (await request('POST', '/wilo/activity', 'bob', json={'remove': item['id']})).status_code == 404
         assert (await request('GET', '/wilo/activity', 'admin')).status_code == 404
         assert 'wilo_activity' not in (await request('GET', '/' + chat_id)).json()['meta']
-        assert (await activity(daytime=True))['next_at'] == noon // NS
         await set_enabled(False)
         assert (await activity())['next_at'] is None
-        assert not await wilo.claim_due_wilo_briefs(noon)
+        assert not await wilo.claim_due_wilo_briefs(wed)
         await set_enabled(True)
-        assert (await activity())['next_at'] == noon // NS
+        assert (await activity())['next_at'] == wed // NS
 
-        # Identical previews do not generate another message or spend a model call.
-        now, next_slot = noon, afternoon
-        before = await snapshot()
-        generate.reset_mock()
-        emit.reset_mock()
-        [(cid, check)] = await wilo.claim_due_wilo_briefs(now)
-        assert cid == chat_id and (await activity())['running']
-        await run(check)
-        generate.assert_not_awaited()
-        await finished(before)
-        status = await activity()
-        assert status['result'] == 'quiet' and status['last_at'] == noon // NS and status['items'] == [item]
-
-        # A changed thread can produce a single private follow-up, not another agenda.
-        now, next_slot = afternoon, wed
+        now, next_slot = wed, _ns('2025-03-06T07:30:00')
         updated = {**sample_mail['threads'][0]['messages'][0], 'id': 'update', 'snippet': 'Tenggat maju ke besok.'}
         provider.contents('alice', GMAIL, {'threads': [{'id': 'thread', 'messages': [updated]}]})
         generate.return_value = _completion('Tenggat maju ke besok.')
@@ -1405,14 +1389,6 @@ async def _check_briefs(app, request, config_request, provider, connections, mod
         assert full['items'][0]['id'] not in {entry['id'] for entry in completed}
         for entry in completed:
             await activity(remove=entry['id'])
-
-        # Withdrawing consent after claim prevents even a read and restores the morning slot.
-        now = _ns('2025-03-05T12:00:00')
-        [(cid, check)] = await wilo.claim_due_wilo_briefs(now)
-        assert (await activity(daytime=False))['next_at'] == _ns('2025-03-06T07:30:00') // NS
-        provider.calls.clear()
-        await run(check)
-        assert not provider.calls
 
         # Removing a suggestion dismisses this preview, not the whole thread.
         now = _ns('2025-03-10T07:30:00')
@@ -1821,7 +1797,7 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
         'type': 'request:elicitation',
         'data': {'server_name': 'Gmail', 'mode': 'form', 'message': 'Read this Gmail thread?', 'requestedSchema': schema},
     }
-    choice = 'ALLOW_ONCE'
+    choice, tool = 'ALLOW_ONCE', 'search_threads'
     events, calls, urls = [], [], []
 
     def answer():
@@ -1849,10 +1825,10 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
             assert can_ask or choice == 'UNSAVED' and len(calls) >= 2
             if method == 'tools/list':
                 result.update(cacheScope='private', ttlMs=0, tools=[
-                    {'name': name, 'inputSchema': {'type': 'object'}} for name in ('search_threads', 'send_email')
+                    {'name': name, 'inputSchema': {'type': 'object'}} for name in ('search_threads', 'get_thread', 'send_email')
                 ])
             else:
-                assert method == 'tools/call' and params['name'] == 'search_threads'
+                assert method == 'tools/call' and params['name'] == tool
                 assert params['arguments'] == args
                 if choice == 'REGULAR' or not can_ask:
                     assert 'requestState' not in params and 'inputResponses' not in params
@@ -1923,6 +1899,23 @@ async def _check_gmail_approval_wire(app, request, provider, model, emit, chat_i
                 assert state not in json.dumps((events, result))
             finally:
                 await client.disconnect()
+
+        # An admin can also let Wilo open a whole email, and nothing else.
+        with patch.dict(connection['config'], function_name_filter_list='search_threads,get_thread'):
+            client, specs = await connect(oauth_request, user, model, chat_id, connection, approve)
+            await client.disconnect()
+            assert [spec['name'] for spec in specs] == list(client.tool_definitions) == ['search_threads', 'get_thread']
+        # Google's approval for searching does not cover that. In the background nobody can answer, so nothing is opened.
+        tool, args = 'get_thread', {'threadId': 'thread', 'messageFormat': 'PLAIN_TEXT'}
+        for choice, opened in (('REGULAR', True), ('UNSAVED', False)):
+            calls.clear()
+            events.clear()
+            try:
+                assert await wilo._read(token, GMAIL, args, tool=tool) and opened
+            except wilo.GoogleAsks:
+                assert not opened
+            assert len(calls) == (1 if opened else 2) and not events
+        tool = 'search_threads'
 
         # Use the real socket presence check and event callback. Only the socket reply and Google are fixtures.
         sunday = _ns('2025-02-23T16:00:00')
@@ -2316,7 +2309,7 @@ async def _check():
             assert (await request('POST', '/wilo/brief', json={'enabled': 'true'})).status_code in (400, 422)
             assert (await request('POST', '/wilo/brief', json={})).status_code in (400, 422)
             assert (await request('POST', '/wilo/brief', 'bob', json={'enabled': False})).status_code == 409
-            assert (await request('POST', '/wilo/activity', 'bob', json={'daytime': True})).status_code == 409
+            assert (await request('POST', '/wilo/activity', 'bob', json={'text': 'Cek biaya'})).status_code == 409
             assert (await request('POST', '/wilo/brief', 'admin', json={'enabled': False})).status_code == 404
             async with get_async_db_context() as db:
                 row = await db.get(Chat, chat_id)

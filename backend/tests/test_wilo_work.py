@@ -832,12 +832,10 @@ async def _check_brief():
         content, _ = await first_brief(datetime(2027, 1, 17, 10, 0, tzinfo=WIB), summary=summarized)
         assert content == 'Balas email vendor.'
 
-        # With Google connected, the list comes first and the summary follows. Checks in the daytime have no list.
+        # With Google connected, the list comes first and the summary follows.
         content, meta = await brief(18, sources=google, summary=summarized)
         assert content.startswith('Ada 7 permintaan') and content.endswith('\n\nBalas email vendor.')
         assert meta['wilo_activity']['result'] == 'posted' and 'wilo_first_brief_pending' not in meta
-        assert (await w.request('POST', '/chats/wilo/activity', 'alice', json={'daytime': True})).status_code == 200
-        assert (await brief(18, hour=12, minute=0, check=False, sources=google, summary=summarized))[0] == 'Balas email vendor.'
 
         # Access can end while the summary is being written. No title may be posted after that.
         async def signed_out(*args, **kwargs):

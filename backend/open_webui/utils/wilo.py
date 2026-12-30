@@ -41,12 +41,14 @@ def literal_text(text: str) -> str:
     )
 
 
-def wilo_intro(name: str | None) -> str:
+def wilo_intro(name: str | None, alerts: bool = False) -> str:
     name = literal_text(' '.join((name or '').split())[:80].rstrip())
     greeting = f'Halo {name}' if name else 'Halo'
+    daytime = 'Di jam kerja aku juga cek email baru, dan langsung ngabarin kalau ada yang nggak bisa nunggu besok. '
     return (
         f'{greeting}, aku Wilo, asisten kamu di Wilopo. Tiap pagi kerja, aku rangkum yang perlu kamu tahu dari '
         'aplikasi yang terhubung, kayak V3, email, dan kalender, dan dari chat kamu di Open WebUI seminggu terakhir. '
+        f'{daytime if alerts else ""}'
         'Kalau mau nanya apa aja, langsung di sini ya.'
     )
 
@@ -84,15 +86,8 @@ def _old_result(ended_at: float | None) -> str:
     return f'This result{when} is no longer kept. Look it up again if you need it.'
 
 
-DAYTIME_HOURS = (12, 16)
-
-
-def next_wilo_brief_ns(now_ns: int, *, daytime=False) -> int:
+def next_wilo_brief_ns(now_ns: int) -> int:
     now = datetime.fromtimestamp(now_ns // NS, WIB)
-    if daytime and now.weekday() != 6 and (now.hour, now.minute) >= (7, 30):
-        for hour in DAYTIME_HOURS:
-            if now.hour < hour:
-                return int(now.replace(hour=hour, minute=0, second=0).timestamp()) * NS
     slot = now.replace(hour=7, minute=30, second=0)
     if slot <= now:
         slot += timedelta(days=1)
@@ -127,6 +122,7 @@ _GOOGLE_SERVERS = {
     **GOOGLE_TOOLS,
     'googlesheets': ('https://sheetsmcp.googleapis.com/mcp/v1self', 'get_values', 'spreadsheets.readonly'),
 }
+READ_EMAIL = 'get_thread'  # The admin can also allow this one for Gmail. Without it Wilo sees only previews.
 _GMAIL_APPROVAL_URL = 'https://gmailmcp.googleapis.com/mcp/v1'
 _GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
 WILO_AUTH_URLS = {**dict.fromkeys(_GOOGLE_SERVERS, _GOOGLE_AUTH), 'erp': f'{ERP_ORIGIN}/oauth/authorize'}
@@ -142,6 +138,13 @@ def _read_only_scopes(scope, toolkit):
         names.remove('email')
         names.add('userinfo.email')
     return names == {'openid', 'userinfo.email', _GOOGLE_SERVERS[toolkit][2]}
+
+
+def allowed_tools(connection) -> set[str]:
+    filters = (connection.get('config') or {}).get('function_name_filter_list') or ''
+    if isinstance(filters, str):
+        filters = [value.strip() for value in filters.split(',') if value.strip()]
+    return set(filters)
 
 
 async def _eligible_servers(user, model, toolkits=GOOGLE_TOOLS):
@@ -174,10 +177,11 @@ async def _eligible_servers(user, model, toolkits=GOOGLE_TOOLS):
         for toolkit, (url, tool, _) in _GOOGLE_SERVERS.items():
             if toolkit not in matches or connection.get('url') != url:
                 continue
-            filters = config.get('function_name_filter_list', '')
-            if isinstance(filters, str):
-                filters = [value.strip() for value in filters.split(',') if value.strip()]
-            if filters == [tool] and _read_only_scopes(scope, toolkit) and await has_connection_access(user, connection):
+            extra = {READ_EMAIL} if toolkit == 'gmail' else set()
+            if (
+                allowed_tools(connection) - extra == {tool} and _read_only_scopes(scope, toolkit)
+                and await has_connection_access(user, connection)
+            ):
                 matches[toolkit].append(connection)
     return {toolkit: eligible[0] for toolkit, eligible in matches.items() if len(eligible) == 1}
 
@@ -297,7 +301,7 @@ def _google_mcp_http_client(headers=None, auth=None):
 
 
 async def connect_wilo_gmail_chat(request, user, model, chat_id, connection, event_caller):
-    """Use Google's approval endpoint only for the owner's interactive Gmail search."""
+    """Use Google's approval endpoint only when the owner searches or reads their email in the chat."""
     fallback_url, tool, _ = GOOGLE_TOOLS['gmail']
     if (
         not event_caller
@@ -328,18 +332,23 @@ async def connect_wilo_gmail_chat(request, user, model, chat_id, connection, eve
                 headers={'Authorization': f'Bearer {source["access_token"]}'},
                 httpx_client_factory=_google_mcp_http_client,
             )
-            specs = [spec for spec in await client.list_tool_specs() if spec['name'] == tool]
-        if len(specs) != 1:
+            specs = [spec for spec in await client.list_tool_specs() if spec['name'] in allowed_tools(gmail)]
+        names = [spec['name'] for spec in specs]
+        if names.count(tool) != 1 or len(names) != len(set(names)):
             raise HTTPException(502, 'Gmail search is unavailable.')
-        client.tool_definitions = {tool: client.tool_definitions[tool]}
+        client.tool_definitions = {name: client.tool_definitions[name] for name in names}
         return client, specs
     except BaseException:
         await client.disconnect()
         raise
 
 
-async def _read(source, toolkit, arguments, *, event_caller=None, can_ask=True):
-    url, tool, _ = _GOOGLE_SERVERS[toolkit]
+class GoogleAsks(ValueError):
+    """Google wants this person's approval first, and nobody is there to give it."""
+
+
+async def _read(source, toolkit, arguments, *, tool=None, event_caller=None, can_ask=True):
+    url, search, _ = _GOOGLE_SERVERS[toolkit]
     interactive = toolkit == 'gmail' and event_caller is not None
     asked = False
 
@@ -360,7 +369,7 @@ async def _read(source, toolkit, arguments, *, event_caller=None, can_ask=True):
                 headers={'Authorization': f'Bearer {source["access_token"]}'},
                 httpx_client_factory=_google_mcp_http_client,
             )
-            result = await client.call_tool_raw(tool, arguments)
+            result = await client.call_tool_raw(tool or search, arguments)
         if result.get('isError') or result.get('is_error'):
             raise ValueError
         data = result.get('structuredContent')
@@ -378,7 +387,9 @@ async def _read(source, toolkit, arguments, *, event_caller=None, can_ask=True):
             raise ValueError('Wilo Google read failed') from None
     finally:
         await client.disconnect()
-    # Nothing saved yet, and nobody is there to ask. Read what Google gives without approval.
+    # Nothing saved yet, and nobody is there to ask. A search still gives what needs no approval, one email nothing.
+    if tool:
+        raise GoogleAsks
     return await _read(source, toolkit, arguments, can_ask=False)
 
 
@@ -439,12 +450,7 @@ async def wilo_link(request, user, toolkit, source, chat_id):
 def _window(chat, now):
     if 'wilo_first_regular_at' in chat.meta:
         return 'first'
-    if now.weekday() != 6:
-        if (7, 30) <= (now.hour, now.minute) < (12, 0):
-            return 'morning'
-        if now.hour in DAYTIME_HOURS and chat.meta.get('wilo_activity', {}).get('daytime'):
-            return 'daytime'
-    return None
+    return 'morning' if now.weekday() != 6 and (7, 30) <= (now.hour, now.minute) < (12, 0) else None
 
 
 def _advance(chat, now_ns, *, first_done=False):
@@ -457,9 +463,7 @@ def _advance(chat, now_ns, *, first_done=False):
     if first_done:
         meta.pop('wilo_first_brief_pending', None)
     chat.meta = meta
-    chat.wilo_next_brief_at = regular_slot if regular_slot is not None else next_wilo_brief_ns(
-        now_ns, daytime=meta.get('wilo_activity', {}).get('daytime')
-    )
+    chat.wilo_next_brief_at = regular_slot if regular_slot is not None else next_wilo_brief_ns(now_ns)
 
 
 async def claim_due_wilo_briefs(now_ns: int, limit: int = 10) -> list[tuple[str, str]]:
@@ -526,6 +530,12 @@ async def _owner_model(request, owner):
     return user, await get_available_wilo_model(request, user)
 
 
+def reads_chats(model) -> bool:
+    """The two switches of the preset that also decide whether Wilo can look up chats in its own chat."""
+    meta = (model.get('info') or {}).get('meta') or {}
+    return (meta.get('capabilities') or {}).get('builtin_tools', True) and (meta.get('builtinTools') or {}).get('chats', True)
+
+
 async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     from open_webui.utils.automations import _build_request
     from open_webui.utils.wilo_sources import mark_told
@@ -541,7 +551,6 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         if not chat or not _live(chat, chat.user_id, claim_id, time_ns()):
             return
         owner = chat.user_id
-        daytime = chat.meta['wilo_claim_window'] == 'daytime'
         previous = chat.meta.get('wilo_activity', {})
         activity = deepcopy(previous)
         activity['result'] = 'unavailable'
@@ -628,14 +637,9 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
 
                             event_caller = approve
                     now = datetime.fromtimestamp(time_ns() // NS, WIB)
-                    # The two switches of the preset that also decide whether Wilo can look up chats in its own chat.
-                    meta = (model.get('info') or {}).get('meta') or {}
-                    read_chats = (meta.get('capabilities') or {}).get('builtin_tools', True) and (
-                        meta.get('builtinTools') or {}
-                    ).get('chats', True)
                     content = await summarize(
                         request, user, chat_id, sources, now, still_allowed,
-                        gmail_event_caller=event_caller, activity=activity, daytime=daytime, read_chats=read_chats,
+                        gmail_event_caller=event_caller, activity=activity, read_chats=reads_chats(model),
                     )
                     if not await still_allowed():
                         content = None
@@ -648,7 +652,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         return
     summarized = content is not None
     # Opening the chat starts a failed first brief again, so that one must not repeat the list each time.
-    if model and not daytime and (summarized or declined or first_toolkits is None):
+    if model and (summarized or declined or first_toolkits is None):
         # The request list is saved data. It still reaches the employee when Google or the model fails.
         try:
             now = datetime.fromtimestamp(time_ns() // NS, WIB)
@@ -677,7 +681,6 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         current_activity = chat.meta.get('wilo_activity', {})
         if current_activity.get('items', []) != previous.get('items', []):
             return
-        activity['daytime'] = current_activity.get('daytime', False)
         if content:
             leaf = await idle_wilo_leaf(db, chat)
             if leaf is False or (leaf and leaf['id']) != parent_id:
@@ -687,6 +690,6 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         activity['last_at'] = now_ns // NS
         chat.meta = {**chat.meta, 'wilo_activity': activity}
         # A list without a Google summary must not use up the first brief that Google's connection starts.
-        _advance(chat, now_ns, first_done=not daytime and ((message_id is not None and summarized) or declined))
+        _advance(chat, now_ns, first_done=(message_id is not None and summarized) or declined)
     if message_id or (first_toolkits and intro_id):
         await reload_wilo_chat(owner, chat_id, message_id or intro_id)

@@ -275,18 +275,17 @@ export type WiloActivity = {
 	blockers?: WiloBlockers | null; // Comes with the teams. Null while switched off.
 	tips?: WiloTips | null; // The same.
 	push?: WiloPush | null; // The same. Null while nothing urgent is switched on for this person.
+	alerts?: boolean; // Comes with the teams. Whether Wilo speaks up about new email during the day.
 	actions?: WiloApproved[]; // Comes with the teams. What they approved in V3 lately.
 	rules?: WiloRules | null; // Comes with the teams. Null while switched off.
 	questions?: WiloQuestion[] | null; // The same.
-	daytime: boolean;
 	items: WiloFollowUp[];
 	last_at: number | null;
-	result: 'posted' | 'quiet' | 'unavailable' | 'partial' | null;
+	result: 'posted' | 'unavailable' | 'partial' | null;
 	running: boolean;
 	next_at: number | null;
 };
 export type WiloActivityUpdate =
-	| { daytime: boolean }
 	| { text: string }
 	| { id: string; done: boolean }
 	| { remove: string };

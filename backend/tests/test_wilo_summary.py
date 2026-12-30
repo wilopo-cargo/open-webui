@@ -74,11 +74,11 @@ async def _check():
         form = model.await_args.args[1]
         return json.loads(form['messages'][1]['content'])
 
-    async def run(state, hour, *, daytime=False, sources=(GMAIL, CALENDAR)):
+    async def run(state, hour, *, sources=(GMAIL, CALENDAR)):
         return await wilo_summary.summarize(
             SimpleNamespace(), SimpleNamespace(email='employee@example.test'), 'fixture-chat',
             {toolkit: {'access_token': 'fixture-token'} for toolkit in sources},
-            datetime(2026, 12, 18, hour, tzinfo=WIB), allowed, activity=state, daytime=daytime,
+            datetime(2026, 12, 18, hour, tzinfo=WIB), allowed, activity=state,
         )
 
     with (
@@ -90,15 +90,16 @@ async def _check():
         state = {'snapshots': {}, 'items': []}
         original = _mail(1, 'Tenggat: 2026-12-22. Tolong siapkan revisi biaya.')
         pages.update({GMAIL: {'threads': [original]}, CALENDAR: {'events': [_event(14)]}})
-        assert await run(state, 12, daytime=True) is None
-        assert state['result'] == 'quiet'
-        model.assert_not_awaited()
+        line = 'Siapkan revisi biaya sebelum rapat jam 14.00.'
+        model.return_value = _completion(line)
+        assert await run(state, 12) == line and 'change' not in payload()[GMAIL][0]
         state = json.loads(json.dumps(state))
         baseline = deepcopy(state['snapshots'])
 
         # A protected page and a failed source give no evidence that work disappeared.
+        model.reset_mock()
         pages.update({GMAIL: {'omittedContent': {'reason': 'DATA_PROTECTION_POLICY'}}, CALENDAR: ValueError()})
-        assert await run(state, 12, daytime=True) is None
+        assert 'Aku belum bisa cek Google Calendar.' in await run(state, 12)
         assert state['result'] == 'partial' and state['snapshots'][CALENDAR] == baseline[CALENDAR]
         model.assert_not_awaited()
 
@@ -109,9 +110,9 @@ async def _check():
         })
         line = 'Rapat pindah ke 17.00 WIB. Tenggat revisi tertulis 21 Desember.'
         model.return_value = _completion(line)
-        assert await run(state, 16, daytime=True) == line
+        assert await run(state, 16) == line
         assert state['result'] == 'posted'
-        [mail] = payload()[GMAIL]
+        mail, _ = payload()[GMAIL]
         [event] = payload()[CALENDAR]
         assert mail['change'] == 'updated_thread' and mail['different_explicit_deadline'] == '2026-12-21'
         assert event['change'] == 'rescheduled' and event['previous_start'] == '2026-12-18T14:00:00+07:00'
@@ -120,30 +121,45 @@ async def _check():
         ))
 
         # Older and missing versions can reappear without reopening the same change.
-        model.reset_mock()
         for rows in ([original], [], [changed]):
             pages[GMAIL] = {'threads': rows}
-            assert await run(state, 16, daytime=True) is None
-        assert state['result'] == 'quiet'
-        model.assert_not_awaited()
+            assert await run(state, 16) and not any('change' in row for row in payload()[GMAIL])
 
         pages[GMAIL] = {'threads': [_mail(3, 'Ini buletin rutin.')]}
         before = deepcopy(state['snapshots'])
-        model.return_value = _completion('Tidak boleh tampil', tool_calls=[{'id': 'invalid'}])
-        assert await run(state, 16, daytime=True) is None
-        assert state['result'] == 'unavailable' and state['snapshots'] == before
-        model.return_value = _structured(None)
-        assert await run(state, 16, daytime=True) is None
-        assert state['result'] == 'quiet' and payload()[GMAIL][0]['change'] == 'newly_visible'
-        model.reset_mock()
-        assert await run(state, 16, daytime=True) is None
-        model.assert_not_awaited()
+        for invalid in (_completion('Tidak boleh tampil', tool_calls=[{'id': 'invalid'}]), _structured(None)):
+            model.return_value = invalid
+            assert await run(state, 16, sources=(GMAIL,)) is None
+            assert state['result'] == 'unavailable' and state['snapshots'] == before
+        model.return_value = _completion(line)
+        assert await run(state, 16) == line and payload()[GMAIL][0]['change'] == 'newly_visible'
 
         # Keep recent preview history bounded even when each check sees different threads.
         for page in range(6):
             pages[GMAIL] = {'threads': [_mail(f'{page}-{index}', 'Info rutin.') for index in range(25)]}
-            assert await run(state, 16, daytime=True) is None
+            assert await run(state, 16)
         assert len(state['snapshots'][GMAIL]['entries']) <= 100
+
+        # Who wrote it, whether that is someone from elsewhere, and whether this person was only copied.
+        people = [
+            {'displayName': 'Rina', 'emailAddress': 'rina@example.test'},
+            {'displayName': 'Rina', 'emailAddress': 'rina@example.invalid'},
+        ]
+        rows = [_mail(f'from-{index}', 'Halo.') for index in range(4)]
+        for row, sender, to, cc in zip(
+            rows, ('rina@example.test', 'rina@example.invalid', 'tim@example.test', 'tim@example.test'),
+            (['Employee@example.test'], [], ['Employee <employee@example.test>'], ['new-employee@example.test']),
+            ([], ['employee@example.test'], ['employee@example.test'], ['employee@example.test']),
+        ):
+            row['messages'][0].update(sender=sender, addressDisplayNames=people, toRecipients=to, ccRecipients=cc)
+        pages.update({GMAIL: {'threads': rows}, CALENDAR: {}})
+        assert await run({}, 8) == line
+        assert [{key: row.get(key) for key in ('sender', 'outside', 'cc_only')} for row in payload()[GMAIL]] == [
+            {'sender': 'Rina <rina@example.test>', 'outside': None, 'cc_only': None},
+            {'sender': 'Rina <rina@example.invalid>', 'outside': True, 'cc_only': True},
+            {'sender': 'tim@example.test', 'outside': None, 'cc_only': None},
+            {'sender': 'tim@example.test', 'outside': None, 'cc_only': True},
+        ]
 
         # Model suggestions must have a current, exact evidence excerpt. Done items still dedupe.
         done = {'id': 'already-done', 'text': 'Kirim manifes', 'done': True}
@@ -212,18 +228,13 @@ async def _check():
         model.return_value = _structured('Dua rapat hari ini.')
         assert '\n- 09.00 WIB: Agenda tanpa judul' in await run({}, 8)
 
-        # Open work from a chat is enough for a morning brief, but a daytime check only looks for changes.
+        # Open work from a chat is enough for a brief.
         pages.update({GMAIL: {}, CALENDAR: {}})
         told, chats = [{'at': '2026-12-17 07:30', 'text': 'Kemarin'}], [{'title': 'Penawaran', 'messages': []}]
         recent_talk.return_value = (told, chats)
         model.return_value = _structured('Penawaran Vendor X belum kamu kirim.')
         assert await run({}, 8) == 'Penawaran Vendor X belum kamu kirim.'
         assert payload()['told'] == told and payload()['chats'] == chats
-        model.reset_mock()
-        recent_talk.reset_mock()
-        assert await run({}, 12, daytime=True) is None
-        recent_talk.assert_not_awaited()
-        model.assert_not_awaited()
 
 
 if __name__ == '__main__':

@@ -38,7 +38,6 @@
 	const limit = 10;
 	const results = {
 		posted: 'Pembaruan ditampilkan di chat.',
-		quiet: 'Tidak ada perubahan yang perlu ditampilkan.',
 		unavailable: 'Pemeriksaan tidak dapat diselesaikan.',
 		partial: 'Pemeriksaan selesai dengan cakupan terbatas.'
 	};
@@ -157,8 +156,8 @@
 				!activity?.teams
 			);
 			if (!request.signal.aborted) {
-				const { teams, numbers, blockers, tips, push, actions, rules, questions } = activity ?? {};
-				activity = { teams, numbers, blockers, tips, push, actions, rules, questions, ...latest };
+				const { teams, numbers, blockers, tips, push, alerts, actions, rules, questions } = activity ?? {};
+				activity = { teams, numbers, blockers, tips, push, alerts, actions, rules, questions, ...latest };
 				loadError = '';
 			}
 		} catch (error) {
@@ -734,33 +733,25 @@
 				</div>
 			{/if}
 
-			<div class={activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}>
-				<div class="flex items-center justify-between gap-2">
-					<h3 class="font-medium">Cek tambahan siang dan sore</h3>
-					<button
-						type="button"
-						role="switch"
-						aria-label="Cek tambahan siang dan sore"
-						aria-checked={activity.daytime}
-						data-testid="wilo-activity-daytime"
-						class="{buttonClass} shrink-0 border border-base-200 dark:border-base-700"
-						disabled={saving}
-						on:click={() => activity && save({ daytime: !activity.daytime })}
-					>
-						{activity.daytime ? 'Aktif' : 'Nonaktif'}
-					</button>
+			{#if activity.alerts || activity.push}
+				<div class="space-y-3 {activity.requests ? 'border-t border-base-200 pt-3 dark:border-base-800' : ''}">
+					{#if activity.alerts}
+						<div data-testid="wilo-alerts">
+							<h3 class="font-medium">Kabar di jam kerja</h3>
+							<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
+								Kalau Gmail kamu tersambung, Wilo memeriksa email masuk setiap sepuluh menit, Senin–Sabtu pukul
+								08.00–17.00 WIB. Kalau ada yang tidak bisa menunggu ringkasan berikutnya, Wilo langsung memberi kabar di
+								chat ini. Paling banyak tiga kali sehari, dan tidak saat kamu rapat.
+							</p>
+							<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
+								Wilo hanya membaca, tidak membalas atau mengirim apa pun. Kalau ada kabar yang tidak perlu, bilang saja
+								ke Wilo di chat ini. Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
+							</p>
+						</div>
+					{/if}
+					{#if activity.push}<WiloNotifications bind:push={activity.push} {token} {buttonClass} />{/if}
 				</div>
-				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
-					Jika aktif, Wilo juga memeriksa Gmail dan Google Calendar setiap Senin–Sabtu pukul
-					12.00 dan 16.00 WIB. Wilo hanya memberi kabar jika ada perubahan penting.
-				</p>
-				<p class="mt-1 text-xs leading-relaxed text-base-600 dark:text-base-300">
-					Cek ini hanya membaca cuplikan email masuk dan jadwal hari ini dari akun kerja yang terhubung.
-					Jeda ringkasan menghentikan semua pemeriksaan terjadwal.
-				</p>
-			</div>
-
-			{#if activity.push}<WiloNotifications bind:push={activity.push} {token} {buttonClass} />{/if}
+			{/if}
 
 			<div class="space-y-3 border-t border-base-200 pt-3 dark:border-base-800">
 				<h3 class="font-medium">Tindak lanjut</h3>
