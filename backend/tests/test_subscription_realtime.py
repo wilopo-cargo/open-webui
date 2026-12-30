@@ -40,7 +40,7 @@ async def _check():
 
     user = SimpleNamespace(id='local-owner', role='user')
     wilo_chat, other_wilo_chat = _wilo_chat_id(user.id), _wilo_chat_id('another-user')
-    wilo_meta = {'wilo': True, 'wilo_activity': {'daytime': True}, 'wilo_claim_id': 'local-claim'}
+    wilo_meta = {'wilo': True, 'wilo_activity': {'items': []}, 'wilo_claim_id': 'local-claim'}
     async with async_engine.begin() as connection:
         await connection.run_sync(Chat.__table__.create)
     async with get_async_db() as db:

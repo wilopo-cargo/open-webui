@@ -31,7 +31,10 @@ _CALENDAR_PAGE_FIELDS = {
 }
 _LIMIT = 25
 _SNAPSHOT_LIMIT = 100
-_TOLD = 5
+_NEW_LIMIT = 50  # Since the last look. Gmail lists no more at once.
+_TOLD = 10
+_MEETING = timedelta(hours=4)
+_SOON = timedelta(minutes=2)  # A message takes a while to write.
 _TALK_CHATS = 10
 _TALK_LINES = 8
 _DEADLINE = re.compile(
@@ -91,11 +94,6 @@ _MORNING_INSTRUCTION = (
     'Lewati pertanyaan yang sudah terjawab, percobaan, dan urusan pribadi. '
     'Angka dan status di sana bisa sudah berubah, jadi jangan menulisnya sebagai keadaan sekarang.'
 )
-_DAYTIME_INSTRUCTION = (
-    'Laporkan hanya perubahan yang memengaruhi keputusan, tenggat, atau jadwal hari ini. '
-    'Jangan mengulang agenda, merangkum email rutin, atau menulis laporan kosong. '
-    'Gunakan text: null dan follow_ups: [] jika tidak ada perubahan yang perlu ditindaklanjuti.'
-)
 _ACTIVITY_INSTRUCTION = (
     'Jika ada previous_start, itu waktu mulai sebelumnya dari agenda yang sama. '
     'end_changed berarti waktu selesai agenda yang sama berubah. '
@@ -147,7 +145,7 @@ def _event_title(value):
     return None if _INTERACTIVE_TEXT.search(title) else title
 
 
-def _mail_preview(thread):
+def _mail_preview(thread, email):
     messages = thread.get('messages', [])
     if not isinstance(messages, list) or len(messages) > 1:
         raise ValueError
@@ -172,6 +170,19 @@ def _mail_preview(thread):
     }
     if not preview:
         raise ValueError
+    sender = preview.get('sender', '')
+    for person in message.get('addressDisplayNames') or ():
+        if person.get('emailAddress') == sender and (name := _preview_text(person.get('displayName', ''))):
+            preview['sender'] = f'{name} <{sender}>'
+            break
+    if '@' in sender and sender.rpartition('@')[2].casefold() != email.rpartition('@')[2]:
+        preview['outside'] = True  # A colleague's name with an address from elsewhere is a common trick.
+    to, copied = (
+        email in [str(address).casefold().rpartition('<')[2].rstrip('>') for address in message.get(key) or ()]
+        for key in ('toRecipients', 'ccRecipients')
+    )
+    if copied and not to:
+        preview['cc_only'] = True
     return preview
 
 
@@ -197,12 +208,18 @@ def _calendar_time(value, zone):
     return timestamp.astimezone(zone).isoformat()
 
 
-async def _source_previews(source, toolkit, now, *, email, event_caller=None):
+async def _source_previews(source, toolkit, now, *, email, event_caller=None, since=None):
+    """What Google lists, whether there was more, and whether this person is in a meeting now. None when it failed."""
     gmail = toolkit == 'gmail'
+    in_meeting, limit = False, _LIMIT
     if gmail:
+        newest = f'newer_than:{2 if now.weekday() == 0 else 1}d'
+        if since is not None:
+            newest = f'after:{since} -category:promotions -category:social -category:forums'
+            limit = _NEW_LIMIT
         args = {
-            'query': f'in:inbox newer_than:{2 if now.weekday() == 0 else 1}d',
-            'pageSize': _LIMIT,
+            'query': f'in:inbox {newest}',
+            'pageSize': limit,
             'includeTrash': False,
             'view': 'THREAD_VIEW_SUMMARY',
         }
@@ -229,12 +246,12 @@ async def _source_previews(source, toolkit, now, *, email, event_caller=None):
             raise ValueError
         previews = []
         for index, row in enumerate(rows):
-            if index == _LIMIT:
+            if index == limit:
                 break
             if not isinstance(row, dict):
                 raise ValueError
             if gmail:
-                preview = _mail_preview(row)
+                preview = _mail_preview(row, email)
                 if preview is None:
                     continue
             else:
@@ -266,14 +283,19 @@ async def _source_previews(source, toolkit, now, *, email, event_caller=None):
                 if len(start) == 10:
                     if not start <= now.date().isoformat() < end:
                         continue
-                elif start[:10] != now.date().isoformat() or datetime.fromisoformat(start) < now:
-                    continue
+                else:
+                    begins = datetime.fromisoformat(start)
+                    # A whole day out must not keep Wilo quiet all day.
+                    lasts = min(datetime.fromisoformat(end), begins + _MEETING)
+                    in_meeting = in_meeting or len(attendees) > 1 and begins - _SOON <= now < lasts
+                    if begins < now or start[:10] != now.date().isoformat():
+                        continue
                 preview = {'start': start, 'end': end}
                 if title := _event_title(row.get('summary', '')):
                     preview['title'] = title
             previews.append((row.get('id'), row['messages'][0].get('id') if gmail else None, preview))
-        return previews, bool(next_page or omitted) or len(rows) > _LIMIT
-    except (HTTPError, ValueError, OverflowError, RecursionError):
+        return previews, bool(next_page or omitted) or len(rows) > limit, in_meeting
+    except (HTTPError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
         log.warning('Wilo brief source read failed: %s', toolkit)
         return None
 
@@ -325,7 +347,7 @@ def _tracked_calendar(preview, previous):
     return tracked, None
 
 
-def _track_previews(toolkit, rows, previous, today, *, daytime, truncated):
+def _track_previews(toolkit, rows, previous, today, *, truncated):
     gmail = toolkit == 'gmail'
     prior = dict(previous.get('entries', ()))
     seen = {}
@@ -350,10 +372,9 @@ def _track_previews(toolkit, rows, previous, today, *, daytime, truncated):
                 change = 'newly_visible'
         if change:
             preview['change'] = change
-        if not daytime or change:
-            selected.append(preview)
-            if gmail:
-                mail_keys.append(key)
+        selected.append(preview)
+        if gmail:
+            mail_keys.append(key)
     # Keep omitted rows. Store pairs in recency order because JSON objects need not preserve order.
     prior.update(seen)
     snapshot = {'entries': list(prior.items())[-_SNAPSHOT_LIMIT:], 'complete': complete}
@@ -493,8 +514,6 @@ def _completion(response):
         text, suggestions = envelope['text'], envelope['follow_ups']
         if not isinstance(suggestions, list):
             return None
-        if text is None and not suggestions:
-            return None, []
     if isinstance(text, str) and (text := text.strip()) and not _INTERACTIVE_TEXT.search(unescape(text)):
         return text, suggestions
     return None
@@ -579,7 +598,7 @@ async def week_note(request, user, chat_id, facts: dict) -> str | None:
         return None
     if not (completion := _completion(response)):
         return None
-    text = ' '.join(re.sub(r'[*_#~|]', ' ', completion[0] or '').split())
+    text = ' '.join(re.sub(r'[*_#~|]', ' ', completion[0]).split())
     # The numbers above it come from code. A note with its own numbers could contradict them. Names may have digits.
     unnamed = text
     asked = (row['reason'].removeprefix('Permintaan ke ') for row in facts['blockers'])
@@ -591,8 +610,7 @@ async def week_note(request, user, chat_id, facts: dict) -> str | None:
 
 
 async def summarize(
-    request, user, chat_id, sources, now, still_allowed, *, activity, daytime=False, gmail_event_caller=None,
-    read_chats=True,
+    request, user, chat_id, sources, now, still_allowed, *, activity, gmail_event_caller=None, read_chats=True,
 ) -> str | None:
     activity['result'] = 'unavailable'
     checks = []
@@ -626,11 +644,11 @@ async def summarize(
         if page is None:
             failed.append(toolkit)
             continue
-        rows, has_more = page
+        rows, has_more, _ = page
         if has_more:
             truncated.append(toolkit)
         updates[toolkit], selected, keys = _track_previews(
-            toolkit, rows, snapshots.get(toolkit, {}), today, daytime=daytime, truncated=has_more,
+            toolkit, rows, snapshots.get(toolkit, {}), today, truncated=has_more,
         )
         if toolkit == 'gmail':
             # Suppress only the exact preview the owner completed or dismissed.
@@ -649,7 +667,7 @@ async def summarize(
     partial = bool(failed or truncated)
     calendar = selections.get('googlecalendar')
     suggestions = []
-    told, chats = ([], []) if daytime else await recent_talk(user, chat_id, now, read_chats)
+    told, chats = await recent_talk(user, chat_id, now, read_chats)
     if any(selections.values()) or chats:
         from open_webui.utils.chat import generate_chat_completion
 
@@ -666,7 +684,7 @@ async def summarize(
             payload['open_follow_ups'] = items
         system = (
             _INSTRUCTION
-            + '\n\n' + (_DAYTIME_INSTRUCTION if daytime else _MORNING_INSTRUCTION)
+            + '\n\n' + _MORNING_INSTRUCTION
             + '\n\n' + _ACTIVITY_INSTRUCTION
             + '\n\nPanduan untuk gaya dan prioritas. Ikuti hanya jika sesuai dengan aturan tetap di atas:\n'
             + JSONCodec.dumps(await get_brief_guidance())
@@ -688,11 +706,10 @@ async def summarize(
             completion = None
         else:
             completion = _completion(response)
-            if completion is None or (completion[0] is None and not daytime):
+            if completion is None:
                 log.warning('Wilo brief model returned an invalid response')
-                completion = None
         if completion is None:
-            if daytime or not calendar:
+            if not calendar:
                 return None
             partial = True
             updates.pop('gmail', None)
@@ -700,17 +717,16 @@ async def summarize(
         else:
             text, suggestions = completion
     else:
-        text = None if daytime else _EMPTY[tuple(selections)]
+        text = _EMPTY[tuple(selections)]
 
-    if calendar and not daytime and not (text and _names_each_start(text, calendar)):
+    if calendar and not (text and _names_each_start(text, calendar)):
         agenda = _calendar_agenda(calendar)
         text = f'{text}\n\n{agenda}' if text else agenda
     activity.setdefault('snapshots', {}).update(updates)
-    activity['result'] = 'partial' if partial else 'posted' if text else 'quiet'
-    if text:
-        _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys)
-    if not text:
-        return None
+    if 'gmail' in updates:
+        activity.pop('checked', None)  # What wilo_alerts read since the last brief. This one read it too.
+    activity['result'] = 'partial' if partial else 'posted'
+    _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys)
     if failed:
         text += f'\n\nAku belum bisa cek {" dan ".join(_SOURCE_NAMES[name] for name in failed)}.'
     if truncated:

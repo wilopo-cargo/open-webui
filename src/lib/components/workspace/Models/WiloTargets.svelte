@@ -18,6 +18,7 @@
 	let tips = false;
 	let questions = false;
 	let rules = false;
+	let alerts = false;
 	let uncounted: string[] = [];
 	let status: 'busy' | 'ready' | 'load-error' | 'date-error' | 'save-error' | 'saved' = 'busy';
 
@@ -28,6 +29,7 @@
 		tips = saved.tips;
 		questions = saved.questions;
 		rules = saved.rules;
+		alerts = saved.alerts;
 		uncounted = saved.uncounted;
 	};
 
@@ -47,7 +49,9 @@
 		status = 'busy';
 		try {
 			const days = holidays.split(/\s+/).filter(Boolean);
-			show(await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips, questions, rules }));
+			show(
+				await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips, questions, rules, alerts })
+			);
 			status = 'saved';
 		} catch (error) {
 			status = error instanceof Error && error.cause === 422 ? 'date-error' : 'save-error';
@@ -186,6 +190,24 @@
 			id={`${formId}-wilo-rules`}
 			aria-describedby={`${formId}-wilo-rules-description`}
 			bind:value={rules}
+			disabled={status === 'busy'}
+			on:change={() => (status = 'ready')}
+		>
+			<option value={false}>{$i18n.t('Off')}</option>
+			<option value={true}>{$i18n.t('On')}</option>
+		</SettingsSelect>
+		<label for={`${formId}-wilo-alerts`} class="block text-xs font-medium text-base-900 dark:text-base-100">
+			{$i18n.t('Urgent email')}
+		</label>
+		<p id={`${formId}-wilo-alerts-description`} class="text-xs text-base-600 dark:text-base-400">
+			{$i18n.t(
+				"For everyone who uses Wilo and connected Gmail. Every ten minutes during working hours, Wilo looks at each person's new email. When something cannot wait for the next morning brief, it says so in their chat with a suggestion and a draft reply: at most three times a day, not during a meeting, and never twice about the same email. It only reads. To let it read whole emails instead of previews, also allow get_thread in the Gmail connection."
+			)}
+		</p>
+		<SettingsSelect
+			id={`${formId}-wilo-alerts`}
+			aria-describedby={`${formId}-wilo-alerts-description`}
+			bind:value={alerts}
 			disabled={status === 'busy'}
 			on:change={() => (status = 'ready')}
 		>

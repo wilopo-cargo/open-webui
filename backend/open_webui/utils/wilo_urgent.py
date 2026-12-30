@@ -31,8 +31,10 @@ from open_webui.utils.wilo_work import requests_view
 
 log = logging.getLogger(__name__)
 
+ALERTS_KEY = 'wilo.alerts'  # Whether Wilo also speaks up about new email. See wilo_alerts.
 HOURS = range(8, 17)
-_GAP = 3 * 3600  # So at most three a day, and someone who starts to wait in the afternoon is not left for tomorrow.
+MOST = 3  # Messages a day, about V3 and email together.
+_GAP = 3 * 3600  # Between two about V3, so someone who starts to wait in the afternoon is not left for tomorrow.
 _DEVICES = 10
 _KEEP_SECONDS = 4 * 3600  # How long a push service waits for a device that is off.
 _PUSH_HOSTS = re.compile(
@@ -80,12 +82,40 @@ async def _waiting(now: int) -> list[str]:
 def _may_post(next_brief_at: int | None, meta: dict, now: float) -> bool:
     """Not while Wilo is paused, nor while it writes the brief, which will hold this too. And not too often."""
     last = meta.get('wilo_activity', {}).get('urgent_at', 0)
-    return (next_brief_at or 0) > 0 and 'wilo_claim_id' not in meta and now >= last + _GAP
+    return (next_brief_at or 0) > 0 and 'wilo_claim_id' not in meta and now >= last + _GAP and may_speak(meta, now)
+
+
+def may_speak(meta: dict, now: float) -> bool:
+    """Whether Wilo can still interrupt this person today."""
+    midnight = datetime.fromtimestamp(now, WIB).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    return sum(at >= midnight for at in meta.get('wilo_activity', {}).get('spoke_at', ())) < MOST
+
+
+async def speak_up(db, chat, leaf, content: str, model: dict, now: int) -> tuple[str, set]:
+    """Add a message that nobody asked for, and count it. The caller commits it, then calls `notify`."""
+    from open_webui.models.notifications import insert_notifications
+
+    message_id = await Chats.append_wilo_message(db, chat, leaf, content, now)
+    activity = chat.meta.get('wilo_activity', {})
+    chat.meta = {**chat.meta, 'wilo_activity': {**activity, 'spoke_at': [*activity.get('spoke_at', ()), now][-MOST:]}}
+    # Also in the inbox, for whoever works in another chat or has no notifications in the browser.
+    told = await insert_notifications(
+        recipients={chat.user_id: 'chat.mentioned'}, event_key=f'wilo.urgent:{message_id}', resource_type='chat',
+        resource_id=chat.id, object_type='chat_message', object_id=f'{chat.id}-{message_id}',
+        data={'model_name': model.get('name') or 'Wilo'}, db=db,
+    )
+    return message_id, told
+
+
+async def notify(user_id: str, message_id: str, told: set) -> None:
+    from open_webui.models.notifications import emit_changes
+
+    await reload_wilo_chat(user_id, _wilo_chat_id(user_id), message_id)
+    await emit_changes(told)
+    await push(user_id)
 
 
 async def _post(request, user_id: str) -> None:
-    from open_webui.models.notifications import emit_changes, insert_notifications
-
     chat_id = _wilo_chat_id(user_id)
     if await has_active_runs(request.app.state.redis, chat_id):
         return
@@ -108,20 +138,10 @@ async def _post(request, user_id: str) -> None:
         telling = {}
         if not (content := await urgent_lines(db, user_id, modes, now, telling)):
             return
-        message_id = await Chats.append_wilo_message(db, chat, leaf, content, int(now.timestamp()))
+        message_id, told = await speak_up(db, chat, leaf, content, model, int(now.timestamp()))
         await mark_told(db, user_id, telling)
-        chat.meta = {
-            **chat.meta, 'wilo_activity': {**chat.meta.get('wilo_activity', {}), 'urgent_at': int(now.timestamp())}
-        }
-        # Also in the inbox, for whoever works in another chat or has no notifications in the browser.
-        told = await insert_notifications(
-            recipients={user_id: 'chat.mentioned'}, event_key=f'wilo.urgent:{message_id}', resource_type='chat',
-            resource_id=chat_id, object_type='chat_message', object_id=f'{chat_id}-{message_id}',
-            data={'model_name': model.get('name') or 'Wilo'}, db=db,
-        )
-    await reload_wilo_chat(user_id, chat_id, message_id)
-    await emit_changes(told)
-    await push(user_id)
+        chat.meta = {**chat.meta, 'wilo_activity': {**chat.meta['wilo_activity'], 'urgent_at': int(now.timestamp())}}
+    await notify(user_id, message_id, told)
 
 
 def _push_key() -> ec.EllipticCurvePrivateKey:
@@ -137,7 +157,7 @@ def _public_key() -> str:
 
 async def push_view(user_id: str) -> dict | None:
     """What a browser needs to switch notifications on. None while nothing urgent is on for this person."""
-    if 'on' not in (await urgent_sources(user_id)).values():
+    if not await Config.get(ALERTS_KEY) and 'on' not in (await urgent_sources(user_id)).values():
         return None
     async with get_async_db() as db:
         devices = await db.scalars(select(WiloDevice.endpoint).where(WiloDevice.user_id == user_id))
