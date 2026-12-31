@@ -165,6 +165,9 @@ async def scheduler_worker_loop(app) -> None:
                 for chat_id, claim_id in await claim_due_wilo_briefs(time.time_ns()):
                     asyncio.create_task(execute_wilo_brief(app, chat_id, claim_id))
 
+                from open_webui.utils.wilo_reminders import deliver_reminders
+
+                asyncio.create_task(deliver_reminders(app))
                 from open_webui.utils.wilo_waiting import read_due_chats
 
                 asyncio.create_task(read_due_chats(app))

@@ -700,6 +700,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             if leaf is False or (leaf and leaf['id']) != parent_id:
                 return
             message_id = await Chats.append_wilo_message(db, chat, leaf, content, now_ns // NS)
+            activity['brief_message_id'] = message_id
             await mark_told(db, owner, activity)
         activity['last_at'] = now_ns // NS
         chat.meta = {**chat.meta, 'wilo_activity': activity}
