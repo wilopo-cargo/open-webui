@@ -176,6 +176,10 @@ async def scheduler_worker_loop(app) -> None:
 
                 asyncio.create_task(check_due_requests(app))
 
+                from open_webui.utils.wilo_knowledge import reconcile_due_sources
+
+                asyncio.create_task(reconcile_due_sources())
+
                 from open_webui.utils.wilo_review import review_quiet_chats
 
                 asyncio.create_task(review_quiet_chats(app))
