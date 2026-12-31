@@ -13,15 +13,13 @@ from time import time
 from uuid import uuid4
 
 from fastapi import Request
-from sqlalchemy import select
-
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.chats import (
+    WILO_MODEL_ID,
     Chat,
     ChatForm,
     Chats,
-    WILO_MODEL_ID,
     _wilo_chat_id,
     is_owner_wilo_chat,
     is_wilo_thread,
@@ -35,6 +33,7 @@ from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.wilo import WIB, idle_wilo_leaf, literal_text, reload_wilo_chat
 from open_webui.utils.wilo_knowledge import is_policy_answer
 from open_webui.utils.wilo_push import send_native_push
+from sqlalchemy import select
 
 log = logging.getLogger(__name__)
 
