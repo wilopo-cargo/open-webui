@@ -70,11 +70,11 @@ class Office:
         from open_webui.models.users import User, UserModel
         from open_webui.routers import chats
         from open_webui.socket.main import sio
-        from open_webui.utils import chat, middleware
+        from open_webui.utils import chat, middleware, wilo_threads
         from open_webui.utils.auth import get_current_user, get_verified_user
 
         main = sys.modules['open_webui.main']  # The package has a function with this name.
-        self.app, self.chats, self.db = main.app, Chats, get_async_db
+        self.app, self.chats, self.db, self.following = main.app, Chats, get_async_db, wilo_threads._following
         async with async_engine.begin() as connection:
             await connection.run_sync(Base.metadata.drop_all)
             await connection.run_sync(Base.metadata.create_all)
@@ -112,7 +112,7 @@ class Office:
             (chat, 'get_chat_models', AsyncMock(return_value=models)), (chat, 'check_model_access', AsyncMock()),
             (chat, 'generate_openai_chat_completion', self.model),
             (chats, 'get_available_wilo_model', AsyncMock(return_value=models['wilo'])),
-            (sio, 'emit', AsyncMock()),
+            (sio, 'emit', AsyncMock()), (wilo_threads, '_LOOK_SECONDS', 0.02),
         ):
             self.patches.enter_context(patch.object(target, name, value))
         self.patches.enter_context(patch('open_webui.events.EVENT_SINKS', []))
@@ -159,10 +159,10 @@ class Office:
 
         return StreamingResponse(stream(), media_type='text/event-stream')
 
-    async def write(self, text, user='alice', chat=None, auth='jwt', model='wilo'):
+    async def write(self, text, user='alice', chat=None, auth='jwt', model='wilo', parent=None):
         """Send a message as the browser does. Returns the reply once it is finished."""
         chat = chat or self.wilo[user]
-        parent = (await self.chats.get_chat_by_id(chat)).current_message_id
+        parent = parent or (await self.chats.get_chat_by_id(chat)).current_message_id
         question, answer = str(uuid4()), str(uuid4())
         response = await self.client.post('/api/chat/completions', headers={'x-test-user': user, 'x-test-auth': auth}, json={
             'model': model, 'stream': True, 'chat_id': chat, 'session_id': 'browser', 'id': answer, 'parent_id': parent,
@@ -205,13 +205,26 @@ class Office:
             (await db.get(Chat, chat_id)).updated_at -= seconds
             await db.commit()
 
-    async def said(self, chat_id):
-        """Who wrote in this chat, in order."""
+    async def messages(self, chat_id):
+        """This chat, which has to be one line without branches."""
         from open_webui.utils.misc import get_message_list
 
         history = (await self.chats.get_chat_by_id(chat_id)).chat['history']
         assert len(history['messages']) == len(messages := get_message_list(history['messages'], history['currentId']))
-        return [message['role'] for message in messages]
+        return messages
+
+    async def said(self, chat_id):
+        """Who wrote in this chat, in order."""
+        return [message['role'] for message in await self.messages(chat_id)]
+
+    async def came_back(self, *working):
+        """What Wilo posted in Alice's chat without a model, once it follows no other jobs than these."""
+        async def following():
+            return set(self.following) - {(job['thread_id'], job['after']) for job in working}
+
+        await self.until(following, lambda jobs: not jobs)
+        return [message['content'] for message in await self.messages(self.wilo['alice'])
+                if message['role'] == 'assistant' and message['content'] and not message.get('output')]
 
     async def threads(self):
         """What Wilo's own chat was told about the threads the last time someone wrote there."""
@@ -224,17 +237,27 @@ def names(prompt):
     return {tool['function']['name'] for tool in prompt['tools']}
 
 
+def link(job):
+    return f'[{job["title"]}](/c/{job["thread_id"]})'
+
+
+def result(job, text):
+    return f'{text}\n\nDetailnya: {link(job)}'
+
+
 async def _check_job():
     async with Office() as w:
         # The model tries a change first, which a thread has no tool for.
         job = await w.hand_over(call('erp_task_close'), call('erp_query_dataset'), REPORT, task=JOB, title=TITLE)
         thread = job['thread_id']
         assert job == {'started': True, 'thread_id': thread, 'after': '', 'title': TITLE}
-        assert await w.finished(job) == {'title': TITLE, 'status': 'done', 'result': ANSWER}
+        assert await w.finished(job) == {'title': TITLE, 'status': 'done'}
         assert w.erp.calls == ['query_dataset']
 
-        # Wilo's chat holds the question and one short reply, and nothing comes back later.
-        assert await w.said(w.wilo['alice']) == ['user', 'assistant']
+        # Wilo comes back with the result, without the details and without asking a model again.
+        assert await w.came_back() == [result(job, ANSWER)]
+        assert await w.said(w.wilo['alice']) == ['user', 'assistant', 'assistant']
+        assert len(w.prompts[w.wilo['alice']]) == 2
         [first, *_], [offered, *_] = w.prompts[thread], w.prompts[w.wilo['alice']]
         assert {'work_in_thread', 'erp_task_close', 'erp_send_chat', 'ask_user'} <= names(offered)
         assert 'erp_query_dataset' in names(first) and not names(first) & {
@@ -260,13 +283,13 @@ async def _check_job():
         assert (await w.write('Yang paling lama yang mana?', chat=thread, model='other'))['model'] == 'wilo'
         last = w.prompts[thread][-1]
         assert 'erp_task_close' not in names(last) and 'This chat is a thread' in last['messages'][0]['content']
-        assert (await w.card(job))['result'] == ANSWER  # The card keeps to its own job.
+        assert await w.came_back() == [result(job, ANSWER)]  # They read that answer in the thread itself.
 
-        # Wilo's chat never got the result, so it reads the thread when they ask about it.
-        w.says[w.wilo['alice']] = [call('view_chat', chat_id=thread), 'Dua invoice.']
-        await w.write('Tadi berapa invoice?')
+        # Wilo's chat knows the result, and reads the thread when they ask for more.
+        w.says[w.wilo['alice']] = [call('view_chat', chat_id=thread), 'INV-2.']
+        await w.write('Yang paling besar yang mana?')
         before, after = (json.dumps(prompt, ensure_ascii=False) for prompt in w.prompts[w.wilo['alice']][-2:])
-        assert ANSWER not in before and ANSWER in after
+        assert ANSWER in before and 'INV-2' not in before and 'INV-2' in after
 
 
 async def _check_follow_up():
@@ -286,8 +309,10 @@ async def _check_follow_up():
             [other['thread_id'], 'Kontainer minggu ini', 'finished'], [thread, TITLE, 'finished'],
         ]
         assert more['thread_id'] == thread and more['title'] == TITLE and more['after']
-        assert (await w.finished(more))['result'] == 'Dengan Desember jadi Rp 12 juta.'
-        assert (await w.card(first))['result'] == ANSWER
+        assert (await w.finished(more))['status'] == (await w.card(first))['status'] == 'done'
+        assert await w.came_back() == [
+            result(first, ANSWER), result(other, 'Ada 3 kontainer.'), result(more, 'Dengan Desember jadi Rp 12 juta.'),
+        ]
         assert REPORT in json.dumps(w.prompts[thread][-1], ensure_ascii=False).replace('\\n', '\n')
         assert await w.said(thread) == ['user', 'assistant'] * 2
 
@@ -322,13 +347,72 @@ async def _check_busy():
         w.says[jobs[0]['thread_id']] = []
         extra = await w.hand_over(task='Tambahkan juga ongkirnya', thread_id=jobs[0]['thread_id'])
         assert (await w.card(extra))['status'] == 'running'
-        w.says[jobs[0]['thread_id']] = ['Ongkirnya Rp 1 juta.']
+        assert await w.hand_over(task='Dan diskonnya', thread_id=jobs[0]['thread_id']) == extra
+        w.says[jobs[0]['thread_id']] = ['Ongkirnya Rp 1 juta, tanpa diskon.']
+        assert await w.came_back(*jobs, extra) == []
         go.set()
-        results = {(await w.finished(job))['result'] for job in jobs}
-        assert results == {'Beres 0.', 'Beres 1.', 'Beres 2.'}
-        assert (await w.finished(extra))['result'] == 'Ongkirnya Rp 1 juta.'
-        assert 'ongkirnya' in json.dumps(w.prompts[jobs[0]['thread_id']][-1])
+        # The thread read the last two together, so Wilo has one reply for both.
+        assert sorted(await w.came_back()) == sorted([
+            *(result(job, f'Beres {number}.') for number, job in enumerate(jobs)),
+            result(extra, 'Ongkirnya Rp 1 juta, tanpa diskon.'),
+        ])
+        last = json.dumps(w.prompts[jobs[0]['thread_id']][-1])
+        assert 'ongkirnya' in last and 'diskonnya' in last
         assert (await w.finished(await w.hand_over('Beres.', task='Satu lagi')))['title'] == 'Satu lagi'
+
+
+async def _check_own_chat_busy():
+    async with Office() as w:
+        thread_go, chat_go, wilo = asyncio.Event(), asyncio.Event(), w.wilo['alice']
+        job = await w.hand_over(thread_go, REPORT, task=JOB, title=TITLE)
+        # Wilo answers something else while the thread finishes. The result waits for that answer.
+        w.says[wilo] = [chat_go, 'Buka jam 8.']
+        other = asyncio.create_task(w.write('Gudang buka jam berapa?'))
+        await w.until(lambda: w.messages(wilo), lambda messages: len(messages) == 4)
+        thread_go.set()
+        assert (await w.finished(job))['status'] == 'done'
+        await asyncio.sleep(0.2)
+        assert await w.came_back(job) == []
+        chat_go.set()
+        answer = await other
+        assert await w.came_back() == [result(job, ANSWER)]
+        assert (await w.messages(wilo))[-1]['parentId'] == answer['id']
+
+        # They sent this before their browser showed the result. It goes below the result, and Wilo reads both.
+        w.says[wilo] = ['Sama-sama.']
+        await w.write('Makasih', parent=answer['id'])
+        assert await w.said(wilo) == ['user', 'assistant', 'user', 'assistant', 'assistant', 'user', 'assistant']
+        assert ANSWER in json.dumps(w.prompts[wilo][-1], ensure_ascii=False)
+
+        # Editing an earlier question still starts a branch there.
+        w.says[wilo] = ['Jam 9.']
+        asked = (await w.messages(wilo))[2]
+        edited = await w.write('Kantor buka jam berapa?', parent=asked['parentId'])
+        question = await w.chats.get_message_by_id_and_message_id(wilo, edited['parentId'])
+        assert question['parentId'] == asked['parentId']
+
+
+async def _check_open_card():
+    async with Office() as w:
+        thread_go, wilo = asyncio.Event(), w.wilo['alice']
+        job = await w.hand_over(thread_go, REPORT, task=JOB, title=TITLE)
+        # Wilo's chat shows a card for a change in V3 and waits for their choice. The result waits too.
+        w.says[wilo] = [call('erp_task_close')]
+        other = asyncio.create_task(w.write('Tutup task 81'))
+
+        async def idle():
+            from open_webui.runs import has_active_runs
+
+            return len(await w.messages(wilo)) == 4 and not await has_active_runs(None, wilo)
+
+        await w.until(idle, bool)
+        thread_go.set()
+        assert (await w.finished(job))['status'] == 'done'
+        await asyncio.sleep(0.2)
+        assert await w.came_back(job) == []
+        assert (await w.request('POST', f'/chats/{wilo}/runs/cancel')).status_code == 200
+        await other
+        assert await w.came_back() == [result(job, ANSWER)]
 
 
 async def _check_failures():
@@ -337,7 +421,9 @@ async def _check_failures():
     async with Office() as w:
         job = await w.hand_over(RuntimeError('provider down'), task=JOB)
         assert job['title'] == JOB[:60]
-        assert await w.finished(job) == {'title': JOB[:60], 'status': 'failed', 'result': ''}
+        assert await w.finished(job) == {'title': JOB[:60], 'status': 'failed'}
+        [failed] = await w.came_back()
+        assert failed == f'Maaf, {link(job)} gagal di tengah jalan. Kalau mau aku coba lagi, bilang aja.'
         # The server stopped halfway: no run is left, and the reply never finished.
         chat = await w.chats.get_chat_by_id(job['thread_id'])
         await w.chats.upsert_message_to_chat_by_id_and_message_id(chat.id, chat.current_message_id, {'done': False, 'error': None})
@@ -352,7 +438,18 @@ async def _check_failures():
 
         await w.until(asked, bool)
         assert (await w.request('POST', f'/chats/{job["thread_id"]}/runs/cancel')).status_code == 200
-        assert await w.finished(job) == {'title': TITLE, 'status': 'stopped', 'result': ''}
+        assert await w.finished(job) == {'title': TITLE, 'status': 'stopped'}
+        assert await w.came_back() == [failed]  # They know that they stopped it.
+        # A lookup that needs their approval. Wilo says so once, and then waits.
+        with patch.object(w.erp, 'approval_required_tools', {'query_dataset'}):
+            job = await w.hand_over(call('erp_query_dataset'), REPORT, task=JOB, title=TITLE)
+            assert (await w.finished(job))['status'] == 'waiting'
+        await w.until(lambda: w.messages(w.wilo['alice']), lambda messages: 'persetujuan' in messages[-1]['content'])
+        await asyncio.sleep(0.2)
+        assert await w.came_back(job) == [failed, f'{link(job)} butuh persetujuan kamu dulu.']
+        # Deleting the thread ends it.
+        assert (await w.request('DELETE', f'/chats/{job["thread_id"]}')).status_code == 200
+        assert len(await w.came_back()) == 2
         # Nothing stays behind when a job could not start.
         before = await wilo_threads._threads('alice')
         for task in (' ', JOB):
@@ -395,14 +492,17 @@ async def _check_switch():
 
 
 def _check_result():
-    from open_webui.utils.wilo_threads import _RESULT_CHARS, _answer, _short
+    from open_webui.utils.wilo_threads import _REPLY_CHARS, _answer, _reply, _short
 
     def said(text, **more):
         return {'type': 'message', 'content': [{'type': 'output_text', 'text': text}], **more}
 
     looked = [{'type': 'function_call', 'call_id': '1'}, {'type': 'function_call_output', 'call_id': '1'}]
+    top = f'{ANSWER} Yang terbesar:\n\n- INV-2: 6 juta\n- INV-1: 4 juta\n\nMau aku urutkan?'
     for output, result in (
-        ([said('Aku cek dulu.'), *looked, said(f'{ANSWER}\n\nSisanya di bawah.')], ANSWER),
+        ([said('Aku cek dulu.'), *looked, said(f'{top}\n\n## Rincian\n\nSumbernya V3.')], top),
+        # Details can start right below the last sentence.
+        *(([said(f'{top}\n{below}\nLagi')], top) for below in ('### Rincian', '| A |\n|---|', '```\nkode\n```', '---')),
         ([said(f'# Rekap\n\n| A |\n|---|\n\n{ANSWER}')], ANSWER),
         ([said('# Cuma judul')], ''),
         # Stopped between two lookups, or halfway the answer.
@@ -411,16 +511,18 @@ def _check_result():
         ([], 'Lama'),
     ):
         assert _short(_answer({'output': output, 'content': 'Lama'})) == result, output
-    assert _answer({'output': [said('# Cuma judul')]})  # An answer without a sentence for the card is still an answer.
-    long = _short('kata ' * 200)
-    assert long.endswith('kata…') and len(long) <= _RESULT_CHARS + 1
+    assert _reply('1', {'title': 'Rekap *A* [B]', 'status': 'done', 'result': ''}) == '[Rekap \\*A\\* (B)](/c/1) udah selesai.'
+    long = _short('kata ' * 400)
+    assert long.endswith('kata…') and len(long) <= _REPLY_CHARS + 1
 
 
 async def _check():
     from open_webui.internal.db import async_engine
 
     _check_result()
-    for check in (_check_job, _check_follow_up, _check_busy, _check_failures, _check_switch):
+    for check in (
+        _check_job, _check_follow_up, _check_busy, _check_own_chat_busy, _check_open_card, _check_failures, _check_switch,
+    ):
         await check()
         print(check.__name__, 'ok', flush=True)
     await async_engine.dispose()

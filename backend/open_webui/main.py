@@ -1706,7 +1706,7 @@ async def chat_completion(
                             for mid, message in turn['messages'].items()
                         }
                         await event_emitter({'type': 'chat:messages', 'data': turn})
-                        if queue and user_message.get('parentId') != parent_id:
+                        if (queue or wilo) and user_message.get('parentId') != parent_id:
                             await event_emitter({'type': 'chat:reload'})
                         user_message_id = user_message.get('id')
                         await emit_chat_list_event({**metadata, 'message_id': user_message_id}, chat_id)

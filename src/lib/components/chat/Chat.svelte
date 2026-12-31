@@ -2276,7 +2276,10 @@
 			if (local) {
 				history.messages[id] = {
 					...history.messages[id],
-					childrenIds: [...new Set([...(local.childrenIds ?? []), ...(message.childrenIds ?? [])])]
+					childrenIds: [
+						...new Set([...(local.childrenIds ?? []), ...(message.childrenIds ?? [])])
+						// The server puts a message below one that this browser had not shown yet.
+					].filter((childId) => (next[childId]?.parentId ?? id) === id)
 				};
 			}
 		}

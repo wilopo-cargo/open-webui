@@ -1,11 +1,14 @@
 """Longer jobs in a thread of their own, so Wilo's chat stays short.
 
-A thread is a private chat that Wilo starts from its own. It runs as Wilo and can only look things up. It never writes
-in Wilo's chat: a card there follows its reply. Archiving a thread closes it.
+A thread is a private chat that Wilo starts from its own. It runs as Wilo and can only look things up. When it is done,
+the app posts the start of its answer in Wilo's chat as Wilo's reply. Archiving a thread closes it.
 """
 
+import asyncio
 import logging
+import re
 from datetime import datetime
+from itertools import dropwhile, takewhile
 from time import time
 from uuid import uuid4
 
@@ -14,14 +17,16 @@ from sqlalchemy import select
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
-from open_webui.models.chats import WILO_MODEL_ID, Chat, ChatForm, Chats, _wilo_chat_id, is_wilo_thread
+from open_webui.models.chats import (
+    WILO_MODEL_ID, Chat, ChatForm, Chats, _wilo_chat_id, is_owner_wilo_chat, is_wilo_thread,
+)
 from open_webui.models.config import Config
 from open_webui.models.users import UserModel
 from open_webui.runs import has_active_runs
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.session_records import has_pending_tool_approval
-from open_webui.utils.wilo import WIB
+from open_webui.utils.wilo import WIB, idle_wilo_leaf, literal_text, reload_wilo_chat
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +34,12 @@ THREADS_KEY = 'wilo.threads'
 _AT_ONCE = 3  # Working threads for one person. Everyone shares the model's quota.
 _LISTED = 15
 _TITLE_CHARS = 60
-_RESULT_CHARS = 300
+_REPLY_CHARS = 1000
 _STARTING_SECONDS = 60  # Between saving a reply and its run. Without a run after that, the server stopped.
+_LOOK_SECONDS = 2
+_FOLLOW_SECONDS = 3 * 3600  # Someone can be on a call with Wilo, or leave a question in its chat open.
+_BELOW = re.compile(r'\s*(#{1,6} |\||```|-{3,}\s*$)')  # Where the details of an answer start.
+_following: dict[tuple[str, str], asyncio.Task] = {}
 # The app's own tools that only look something up. Of the connected servers, a thread gets what they mark as read-only.
 _LOOKUPS = {
     'get_current_timestamp', 'search_web', 'fetch_url', 'search_chats', 'view_chat', 'search_memories', 'list_memories',
@@ -40,11 +49,16 @@ _LOOKUPS = {
 }
 THREAD_PROMPT = """# This chat is a thread
 
-Wilo's own chat handed this job over, so that chat stays short. Do the whole job here. The job and what comes later arrive as messages from Wilo's own chat, or the employee writes here. You can't see Wilo's own chat.
+Wilo's own chat handed a job over to this thread, so that chat stays short. You can't see that chat. What it asks for arrives here as `<message … title="Wilo">`. Do the whole job here.
 
-You can only look things up here. Nothing in V3, email or another app can be changed or sent from a thread, and you can't make files. If the job needs that, prepare the text or the values, and say they can ask for the change in Wilo's own chat.
+You can only look things up here. Nothing in V3, email or another app can be changed or sent from a thread, and you can't make files. Prepare the text or the values instead.
 
-Start your final answer with one or two short sentences that give the result, without a heading, list or table. Wilo's own chat shows only that part. Put the details below it. If you miss something that only the employee knows, do what you can first, and make that question your first sentence."""
+When the employee writes here themselves, simply answer them. If they ask for a change, say that you can do it when they ask in Wilo's own chat.
+
+## Your final answer to a message from Wilo's own chat
+
+1. **The reply** comes first. The app posts only this part in Wilo's own chat, as your next message there, and many employees read nothing else. Give the result itself and make clear what it is about, in one to three short sentences. For a list or a ranking, add the top five as bullets. Say what you found, not how you checked it, and don't mention this thread or the other chat. If the job needs something that only the employee knows, do what you can first and close the reply with that question. If it needs a change, close with an offer to make it, such as “Mau aku tutup task itu?”. You can do that there once they say yes.
+2. **The details** follow under a heading: the full table, the draft, the sources and the limits. Leave them out when the reply says it all. The app cuts the answer at the first heading, table or code block, so don't ask anything below it."""
 
 
 async def threads_on(user_id: str) -> bool:
@@ -109,8 +123,8 @@ async def work_in_thread(
     Answer here yourself when a lookup or two is enough, and when they ask about a result: view_chat reads a thread.
     Stay here too for a change in V3, a target, a blocker, a question to a colleague, and work on a file they attached.
     A thread can only look things up, and does not see this chat or its files.
-    A card in this chat shows the progress and the result. So reply with one short sentence after this, without
-    repeating the job or promising a time.
+    A card in this chat shows the progress, and once the thread is done, the app posts your reply with the result here.
+    So for now say in one short sentence that you will come back with it, without repeating the job or promising a time.
 
     :param task: The whole job in the person's language: the goal, every fact, name and ID it needs from this chat, and what counts as finished. For a thread you continue, what to add or change
     :param title: For a new thread. What it is about in 3 to 6 words, such as "Rekap piutang PT Maju"
@@ -175,12 +189,57 @@ async def _hand_over(request, user: UserModel, metadata: dict, task: str, title:
             await Chats.delete_chat_by_id(thread_id)
         raise
     await sio.emit('events', {'chat_id': wilo_id, 'data': {'type': 'chat:children'}}, room=f'user:{user.id}')
-    # The card follows the first reply after this message.
+    # The card and Wilo's reply follow the first answer after this message. Two jobs that a busy thread reads together
+    # share that answer.
+    if (job := (thread_id, after)) not in _following:
+        _following[job] = asyncio.create_task(_follow(redis, user.id, *job))
+        _following[job].add_done_callback(lambda _: _following.pop(job))
     return {'started': True, 'thread_id': thread_id, 'after': after, 'title': title}
 
 
+async def _follow(redis, user_id: str, thread_id: str, after: str) -> None:
+    """Come back to Wilo's own chat when the job is done, when it failed, and when its thread waits for the person."""
+    # ponytail: only in memory, so a restart forgets it. The card still shows how the job went.
+    said = ''
+    try:
+        async with asyncio.timeout(_FOLLOW_SECONDS):
+            while job := await thread_state(redis, user_id, thread_id, after):
+                reply = _reply(thread_id, job)
+                if reply != said and await _say(redis, user_id, reply):
+                    said = reply
+                if job['status'] not in ('running', 'waiting') and reply in ('', said):
+                    return
+                await asyncio.sleep(_LOOK_SECONDS)
+    except Exception as error:
+        log.warning('Wilo could not come back with a result: %s', type(error).__name__)
+
+
+def _reply(thread_id: str, job: dict) -> str:
+    """What Wilo says in its own chat. Nothing while the thread works, and nothing when they stopped it themselves."""
+    thread = f'[{literal_text(job["title"])}](/c/{thread_id})'
+    if job['status'] == 'done':
+        return f'{job["result"]}\n\nDetailnya: {thread}' if job['result'] else f'{thread} udah selesai.'
+    return {
+        'failed': f'Maaf, {thread} gagal di tengah jalan. Kalau mau aku coba lagi, bilang aja.',
+        'waiting': f'{thread} butuh persetujuan kamu dulu.',
+    }.get(job['status'], '')
+
+
+async def _say(redis, user_id: str, reply: str) -> bool:
+    """Add a reply to Wilo's own chat. The thread wrote it, so no model is asked. False while the chat is busy."""
+    chat_id = _wilo_chat_id(user_id)
+    if not reply or await has_active_runs(redis, chat_id):
+        return False
+    async with Chats._chat_transaction(chat_id) as (db, chat):
+        if not is_owner_wilo_chat(chat, user_id) or (leaf := await idle_wilo_leaf(db, chat)) is False:
+            return False
+        message_id = await Chats.append_wilo_message(db, chat, leaf, reply, int(time()))
+    await reload_wilo_chat(user_id, chat_id, message_id)
+    return True
+
+
 async def thread_state(redis, user_id: str, thread_id: str, after: str) -> dict | None:
-    """What the card of one job shows: the first reply after this message. None when the thread is gone."""
+    """How one job goes: the first answer after this message. None when the thread is gone."""
     async with get_async_db() as db:
         thread = (await db.execute(
             select(Chat.id, Chat.user_id, Chat.title, Chat.meta, Chat.updated_at, Chat.current_message_id)
@@ -224,7 +283,7 @@ def _answer(reply: dict) -> str:
 
 
 def _short(answer: str) -> str:
-    """The sentences that an answer starts with."""
-    parts = [part.strip() for part in answer.split('\n\n') if part.strip()]
-    first = next((part for part in parts if not part.startswith(('#', '|', '```'))), '')
-    return first if len(first) <= _RESULT_CHARS else first[:_RESULT_CHARS].rsplit(' ', 1)[0] + '…'
+    """The reply that an answer starts with, up to its details."""
+    lines = dropwhile(lambda line: not line.strip() or _BELOW.match(line), answer.splitlines())
+    reply = '\n'.join(takewhile(lambda line: not _BELOW.match(line), lines)).strip()
+    return reply if len(reply) <= _REPLY_CHARS else reply[:_REPLY_CHARS].rsplit(maxsplit=1)[0] + '…'
