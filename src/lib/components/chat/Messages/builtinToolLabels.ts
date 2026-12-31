@@ -51,6 +51,8 @@ const labels = (t: Translate, name: string): Labels | null => {
 			return [t('Reading chat'), t('Read chat'), t('Failed to read chat')];
 		case 'send_message':
 			return [t('Sending message'), t('Sent message'), t('Failed to send message')];
+		case 'work_in_thread':
+			return [t('Starting thread'), t('Started thread'), t('Failed to start thread')];
 		case 'search_users':
 			return [t('Searching users'), t('Searched users'), t('Failed to search users')];
 

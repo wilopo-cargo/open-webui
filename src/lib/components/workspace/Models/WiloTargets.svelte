@@ -19,6 +19,9 @@
 	let questions = false;
 	let rules = false;
 	let alerts = false;
+	let threads: WiloTargetsConfig['threads'] = 'off';
+	let testers: string[] = [];
+	let people: WiloTargetsConfig['people'] = [];
 	let uncounted: string[] = [];
 	let status: 'busy' | 'ready' | 'load-error' | 'date-error' | 'save-error' | 'saved' = 'busy';
 
@@ -30,6 +33,9 @@
 		questions = saved.questions;
 		rules = saved.rules;
 		alerts = saved.alerts;
+		threads = saved.threads;
+		testers = saved.thread_testers;
+		people = saved.people;
 		uncounted = saved.uncounted;
 	};
 
@@ -50,7 +56,9 @@
 		try {
 			const days = holidays.split(/\s+/).filter(Boolean);
 			show(
-				await setWiloTargets(localStorage.token, { team_id: teamId, holidays: days, blockers, tips, questions, rules, alerts })
+				await setWiloTargets(localStorage.token, {
+					team_id: teamId, holidays: days, blockers, tips, questions, rules, alerts, threads, thread_testers: testers
+				})
 			);
 			status = 'saved';
 		} catch (error) {
@@ -214,6 +222,51 @@
 			<option value={false}>{$i18n.t('Off')}</option>
 			<option value={true}>{$i18n.t('On')}</option>
 		</SettingsSelect>
+		<label for={`${formId}-wilo-threads`} class="block text-xs font-medium text-base-900 dark:text-base-100">
+			{$i18n.t('Threads for longer jobs')}
+		</label>
+		<p id={`${formId}-wilo-threads-description`} class="text-xs text-base-600 dark:text-base-400">
+			{$i18n.t(
+				"When someone asks for a longer job, such as a recap, Wilo works on it in a thread and shows a card with the result in its own chat. A thread is private like Wilo's chat and can only look things up. Later questions about the job continue the same thread until the person archives it. At most three run at once for each person. With Test, only the testers you choose get threads."
+			)}
+		</p>
+		<SettingsSelect
+			id={`${formId}-wilo-threads`}
+			aria-describedby={`${formId}-wilo-threads-description`}
+			bind:value={threads}
+			disabled={status === 'busy'}
+			on:change={() => (status = 'ready')}
+		>
+			<option value="off">{$i18n.t('Off')}</option>
+			<option value="shadow">{$i18n.t('Test')}</option>
+			<option value="on">{$i18n.t('On')}</option>
+		</SettingsSelect>
+		{#if threads === 'shadow'}
+			<details class="text-xs text-base-600 dark:text-base-400" open>
+				<summary class="cursor-pointer">
+					{$i18n.t('Testers ({{count}})', {
+						count: people.filter(({ id }) => testers.includes(id)).length
+					})}
+				</summary>
+				<div class="mt-1 max-h-40 space-y-1 overflow-y-auto px-2">
+					{#each people as person (person.id)}
+						<label class="flex w-fit items-center gap-2">
+							<input
+								type="checkbox"
+								class="accent-blue-500"
+								value={person.id}
+								disabled={status === 'busy'}
+								bind:group={testers}
+								on:change={() => (status = 'ready')}
+							/>
+							{person.name}
+						</label>
+					{:else}
+						{$i18n.t('Nobody has started Wilo yet.')}
+					{/each}
+				</div>
+			</details>
+		{/if}
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"

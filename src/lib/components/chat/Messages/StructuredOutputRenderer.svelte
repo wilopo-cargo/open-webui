@@ -7,6 +7,7 @@
 	import { getChatContext } from '$lib/components/chat/context';
 	import ToolOutputFile from './ToolOutputFile.svelte';
 	import VisualizationToolCall from './VisualizationToolCall.svelte';
+	import WiloThreadCard from './WiloThreadCard.svelte';
 	import { resolveChatMessageToolCall } from '$lib/apis/chats';
 	import { settings } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
@@ -190,6 +191,12 @@
 			resolving={resolvingCallId === (displayItem.call.call_id ?? displayItem.call.id)}
 			onResolve={(approved) =>
 				resolveToolCall(displayItem.call.call_id ?? displayItem.call.id ?? '', approved)}
+		/>
+	{:else if displayItem.type === 'wilo_thread'}
+		<WiloThreadCard
+			threadId={displayItem.threadId}
+			after={displayItem.after}
+			title={displayItem.title}
 		/>
 	{:else if displayItem.type === 'image'}
 		<Image src={displayItem.src} alt={$i18n.t('Generated Image')} />

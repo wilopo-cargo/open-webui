@@ -50,7 +50,7 @@ from open_webui.env import (
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
-from open_webui.models.chats import WILO_MODEL_ID, Chats
+from open_webui.models.chats import WILO_MODEL_ID, Chats, is_wilo_thread
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.models import Models
@@ -3464,7 +3464,20 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 elif name == 'display_file' and tools_dict[name].get('type') == 'terminal':
                     tools_dict[name] = {**tools_dict[name], 'file_tool': tool_dict}
 
+            if 'work_in_thread' in builtin_tools and not metadata.get('assistant_message_id'):
+                from open_webui.utils.wilo_threads import thread_list
+
+                if threads := await thread_list(request.app.state.redis, user.id):
+                    manifests['list_threads'] = threads
+
         await filter_user_terminal_tools(request, user, tools_dict, metadata, extra_params)
+
+        if is_wilo_thread(chat, user.id):
+            from open_webui.utils.wilo_threads import THREAD_PROMPT, only_reads
+
+            # Whatever this chat was given above, also by the browser.
+            tools_dict = only_reads(tools_dict)
+            form_data['messages'] = add_or_update_system_message(THREAD_PROMPT, form_data['messages'], append=True)
 
         # Providers reject tool names over 64 characters
         for name in [name for name in tools_dict if len(name) > 64]:

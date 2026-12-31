@@ -1181,6 +1181,16 @@ async def get_builtin_tools(
     if metadata.get('chat_id') == _wilo_chat_id(user.get('id', '')) and await Config.get(QUESTIONS_KEY):
         builtin_functions.append(ask_colleague)
 
+    from open_webui.utils.wilo_threads import threads_on, work_in_thread
+
+    # Only someone's own message starts a job. What Wilo reads or posts by itself never does.
+    if (
+        metadata.get('human')
+        and metadata.get('chat_id') == _wilo_chat_id(user.get('id', ''))
+        and await threads_on(user.get('id', ''))
+    ):
+        builtin_functions.append(work_in_thread)
+
     # Tips come up in any chat. A background run has nobody who could decide about a draft.
     from open_webui.utils.wilo_tips import MEMORY_RULE, offers_tips, team_tips
 

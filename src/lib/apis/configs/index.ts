@@ -47,7 +47,10 @@ export type WiloTargetsConfig = {
 	questions: boolean;
 	rules: boolean;
 	alerts: boolean;
+	threads: WiloRequestsMode;
+	thread_testers: string[];
 	uncounted: string[];
+	people: { id: string; name: string }[]; // Who can test threads.
 };
 
 export const getWiloTargets = (token: string): Promise<WiloTargetsConfig> =>
@@ -55,7 +58,7 @@ export const getWiloTargets = (token: string): Promise<WiloTargetsConfig> =>
 
 export const setWiloTargets = (
 	token: string,
-	config: Omit<WiloTargetsConfig, 'uncounted'>
+	config: Omit<WiloTargetsConfig, 'uncounted' | 'people'>
 ): Promise<WiloTargetsConfig> => requestWiloConfig(token, 'targets', config);
 
 type WiloSourceSetting = { mode: WiloRequestsMode; testers: string[]; connections: string[] };

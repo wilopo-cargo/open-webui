@@ -155,6 +155,7 @@ from open_webui.models.chats import (
     get_wilo_preset,
     is_foreign_wilo_chat,
     is_owner_wilo_chat,
+    is_wilo_thread,
 )
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
@@ -1136,7 +1137,8 @@ async def chat_completion(
     existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     if existing_chat and is_foreign_wilo_chat(existing_chat, user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
-    wilo = is_owner_wilo_chat(existing_chat, user.id)
+    wilo_thread = is_wilo_thread(existing_chat, user.id)
+    wilo = wilo_thread or is_owner_wilo_chat(existing_chat, user.id)
     model_id = form_data.get('model')
     if wilo:
         form_data['model'] = model_id = WILO_MODEL_ID
@@ -1381,7 +1383,8 @@ async def chat_completion(
             'client_ip': request.client.host if request.client else '',
             'internal': getattr(request.state, 'internal', False) is True,
             'human': getattr(request.state, 'internal', False) is not True and is_human_session(request),
-            'subagent': request.state.subagent,
+            # The page stays quiet about sub-agents. It does tell someone that their thread is finished.
+            'subagent': request.state.subagent and not wilo_thread,
             'chat_id': chat_id,
             'user_message': user_message,
             'user_message_id': user_message.get('id') if user_message else None,

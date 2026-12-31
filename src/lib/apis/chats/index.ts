@@ -437,6 +437,22 @@ export const excludeWiloCase = (token: string, id: string, why: string | null) =
 		AbortSignal.timeout(10000)
 	);
 
+export type WiloThread = {
+	title: string;
+	status: 'running' | 'waiting' | 'done' | 'stopped' | 'failed';
+	result: string; // How the answer starts. Empty until it is done.
+};
+
+/** The job that Wilo handed to a thread after this message. */
+export const getWiloThread = (token: string, id: string, after: string) =>
+	wiloRequest<WiloThread>(
+		token,
+		`threads/${id}?after=${encodeURIComponent(after)}`,
+		'GET',
+		undefined,
+		AbortSignal.timeout(10000)
+	);
+
 export const createWiloChat = async (token: string): Promise<{ id: string }> => {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/wilo`, {
 		method: 'POST',

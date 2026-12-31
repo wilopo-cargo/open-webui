@@ -142,7 +142,7 @@
 	import { getChatView } from '$lib/apis/chats/view';
 
 	const i18n = getContext<any>('i18n');
-	const { isWilo } = getChatContext();
+	const { isWilo, wiloTitle } = getChatContext();
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	export let chatHistory: any = { messages: {}, currentId: null };
@@ -217,7 +217,7 @@
 		if (name && name !== mainTabFolder.name) await onRenameFolder?.(mainTabFolder.id, name);
 	};
 	$: if (!mainTabFolder) isRenamingFolder = false;
-	$: mainTabTitle = mainTabFolder?.name ?? mainTabTeam?.name ?? ($isWilo ? 'Wilo' : title);
+	$: mainTabTitle = mainTabFolder?.name ?? mainTabTeam?.name ?? ($wiloTitle || title);
 	// A folder's section or a team's tab past Overview follows the name, like a breadcrumb.
 	$: mainTabSection = mainTabFolder?.section ?? mainTabTeam?.section ?? null;
 	$: mainTabLabel = mainTabSection ? `${mainTabTitle} › ${mainTabSection}` : mainTabTitle;
@@ -432,10 +432,12 @@
 			const mainGroup = panels.groups.find((group) => group.tabIds.includes(mainChatTabId));
 			const activeIds = [panels.activeId, mainGroup?.activeId];
 			// Opening a chat shows that chat, not the page it was left on; a chat tab in front stays there.
+			// Wilo opens on its own chat, where the news is, and not on a thread.
 			// A folder opens as it was left; opening it again from inside shows the folder itself.
 			if (isFolderSessionId(id)) {
 				if (id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
 			} else if (
+				$isWilo ||
 				panels.tabs.some(
 					(tab) => activeIds.includes(tab.id) && tab.id !== mainChatTabId && tab.kind === 'page'
 				)
