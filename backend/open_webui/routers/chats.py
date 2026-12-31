@@ -47,6 +47,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
+from open_webui.routers import wilo_threads
 from open_webui.runs import (
     get_response_streams_by_chat_id,
     has_active_runs,
@@ -978,6 +979,9 @@ async def get_user_chat_list_by_user_id(
         user_id, include_archived=True, filter=filter, skip=skip, limit=limit, db=db, viewer_id=user.id
     )
     return await add_active_state_to_chat_list(request, chats, db=db)
+
+
+router.include_router(wilo_threads.router)
 
 
 @router.post('/wilo')
