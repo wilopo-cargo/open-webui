@@ -27,6 +27,7 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.wilo import WIB, idle_wilo_leaf, literal_text, reload_wilo_chat
+from open_webui.utils.wilo_knowledge import is_policy_answer
 
 log = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ async def recent_threads(redis, user_id: str) -> list[dict]:
         rows = (await db.execute(
             select(
                 Chat.id, Chat.title, Chat.updated_at, ChatMessage.role, ChatMessage.done,
-                ChatMessage.error, ChatMessage.content, ChatMessage.output,
+                ChatMessage.error, ChatMessage.content, ChatMessage.output, ChatMessage.sources,
             )
             .outerjoin(ChatMessage, (ChatMessage.chat_id == Chat.id) & (
                 ChatMessage.id == Chat.id + '-' + Chat.current_message_id
@@ -303,6 +304,9 @@ async def _job_state(redis, thread_id: str, title: str, updated_at: int, reply) 
     if reply and reply.get('done') is not False:
         result = '' if reply.get('error') else _answer(reply)
         status = 'failed' if reply.get('error') else 'done' if result else 'stopped'
+        if result and is_policy_answer(reply):
+            # Keep reviewed policy text with the thread's citations, not as an uncited new parent answer.
+            result = ''
     elif reply and has_pending_tool_approval(reply.get('output')):
         status = 'waiting'
     elif await has_active_runs(redis, thread_id) or time() - updated_at < _STARTING_SECONDS:

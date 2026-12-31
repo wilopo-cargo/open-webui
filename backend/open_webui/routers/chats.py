@@ -47,7 +47,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
-from open_webui.routers import wilo_threads
+from open_webui.routers import wilo_knowledge, wilo_threads
 from open_webui.runs import (
     get_response_streams_by_chat_id,
     has_active_runs,
@@ -982,6 +982,7 @@ async def get_user_chat_list_by_user_id(
     return await add_active_state_to_chat_list(request, chats, db=db)
 
 
+router.include_router(wilo_knowledge.router)
 router.include_router(wilo_threads.router)
 
 
@@ -1017,6 +1018,7 @@ async def _wilo_status(request, user, model, state, queue_first):
         'capabilities': {
             'activity': True,
             'reminders': True,
+            'knowledge': True,
             'requests': requests and 'erp' in connections,
             'threads': await threads_on(user.id),
             'blockers': company and bool(settings.get(BLOCKERS_KEY)),
