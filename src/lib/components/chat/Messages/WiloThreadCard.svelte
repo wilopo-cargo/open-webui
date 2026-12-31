@@ -4,9 +4,8 @@
 	import { socket } from '$lib/stores';
 	import type { AppLayoutContext } from '$lib/types';
 	import Spinner from '$lib/components/common/Spinner.svelte';
-	import Markdown from './Markdown.svelte';
 
-	/** One job that Wilo handed to a thread. The card follows the first reply after this message. */
+	/** One job that Wilo handed to a thread. Wilo posts the result itself, so the card only shows how it goes. */
 	export let threadId: string;
 	export let after: string;
 	export let title: string;
@@ -85,14 +84,4 @@
 			>
 		{/if}
 	</div>
-	{#if thread?.result && !gone}
-		<div class="markdown-prose-xs mt-1 max-w-none break-words text-base-600 dark:text-base-300">
-			<Markdown
-				id={`wilo-thread-${threadId}-${after}`}
-				content={thread.result}
-				allowHtml={false}
-				allowEmbeds={false}
-			/>
-		</div>
-	{/if}
 </div>

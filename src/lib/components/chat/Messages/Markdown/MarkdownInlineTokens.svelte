@@ -6,10 +6,12 @@
 	import type { AppLayoutContext } from '$lib/types';
 	import { getContext } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { getChatContext } from '$lib/components/chat/context';
 	import { pageTabKey } from '$lib/components/chat/Tabs/tabs';
 
 	const i18n = getContext('i18n');
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
+	const { isWilo } = getChatContext();
 	const machineDocument = getContext<
 		| {
 				localPath: (ref: string) => string | null;
@@ -98,7 +100,8 @@
 			// Check if same origin and an in-app route
 			if (url.origin === window.location.origin && (folderId || pageTabKey(url))) {
 				e.preventDefault();
-				if (!folderId && appLayout?.openPageTab && !url.pathname.startsWith('/c/'))
+				// Wilo's own chat stays open next to a thread that it links to.
+				if (!folderId && appLayout?.openPageTab && ($isWilo || !url.pathname.startsWith('/c/')))
 					appLayout.openPageTab({ href: url.pathname + url.search + url.hash, label: '' });
 				else goto(url.pathname + url.search + url.hash);
 			}

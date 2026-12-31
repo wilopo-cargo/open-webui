@@ -1053,7 +1053,7 @@ async def get_wilo_thread(
     state = await thread_state(request.app.state.redis, user.id, thread_id, after)
     if not state:
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
-    return state
+    return {key: state[key] for key in ('title', 'status')}
 
 
 class WiloAddItem(BaseModel, extra='forbid', str_strip_whitespace=True):

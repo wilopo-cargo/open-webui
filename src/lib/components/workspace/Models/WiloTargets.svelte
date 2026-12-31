@@ -227,7 +227,7 @@
 		</label>
 		<p id={`${formId}-wilo-threads-description`} class="text-xs text-base-600 dark:text-base-400">
 			{$i18n.t(
-				"When someone asks for a longer job, such as a recap, Wilo works on it in a thread and shows a card with the result in its own chat. A thread is private like Wilo's chat and can only look things up. Later questions about the job continue the same thread until the person archives it. At most three run at once for each person. With Test, only the testers you choose get threads."
+				"When someone asks for a longer job, such as a recap, Wilo works on it in a thread and comes back to its own chat with the result. A thread is private like Wilo's chat and can only look things up. Later questions about the job continue the same thread until the person archives it. At most three run at once for each person. With Test, only the testers you choose get threads."
 			)}
 		</p>
 		<SettingsSelect

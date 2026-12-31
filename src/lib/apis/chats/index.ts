@@ -440,7 +440,6 @@ export const excludeWiloCase = (token: string, id: string, why: string | null) =
 export type WiloThread = {
 	title: string;
 	status: 'running' | 'waiting' | 'done' | 'stopped' | 'failed';
-	result: string; // How the answer starts. Empty until it is done.
 };
 
 /** The job that Wilo handed to a thread after this message. */
