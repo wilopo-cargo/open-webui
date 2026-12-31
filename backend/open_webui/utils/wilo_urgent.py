@@ -120,7 +120,10 @@ async def notify(user_id: str, message_id: str, told: set) -> None:
 
     await reload_wilo_chat(user_id, _wilo_chat_id(user_id), message_id)
     await emit_changes(told)
-    await asyncio.gather(push(user_id), send_native_push(user_id, f'wilo.urgent:{message_id}'))
+    await asyncio.gather(
+        push(user_id),
+        send_native_push(user_id, f'wilo.urgent:{message_id}', target={'kind': 'message', 'id': message_id}),
+    )
 
 
 async def _post(request, user_id: str) -> None:

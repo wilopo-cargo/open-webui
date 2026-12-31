@@ -458,6 +458,8 @@ async def _check_made():
         assert notify.await_count == 1 and notify.await_args.args[0] == 'alice'
         assert notify.await_args.kwargs['route'] == 'activity' and 'marking' not in str(notify.await_args)
         shown = await w.activity()
+        completed = next(item['id'] for item in shown['made'] if item['title'] == 'Ubah marking 102/WC-CONTOH')
+        assert notify.await_args.kwargs['target'] == {'kind': 'request', 'id': completed, 'ids': [completed]}
         assert shown['done_this_week'] == 1 and shown['made'][-1]['done_at'] and shown['open'] == []
         for number, owner in ((1, '101'), (4, '102')):
             w.erp.reopen(number, w.clock.now)

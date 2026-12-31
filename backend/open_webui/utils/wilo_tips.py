@@ -1,5 +1,6 @@
 """Tips: what a colleague would want to know. A private draft until its author taps Bagikan, then for their division."""
 
+import asyncio
 import logging
 import math
 import re
@@ -23,6 +24,7 @@ from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_blockers import (
     REASONS, BlockerChanged, BlockerError, Reason, _listed, shareable,
 )
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_targets import DAY, Company, confirm_card, load_company, names_of, tapped
 
 log = logging.getLogger(__name__)
@@ -327,18 +329,24 @@ async def change_tip(
             raise BlockerChanged('Tips ini baru saja berubah. Baca lagi dulu.')
         if change == 'wrong':
             reader = (await names_of(db, [user_id])).get(user_id, 'Seorang karyawan')
+            event_key = f'wilo.tip:{row.id}:{uuid4()}'
             told = await insert_notifications(
                 recipients={
                     id: 'system.announcement'
                     for id in {row.author_id, *shelf.company.supervisors(row.author_id)} - {user_id}
                     if shelf.reads(id, row.team_id)
                 },
-                event_key=f'wilo.tip:{row.id}:{uuid4()}',
+                event_key=event_key,
                 data={'message': f'{reader} menandai sebuah tips salah. Wilo tidak memakainya sampai diperbaiki di Aktivitas.'},
                 db=db,
             )
         await db.commit()
     await emit_changes(told)
+    if change == 'wrong':
+        await asyncio.gather(*(
+            send_native_push(reader_id, event_key, route='knowledge', target={'kind': 'tip', 'id': tip_id})
+            for reader_id in told
+        ))
     return True
 
 

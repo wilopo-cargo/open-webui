@@ -1994,6 +1994,11 @@ async def get_event_call(request_info):
             and 'session_id' not in (event_data.get('data') or {})
             and (is_saved_chat_id(request_info['chat_id']) or is_temporary_chat_id(request_info['chat_id']))
         )
+        alert = None
+        if can_resume and is_saved_chat_id(chat_id) and not request_info.get('internal'):
+            from open_webui.utils.wilo_push import notify_live_decision
+
+            alert = asyncio.create_task(notify_live_decision(request_info['user_id'], chat_id, message_id, interaction_id))
         try:
             async with asyncio.timeout(timeout):
                 while True:
@@ -2048,6 +2053,9 @@ async def get_event_call(request_info):
             log.warning(f'Event caller timed out for session {session_id}')
             return {'error': 'Event call timed out. The browser tab may be inactive or closed.'}
         finally:
+            if alert:
+                alert.cancel()
+                await asyncio.gather(alert, return_exceptions=True)
             if interaction_id:
                 await sio.emit(
                     'events',

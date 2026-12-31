@@ -196,7 +196,7 @@ from open_webui.utils.machines import (
     save_tool_result_to_machine,
     upload_files_to_machine,
 )
-from open_webui.utils.tool_approval import complete_tool_call, pending_tool_calls
+from open_webui.utils.tool_approval import complete_tool_call, notify_pending_approval, pending_tool_calls
 from open_webui.utils.tool_permissions import (
     ToolApprovalRequired,
     get_tool_permissions_auto_config,
@@ -3655,6 +3655,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if pending_assistant_message is not None:
         await add_company_knowledge()
         if await resume_tool_calls(request, form_data, user, model, metadata, pending_assistant_message):
+            if model['id'] == WILO_MODEL_ID:
+                saved = await Chats.get_message_by_id_and_message_id(metadata['chat_id'], metadata['message_id'])
+                if saved and not saved.get('done'):
+                    await notify_pending_approval(user.id, metadata['chat_id'], metadata['message_id'], saved.get('output') or [])
             return form_data, metadata, events, True
         assistant_message = dict(pending_assistant_message)
         if assistant_message.get('model') != model['id'] and isinstance(assistant_message.get('output'), list):
@@ -4241,6 +4245,8 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
     event_emitter = await get_event_emitter(metadata, update_db=False)
     if event_emitter:
         await event_emitter({'type': 'chat:active', 'data': {'active': True}})
+    if has_pending_approval:
+        await notify_pending_approval(metadata.get('user_id'), chat_id, message_id, output)
 
 
 def get_response_data(response):

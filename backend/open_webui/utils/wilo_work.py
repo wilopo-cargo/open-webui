@@ -409,9 +409,12 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
                 source == 'v3_made' and item.status == 'open'
                 and task.status == 'resolved' and done_at >= now - LOOKBACK_SECONDS
             ):
-                finished.append(f'{item.id}:{done_at}')
+                finished.append((item.id, done_at))
             item.title = ' '.join(task.name.split()) or 'Permintaan tanpa judul'
-            item.data = {'person': ' '.join(person.split()), 'kind': task.kind}
+            item.data = {
+                'person': ' '.join(person.split()), 'kind': task.kind,
+                'resolved_at': int(task.resolved_at.timestamp()) if task.resolved_at else None,
+            }
             if item.started_at != int(since.timestamp()):
                 item.excluded_by = item.excluded_why = None  # Given to them again, with a new deadline.
             item.started_at = int(since.timestamp())
@@ -435,7 +438,11 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         async with get_async_db() as db:
             active = await db.scalar(select(Chat.id).where(Chat.id == _wilo_chat_id(user_id), Chat.wilo_next_brief_at > 0))
         if active:
-            await send_native_push(user_id, 'wilo.finished:' + ','.join(sorted(finished)), route='activity')
+            key = ','.join(f'{item_id}:{at}' for item_id, at in sorted(finished))
+            await send_native_push(
+                user_id, f'wilo.finished:{key}', route='activity',
+                target={'kind': 'request', 'id': finished[0][0], 'ids': [item_id for item_id, _ in finished]},
+            )
 
 
 def _row(item: WiloItem, case=None) -> dict:

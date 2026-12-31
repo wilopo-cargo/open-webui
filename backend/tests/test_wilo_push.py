@@ -34,12 +34,13 @@ def _schema(connection):
         WiloPushDevice.__table__, WiloPushEvent.__table__,
     )]
     Base.metadata.create_all(connection, tables=tables)
-    path = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions/e4a9d3c12f86_add_wilo_push.py'
-    spec = importlib.util.spec_from_file_location('push_migration', path)
-    revision = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(revision)
-    with Operations.context(MigrationContext.configure(connection)):
-        revision.upgrade()
+    versions = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions'
+    for migration in ('e4a9d3c12f86_add_wilo_push', 'b1e4f79901cc_add_wilo_push_destination'):
+        spec = importlib.util.spec_from_file_location(migration, versions / f'{migration}.py')
+        revision = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(revision)
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.upgrade()
 
 
 async def _check():
@@ -179,7 +180,7 @@ async def _check():
             await delivery.send_native_push('alice', f'wilo.urgent:{message_id}')
             assert web == [endpoint]
             assert sorted(message['token'] for message in events) == sorted([FIRST, SECOND])
-            assert all(message['data']['route'] == 'chat' and set(message['data']) == {'route', 'binding_token'}
+            assert all(message['data']['route'] == 'chat' and set(message['data']) == {'route', 'binding_token', 'occurrence'}
                        for message in events)
             assert all(message['notification'] and message['android']['notification']['visibility'] == 'PRIVATE'
                        for message in events)
@@ -187,6 +188,42 @@ async def _check():
                 assert private not in json.dumps(events)
             async with get_async_db() as db:
                 assert list(await db.scalars(select(WiloDevice.endpoint))) == [endpoint]
+
+            async def open_event(credential, binding, event):
+                return await req('POST', credential, f'{PUSH}/open', json={'binding_token': binding, 'occurrence': event})
+
+            occurrence = events[0]['data']['occurrence']
+            assert (await open_event(alice, first_binding, occurrence)).json() == {'kind': 'message', 'id': message_id}
+            assert (await open_event(bob, (await req('GET', bob)).json()['binding_token'], occurrence)).status_code == 404
+            assert (await open_event(other_alice, first_binding, occurrence)).status_code == 404
+            assert (await open_event(alice, first_binding, '0' * 32)).status_code == 404
+
+            from open_webui.utils.tool_approval import notify_pending_approval
+
+            call = {'type': 'function_call', 'status': 'pending', 'call_id': 'first', 'arguments': private_text}
+            queued = {**call, 'status': 'queued', 'call_id': 'next'}
+            count = len(events)
+            await notify_pending_approval('alice', 'unrelated', 'reply', [call])
+            await notify_pending_approval('alice', _wilo_chat_id('alice'), 'reply', [queued])
+            assert len(events) == count
+            for _ in range(2):
+                await notify_pending_approval('alice', _wilo_chat_id('alice'), 'reply', [call, queued])
+            assert len(events) == count + 2 and private_text not in json.dumps(events)
+            tapped = await open_event(alice, first_binding, events[-1]['data']['occurrence'])
+            assert tapped.json() == {'kind': 'approval', 'id': 'reply', 'call_id': 'first'}
+            await notify_pending_approval('alice', _wilo_chat_id('alice'), 'reply', [
+                call, {'type': 'function_call_output', 'call_id': 'first'}, {**queued, 'status': 'pending'},
+            ])
+            assert len(events) == count + 4
+            assert (await open_event(alice, first_binding, events[-1]['data']['occurrence'])).json()['call_id'] == 'next'
+
+            # Socket-only consent cards remain bound to the active session. The alert only locates the message.
+            with patch.object(delivery.asyncio, 'sleep', new_callable=AsyncMock):
+                await delivery.notify_live_decision('alice', _wilo_chat_id('alice'), 'card', 'prompt')
+            assert (await open_event(alice, first_binding, events[-1]['data']['occurrence'])).json() == {
+                'kind': 'message', 'id': 'card',
+            }
+            assert 'prompt' not in json.dumps(events) and 'card' not in json.dumps(events)
 
             # A failed request for one token cannot invalidate a newer token from the same session.
             async def rotate_during_send():
@@ -208,6 +245,7 @@ async def _check():
             await delivery.send_native_push('alice', 'terminal', 'decisions')
             assert (await req('GET', other_alice)).json()['needs_token']
             assert {message['data']['route'] for message in events[-2:]} == {'decisions'}
+            assert (await open_event(alice, first_binding, occurrence)).status_code == 404
 
             # Removing a session in Open WebUI removes its token too, including with SQLite foreign_keys off.
             revoke = await req('DELETE', other_alice, f'{SESSIONS}/{native["alice"].id}')
