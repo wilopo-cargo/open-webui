@@ -1108,7 +1108,7 @@ async def get_wilo_thread(
     thread_id: str, request: Request, response: Response, after: str = '', user=Depends(get_verified_user)
 ):
     """What a card in Wilo's chat shows about the job after this message."""
-    response.headers['Cache-Control'] = 'no-store'
+    await _wilo_access(request, response, user)
     state = await thread_state(request.app.state.redis, user.id, thread_id, after)
     if not state:
         raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)

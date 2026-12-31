@@ -168,6 +168,11 @@ async def scheduler_worker_loop(app) -> None:
                 from open_webui.utils.wilo_reminders import deliver_reminders
 
                 asyncio.create_task(deliver_reminders(app))
+
+                from open_webui.utils.wilo_threads import recover_thread_deliveries
+
+                asyncio.create_task(recover_thread_deliveries(app))
+
                 from open_webui.utils.wilo_waiting import read_due_chats
 
                 asyncio.create_task(read_due_chats(app))
