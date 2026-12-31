@@ -13,13 +13,13 @@ def test_wilo_thread_list():
 
 
 async def check():
-    from test_wilo_threads import ANSWER, JOB, REPORT, TITLE, Office
+    from test_wilo_threads import ANSWER, JOB, REPORT, TITLE, Office, call
 
     from open_webui.internal.db import async_engine
     from open_webui.models.chats import Chat
 
     async with Office() as office:
-        async def check_list():
+        async with asyncio.timeout(45):
             async def listing(user='alice'):
                 response = await office.request('GET', '/chats/wilo/threads', user)
                 assert response.status_code == 200, response.text
@@ -40,11 +40,13 @@ async def check():
             release = asyncio.Event()
             job = await office.hand_over(release, REPORT, task=JOB, title=TITLE)
             thread = job['thread_id']
+            result_url = f'/chats/wilo/threads/{thread}/result'
             try:
                 [running] = await listing()
                 assert running['id'] == thread and running['status'] == 'running' and running['result'] == ''
                 for user in ('admin', 'bob'):
                     assert await listing(user) == []
+                    assert (await office.request('GET', result_url, user)).status_code == 404
                     assert (await office.request('GET', f'/chats/{thread}', user)).status_code == 404
             finally:
                 release.set()
@@ -57,6 +59,7 @@ async def check():
             reply = await office.write('Yang mana?', chat=thread)
             assert (await listing())[0]['result'] == 'INV-2.'
             assert (await office.card(job))['status'] == 'done'
+            assert (await office.request('GET', result_url)).json()['result'] == ANSWER
             update = office.chats.upsert_message_to_chat_by_id_and_message_id
             await update(thread, reply['id'], {'done': False, 'output': [
                 {'type': 'function_call', 'call_id': 'ask', 'status': 'requires_approval'},
@@ -71,8 +74,45 @@ async def check():
             assert failed['status'] == 'failed' and not failed['result'] and 'secret' not in str(failed)
             await office.request('POST', f'/chats/{thread}/archive')
             assert await listing() == []
+            assert (await office.request('GET', result_url)).status_code == 404
 
-        await check_list()
+            # A mobile client can close and resume a decision by stored IDs.
+            parent = office.wilo['alice']
+            office.says[parent] = [call('erp_task_close'), 'Tidak jadi ditutup.']
+            pending = asyncio.create_task(office.write('Tutup task 81'))
+
+            async def approval():
+                from open_webui.utils.session_records import has_pending_tool_approval
+
+                data = (await office.request('GET', f'/chats/{parent}')).json()
+                history = data['chat']['history']
+                message = history['messages'][history['currentId']]
+                if not data['run_ids'] and has_pending_tool_approval(message.get('output')):
+                    return message
+
+            message = await office.until(approval, bool)
+            decision = next(item for item in message['output'] if item.get('name') == 'erp_task_close')
+            resolve = f'/chats/{parent}/messages/{message["id"]}/resolve'
+            body = {'call_id': decision['call_id'], 'action': 'reject'}
+            assert (await office.request('POST', resolve, 'admin', json=body)).status_code == 404
+            assert (await office.request('POST', resolve, json=body)).status_code == 200
+            finished = await pending
+            assert finished['id'] == message['id'] and 'Tidak jadi ditutup.' in str(finished['output'])
+            assert 'task_close' not in office.erp.calls
+
+            # A marker without the private parent relationship is not a Wilo thread.
+            async with office.db() as db:
+                for index in range(18):
+                    db.add(Chat(
+                        id=f'chat-{index}', user_id='alice', title=f'Job {index}', chat={},
+                        created_at=index, updated_at=index, archived=False,
+                        meta={
+                            'wilo_thread': True, 'wilo_private': index != 16,
+                            'parent_chat_id': office.wilo['bob' if index == 17 else 'alice'],
+                        },
+                    ))
+                await db.commit()
+            assert [row['id'] for row in await listing()] == [f'chat-{i}' for i in range(15, 0, -1)]
     await async_engine.dispose()
 
 

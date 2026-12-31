@@ -527,7 +527,7 @@ def _evidence_key(thread_key, snippet):
     return _digest([thread_key, _text_key(snippet)])
 
 
-def _add_suggestions(activity, suggestions, mail, mail_keys):
+def _add_suggestions(activity, suggestions, mail, mail_keys, now):
     if not suggestions or not mail:
         return
     items = activity.setdefault('items', [])
@@ -557,7 +557,9 @@ def _add_suggestions(activity, suggestions, mail, mail_keys):
         evidence_key = _evidence_key(mail_keys[index - 1], snippet)
         if text_key in known_text or evidence_key in known_evidence:
             continue
-        items.append({'id': str(uuid4()), 'text': text, 'done': False, 'evidence_key': evidence_key})
+        items.append({
+            'id': str(uuid4()), 'text': text, 'done': False, 'evidence_key': evidence_key, 'created_at': int(now.timestamp()),
+        })
         known_text.add(text_key)
         known_evidence.add(evidence_key)
         remaining -= 1
@@ -726,7 +728,7 @@ async def summarize(
     if 'gmail' in updates:
         activity.pop('checked', None)  # What wilo_alerts read since the last brief. This one read it too.
     activity['result'] = 'partial' if partial else 'posted'
-    _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys)
+    _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys, now)
     if failed:
         text += f'\n\nAku belum bisa cek {" dan ".join(_SOURCE_NAMES[name] for name in failed)}.'
     if truncated:

@@ -79,14 +79,25 @@ def only_reads(tools: dict[str, dict]) -> dict[str, dict]:
     return {name: tool for name, tool in tools.items() if reads(tool)}
 
 
-async def _threads(user_id: str) -> list:
+async def _threads(user_id: str, limit: int | None = None) -> list:
     """This person's threads that are not archived, the last used first. Finished ones can be continued too."""
     async with get_async_db() as db:
         return list(await db.execute(
             select(Chat.id, Chat.title, Chat.updated_at, Chat.current_message_id)
-            .where(Chat.user_id == user_id, Chat.meta['wilo_thread'].as_boolean().is_(True), Chat.archived.is_not(True))
+            .where(*_private_thread_scope(user_id))
             .order_by(Chat.updated_at.desc(), Chat.id)
+            .limit(limit)
         ))
+
+
+def _private_thread_scope(user_id: str):
+    return (
+        Chat.user_id == user_id,
+        Chat.meta['wilo_thread'].as_boolean().is_(True),
+        Chat.meta['wilo_private'].as_boolean().is_(True),
+        Chat.meta['parent_chat_id'].as_string() == _wilo_chat_id(user_id),
+        Chat.archived.is_not(True),
+    )
 
 
 async def recent_threads(redis, user_id: str) -> list[dict]:
@@ -100,13 +111,7 @@ async def recent_threads(redis, user_id: str) -> list[dict]:
             .outerjoin(ChatMessage, (ChatMessage.chat_id == Chat.id) & (
                 ChatMessage.id == Chat.id + '-' + Chat.current_message_id
             ))
-            .where(
-                Chat.user_id == user_id,
-                Chat.meta['wilo_thread'].as_boolean().is_(True),
-                Chat.meta['wilo_private'].as_boolean().is_(True),
-                Chat.meta['parent_chat_id'].as_string() == _wilo_chat_id(user_id),
-                Chat.archived.is_not(True),
-            )
+            .where(*_private_thread_scope(user_id))
             .order_by(Chat.updated_at.desc(), Chat.id)
             .limit(_LISTED)
         )).mappings().all()
@@ -122,7 +127,7 @@ async def recent_threads(redis, user_id: str) -> list[dict]:
 
 async def thread_list(redis, user_id: str) -> str | None:
     """The threads that Wilo's own chat can continue. None when there are none."""
-    threads = (await _threads(user_id))[:_LISTED]
+    threads = await _threads(user_id, _LISTED)
     if not threads:
         return None
     waiting = await ChatMessages.get_in_progress_chats([thread.id for thread in threads])
@@ -274,7 +279,7 @@ async def thread_state(redis, user_id: str, thread_id: str, after: str) -> dict 
     async with get_async_db() as db:
         thread = (await db.execute(
             select(Chat.id, Chat.user_id, Chat.title, Chat.meta, Chat.updated_at, Chat.current_message_id)
-            .where(Chat.id == thread_id)
+            .where(Chat.id == thread_id, *_private_thread_scope(user_id))
         )).one_or_none()
         if not is_wilo_thread(thread, user_id):
             return None
@@ -310,9 +315,10 @@ async def _job_state(redis, thread_id: str, title: str, updated_at: int, reply) 
 def _answer(reply: dict) -> str:
     """What a reply says after its last lookup. Empty when it was stopped before the end."""
     if not (output := reply.get('output')):
-        return reply.get('content') or ''
+        content = reply.get('content') or ''
+        return content if isinstance(content, str) else get_output_text([{'type': 'message', 'content': content}])
     calls = [index for index, item in enumerate(output) if item.get('type') in ('function_call', 'function_call_output')]
-    last = output[calls[-1] + 1 if calls else 0:]
+    last = [item for item in output[calls[-1] + 1 if calls else 0:] if not item.get('hidden')]
     return '' if any(item.get('status') == 'incomplete' for item in last) else get_output_text(last)
 
 
