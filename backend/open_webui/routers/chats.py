@@ -8,13 +8,6 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from open_webui.utils.machines import (
-    get_folder_directory,
-    machine_id_of,
-    normalize_machine_id,
-    require_chat_folder_machine,
-    template_connection,
-)
 from open_webui.config import (
     CONTEXT_COMPACTION_RETENTION_PERCENTAGE,
     CONTEXT_COMPACTION_TOKEN_THRESHOLD,
@@ -31,12 +24,12 @@ from open_webui.models.chat_views import ChatViewStateForm, ChatViewStates, read
 from open_webui.models.chats import (
     AggregateChatStats,
     Chat,
+    ChatAccessResponse,
     ChatBody,
     ChatDetailResponse,
     ChatForm,
     ChatHistoryStats,
     ChatImportForm,
-    ChatAccessResponse,
     ChatResponse,
     Chats,
     ChatsImportForm,
@@ -54,13 +47,13 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
-from open_webui.socket.main import get_event_emitter
 from open_webui.runs import (
     get_response_streams_by_chat_id,
     has_active_runs,
     list_run_ids_by_item_id,
     stop_item_runs,
 )
+from open_webui.socket.main import get_event_emitter
 from open_webui.utils.access_control import has_permission, validate_access_grants
 from open_webui.utils.access_control.files import get_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_move_access, has_folder_write_access
@@ -68,28 +61,60 @@ from open_webui.utils.auth import bearer_security, get_admin_user, get_current_u
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.machines import (
+    get_folder_directory,
+    machine_id_of,
+    normalize_machine_id,
+    require_chat_folder_machine,
+    template_connection,
+)
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.models import get_all_models, get_available_wilo_model
-from open_webui.utils.subscriptions import assert_model_access as assert_subscription_model_access, get_model_overlay
+from open_webui.utils.subscriptions import assert_model_access as assert_subscription_model_access
+from open_webui.utils.subscriptions import get_model_overlay
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
 from open_webui.utils.tool_search import DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT, validate_decisions_config
 from open_webui.utils.wilo import (
-    NS, WILO_AUTH_URLS, brief_state, idle_wilo_leaf, interactive_connections, next_wilo_brief_ns,
-    reload_wilo_chat, wilo_actions, wilo_intro, wilo_link,
+    NS,
+    WILO_AUTH_URLS,
+    brief_state,
+    idle_wilo_leaf,
+    interactive_connections,
+    next_wilo_brief_ns,
+    reload_wilo_chat,
+    wilo_actions,
+    wilo_intro,
+    wilo_link,
 )
+from open_webui.utils.wilo_actions import RULES_KEY, RuleTool, actions_view, rules_view, set_rule
+from open_webui.utils.wilo_ask import QUESTIONS_KEY, questions_view, take_back
+from open_webui.utils.wilo_ask import answer as answer_question
 from open_webui.utils.wilo_blockers import (
-    Answer, BlockerChanged, BlockerError, Reason, answer_blocker, blockers_view, share_blocker, shareable,
+    BLOCKERS_KEY,
+    Answer,
+    BlockerChanged,
+    BlockerError,
+    Reason,
+    answer_blocker,
+    blockers_view,
+    share_blocker,
+    shareable,
 )
-from open_webui.utils.wilo_targets import exclude_case, teams_view
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_sources import Verdict, judge_item
-from open_webui.utils.wilo_actions import RuleTool, actions_view, rules_view, set_rule
-from open_webui.utils.wilo_ask import answer as answer_question, questions_view, take_back
-from open_webui.utils.wilo_urgent import ALERTS_KEY, push_view, set_device
+from open_webui.utils.wilo_targets import exclude_case, teams_view
+from open_webui.utils.wilo_threads import THREADS_KEY, thread_state, threads_on
 from open_webui.utils.wilo_tips import (
-    Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
+    TIPS_KEY,
+    Change,
+    change_tip,
+    drop_draft,
+    known_tips,
+    set_tip_reader,
+    share_tip,
+    tips_view,
 )
-from open_webui.utils.wilo_threads import thread_state
+from open_webui.utils.wilo_urgent import ALERTS_KEY, push_view, set_device
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
@@ -974,6 +999,20 @@ def _wilo_error(code, detail):
     return HTTPException(code, detail=detail, headers={'Cache-Control': 'no-store'})
 
 
+async def _wilo_capabilities(user_id: str) -> dict[str, bool]:
+    settings = await Config.get_many(BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY, THREADS_KEY)
+    return {
+        'activity': True,
+        'requests': True,
+        'threads': await threads_on(user_id),
+        'blockers': bool(settings.get(BLOCKERS_KEY)),
+        'tips': bool(settings.get(TIPS_KEY)),
+        'questions': bool(settings.get(QUESTIONS_KEY)),
+        'rules': bool(settings.get(RULES_KEY)),
+        'alerts': bool(settings.get(ALERTS_KEY)),
+    }
+
+
 async def _wilo_access(request, response, user):
     response.headers['Cache-Control'] = 'no-store'
     chat_id = _wilo_chat_id(user.id)
@@ -1013,7 +1052,11 @@ async def start_wilo(request: Request, response: Response, user=Depends(get_veri
         queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
     if intro_id:
         await reload_wilo_chat(user.id, chat_id, intro_id)
-    return {'wilo_brief': state, 'actions': await wilo_actions(request, user, model, queue_first=queue_first)}
+    return {
+        'wilo_brief': state,
+        'actions': await wilo_actions(request, user, model, queue_first=queue_first),
+        'capabilities': await _wilo_capabilities(user.id),
+    }
 
 
 @router.get('/wilo/connections')
@@ -1023,7 +1066,11 @@ async def get_wilo_connections(request: Request, response: Response, user=Depend
         raise _wilo_error(409, detail='Wilo has not started')
     state = brief_state(chat.wilo_next_brief_at)
     queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
-    return {'wilo_brief': state, 'actions': await wilo_actions(request, user, model, queue_first=queue_first)}
+    return {
+        'wilo_brief': state,
+        'actions': await wilo_actions(request, user, model, queue_first=queue_first),
+        'capabilities': await _wilo_capabilities(user.id),
+    }
 
 
 @router.post('/wilo/connect/{toolkit}')
