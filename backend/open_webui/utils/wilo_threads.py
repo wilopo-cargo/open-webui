@@ -89,6 +89,37 @@ async def _threads(user_id: str) -> list:
         ))
 
 
+async def recent_threads(redis, user_id: str) -> list[dict]:
+    """Current replies, not the first job's result. Never load earlier turns or the parent chat."""
+    async with get_async_db() as db:
+        rows = (await db.execute(
+            select(
+                Chat.id, Chat.title, Chat.updated_at, ChatMessage.role, ChatMessage.done,
+                ChatMessage.error, ChatMessage.content, ChatMessage.output,
+            )
+            .outerjoin(ChatMessage, (ChatMessage.chat_id == Chat.id) & (
+                ChatMessage.id == Chat.id + '-' + Chat.current_message_id
+            ))
+            .where(
+                Chat.user_id == user_id,
+                Chat.meta['wilo_thread'].as_boolean().is_(True),
+                Chat.meta['wilo_private'].as_boolean().is_(True),
+                Chat.meta['parent_chat_id'].as_string() == _wilo_chat_id(user_id),
+                Chat.archived.is_not(True),
+            )
+            .order_by(Chat.updated_at.desc(), Chat.id)
+            .limit(_LISTED)
+        )).mappings().all()
+    return [
+        {
+            'id': row['id'], 'updated_at': row['updated_at'],
+            **await _job_state(redis, row['id'], row['title'], row['updated_at'],
+                               row if row['role'] == 'assistant' else None),
+        }
+        for row in rows
+    ]
+
+
 async def thread_list(redis, user_id: str) -> str | None:
     """The threads that Wilo's own chat can continue. None when there are none."""
     threads = (await _threads(user_id))[:_LISTED]
@@ -259,18 +290,21 @@ async def thread_state(redis, user_id: str, thread_id: str, after: str) -> dict 
     # Someone who edits an earlier message in the thread leaves this job's branch. Then the newest reply counts.
     reply_id = (replies[-1] if (at or '') == after else replies[0]) if replies else None
     reply = await Chats.get_message_by_id_and_message_id(thread_id, reply_id) if reply_id else None
+    return await _job_state(redis, thread_id, thread.title, thread.updated_at, reply)
 
+
+async def _job_state(redis, thread_id: str, title: str, updated_at: int, reply) -> dict:
     result = ''
     if reply and reply.get('done') is not False:
         result = '' if reply.get('error') else _answer(reply)
         status = 'failed' if reply.get('error') else 'done' if result else 'stopped'
     elif reply and has_pending_tool_approval(reply.get('output')):
         status = 'waiting'
-    elif await has_active_runs(redis, thread_id) or time() - thread.updated_at < _STARTING_SECONDS:
+    elif await has_active_runs(redis, thread_id) or time() - updated_at < _STARTING_SECONDS:
         status = 'running'
     else:
         status = 'stopped'
-    return {'title': thread.title, 'status': status, 'result': _short(result)}
+    return {'title': title, 'status': status, 'result': _short(result)}
 
 
 def _answer(reply: dict) -> str:
