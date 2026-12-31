@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from time import time
+from uuid import uuid4
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
@@ -17,6 +18,86 @@ _delivering = asyncio.Lock()
 
 def next_reminder(items):
     return min((item['remind_at'] for item in items if not item['done'] and item.get('remind_at')), default=None)
+
+
+class ActivityError(ValueError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _own_activity(chat, user_id):
+    if not is_owner_wilo_chat(chat, user_id):
+        raise ActivityError(404, 'Tindak lanjut tidak ditemukan.')
+    if chat.wilo_next_brief_at is None:
+        raise ActivityError(409, 'Mulai Wilo dulu untuk membuat tindak lanjut.')
+    return chat.meta.get('wilo_activity', {})
+
+
+def _check_time(remind_at, now):
+    if remind_at is not None and remind_at <= now:
+        raise ActivityError(422, 'Waktunya sudah lewat. Pilih waktu yang belum lewat.')
+
+
+def _existing_follow_up(items, text, remind_at):
+    for item in items:
+        if not item['done'] and item['text'].casefold() == text.casefold():
+            if remind_at is not None and item.get('remind_at') != remind_at:
+                raise ActivityError(409, 'Tindak lanjut ini sudah ada. Ubah pengingatnya di Aktivitas.')
+            return item
+    return None
+
+
+def _check_limit(open_count):
+    if open_count > 10:
+        raise ActivityError(409, 'Selesaikan satu tindak lanjut dulu. Maksimal 10 yang terbuka.')
+
+
+def mutate_follow_ups(chat, user_id, change, *, now):
+    """Apply a validated change under the caller's chat lock. Return the item and whether it changed."""
+    activity = dict(_own_activity(chat, user_id))
+    items = list(activity.get('items', []))
+    remind_at = change.get('remind_at')
+    _check_time(remind_at, now)
+    if 'text' in change:
+        text = change['text']
+        if item := _existing_follow_up(items, text, remind_at):
+            return item, False
+        item = {'id': str(uuid4()), 'text': text, 'done': False, 'created_at': now}
+        if remind_at is not None:
+            item['remind_at'] = remind_at
+        items.append(item)
+    else:
+        target = change.get('remove', change.get('id'))
+        index = next((i for i, item in enumerate(items) if item['id'] == target), None)
+        if index is None:
+            raise ActivityError(404, 'Tindak lanjut tidak ditemukan.')
+        item = items[index]
+        if 'remind_at' in change:
+            if item['done']:
+                raise ActivityError(409, 'Tindak lanjut ini sudah selesai.')
+            item = {**item, 'remind_at': remind_at}
+            item.pop('reminded_at', None)
+            items[index] = item
+        elif 'done' in change:
+            if item['done'] == change['done']:
+                return item, False
+            item = {**items.pop(index), 'done': change['done']}
+            if item['done']:
+                item.pop('remind_at', None)
+                item['done_at'] = now
+            else:
+                item.pop('done_at', None)
+            items.append(item)
+        else:
+            items.pop(index)
+            if 'evidence_key' in item:
+                activity['dismissed'] = [*activity.get('dismissed', [])[-99:], item['evidence_key']]
+    opened = [item for item in items if not item['done']]
+    _check_limit(len(opened))
+    activity.update(items=opened + [item for item in items if item['done']][-10:], next_reminder_at=next_reminder(opened))
+    chat.meta = {**chat.meta, 'wilo_activity': activity}
+    return item, True
 
 
 async def deliver_reminders(app):
@@ -59,8 +140,10 @@ async def _deliver(request, user_id):
             return
         items = []
         lines = []
+        reminder_id = None
         for item in activity['items']:
             if not item['done'] and item.get('remind_at') and item['remind_at'] <= now:
+                reminder_id = item['id']
                 lines.append('- ' + wilo.literal_text(' '.join(item['text'].split())))
                 item = {**item, 'remind_at': None, 'reminded_at': now}
             items.append(item)
@@ -71,4 +154,10 @@ async def _deliver(request, user_id):
         content = 'Pengingat yang kamu pasang:\n\n' + '\n'.join(lines)
         message_id = await Chats.append_wilo_message(db, chat, leaf, content, now)
     await wilo.reload_wilo_chat(user_id, chat_id, message_id)
-    await send_native_push(user_id, f'wilo.reminder:{message_id}', route='activity')
+    if len(lines) == 1:
+        target = {'kind': 'reminder', 'id': reminder_id}
+        route = 'activity'
+    else:
+        target = {'kind': 'message', 'id': message_id}
+        route = 'chat'
+    await send_native_push(user_id, f'wilo.reminder:{message_id}', route=route, target=target)

@@ -102,7 +102,7 @@ from open_webui.utils.wilo_blockers import (
     shareable,
 )
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
-from open_webui.utils.wilo_reminders import next_reminder
+from open_webui.utils.wilo_reminders import ActivityError, mutate_follow_ups
 from open_webui.utils.wilo_sources import Verdict, judge_item
 from open_webui.utils.wilo_targets import COMPANY_KEY, exclude_case, teams_view
 from open_webui.utils.wilo_threads import thread_state, threads_on
@@ -1155,7 +1155,7 @@ def _activity_view(chat):
     return {
         'items': [
             {
-                **{k: item[k] for k in ('id', 'text', 'done', 'created_at', 'remind_at', 'reminded_at') if k in item},
+                **{k: item[k] for k in ('id', 'text', 'done', 'created_at', 'done_at', 'remind_at', 'reminded_at') if k in item},
                 'source': 'gmail' if 'evidence_key' in item else 'personal',
             }
             for item in activity.get('items', [])
@@ -1441,48 +1441,10 @@ async def update_wilo_activity(
 ):
     owner_chat, _ = await _wilo_access(request, response, user)
     async with Chats._chat_transaction(owner_chat.id) as (_, chat):
-        if not is_owner_wilo_chat(chat, user.id):
-            raise _wilo_error(404, ERROR_MESSAGES.NOT_FOUND)
-        if chat.wilo_next_brief_at is None:
-            raise _wilo_error(409, 'Wilo has not started')
-        activity = dict(chat.meta.get('wilo_activity', {}))
-        items = list(activity.get('items', []))
-        if isinstance(form, WiloAddItem):
-            for item in items:
-                if not item['done'] and item['text'].casefold() == form.text.casefold():
-                    if form.remind_at is not None and item.get('remind_at') != form.remind_at:
-                        raise _wilo_error(409, 'Tindak lanjut ini sudah ada. Ubah pengingatnya di Aktivitas.')
-                    return _activity_view(chat)
-            items.append({
-                'id': str(uuid4()), 'text': form.text, 'done': False, 'created_at': time.time_ns() // NS,
-                **({'remind_at': form.remind_at} if form.remind_at is not None else {}),
-            })
-        else:
-            target = form.remove if isinstance(form, WiloRemoveItem) else form.id
-            item = next((item for item in items if item['id'] == target), None)
-            if not item:
-                raise _wilo_error(404, ERROR_MESSAGES.NOT_FOUND)
-            if isinstance(form, WiloSetReminder):
-                if item['done']:
-                    raise _wilo_error(409, 'Tindak lanjut ini sudah selesai.')
-                update = {**item, 'remind_at': form.remind_at}
-                update.pop('reminded_at', None)
-                items[items.index(item)] = update
-            else:
-                items.remove(item)
-                if isinstance(form, WiloSetDone):
-                    updated = {**item, 'done': form.done}
-                    if form.done:
-                        updated.pop('remind_at', None)
-                    items.append(updated)
-                elif 'evidence_key' in item:
-                    activity['dismissed'] = [*activity.get('dismissed', [])[-99:], item['evidence_key']]
-        opened = [item for item in items if not item['done']]
-        if len(opened) > 10:
-            raise _wilo_error(409, 'Selesaikan satu tindak lanjut dulu. Maksimal 10 yang terbuka.')
-        activity['items'] = opened + [item for item in items if item['done']][-10:]
-        activity['next_reminder_at'] = next_reminder(opened)
-        chat.meta = {**chat.meta, 'wilo_activity': activity}
+        try:
+            mutate_follow_ups(chat, user.id, form.model_dump(), now=time.time_ns() // NS)
+        except ActivityError as error:
+            raise _wilo_error(error.status, ERROR_MESSAGES.NOT_FOUND if error.status == 404 else str(error)) from None
         return _activity_view(chat)
 
 
