@@ -417,7 +417,14 @@ async def wilo_actions(request, user, model, *, queue_first: bool):
         from open_webui.utils.wilo_work import check_soon
 
         await check_soon(user.id)
-    return [{'toolkit': name, 'action': action} for name in WILO_AUTH_URLS if (action := sources.get(name, {}).get('action'))]
+    # Never send OAuth grant details to the client. An unavailable provider is not a successful connection.
+    states = {
+        name: 'unavailable' if source.get('failed') else source.get('action', 'connected')
+        for name, source in sources.items()
+    }
+    return [
+        {'toolkit': name, 'action': action} for name, action in states.items() if action in ('connect', 'reconnect')
+    ], states
 
 
 async def _queue_first_brief(owner: str, toolkits: list[str]) -> None:
