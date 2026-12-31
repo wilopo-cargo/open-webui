@@ -38,7 +38,7 @@
 	import WiloActivity from './WiloActivity.svelte';
 	import { getChatContext } from './context';
 
-	const { isWilo, wiloIntro, toggleWiloBrief } = getChatContext();
+	const { isWilo, wiloTitle, wiloIntro, toggleWiloBrief } = getChatContext();
 
 	const i18n: any = getContext('i18n');
 
@@ -233,7 +233,7 @@
 								<h1
 									class="min-w-0 truncate md:py-1 text-start text-[0.9375rem] font-normal text-base-700 dark:text-base-300"
 								>
-									{$isWilo ? 'Wilo' : title || chat?.chat?.title || $i18n.t('New Chat')}
+									{$wiloTitle || title || chat?.chat?.title || $i18n.t('New Chat')}
 								</h1>
 							{/if}
 							{#if !tabbed}{@render renderWiloBriefToggle()}{/if}

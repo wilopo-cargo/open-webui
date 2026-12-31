@@ -84,6 +84,11 @@ def is_owner_wilo_chat(chat, user_id: str) -> bool:
     )
 
 
+def is_wilo_thread(chat, user_id: str) -> bool:
+    """A longer job that Wilo works on in a chat of its own. See wilo_threads."""
+    return bool(chat and chat.user_id == user_id and (chat.meta or {}).get('wilo_thread') is True)
+
+
 def get_wilo_preset(models: dict) -> dict | None:
     model = models.get(WILO_MODEL_ID)
     if model and model.get('preset') is True:

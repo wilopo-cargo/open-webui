@@ -255,6 +255,7 @@
 		brief?: WiloBrief;
 		firstBriefLoading?: boolean;
 		introId?: string;
+		thread: boolean;
 	} | null>(null);
 	const activeWiloChat = derived([chatId, wiloChat], ([id, wilo]) =>
 		wilo?.id === id ? wilo : null
@@ -281,16 +282,18 @@
 		}
 	};
 	const setWiloChat = (detail: {
-		id: string; meta?: { wilo?: boolean; wilo_intro_id?: string };
+		id: string; meta?: { wilo?: boolean; wilo_intro_id?: string; wilo_thread?: boolean };
 		wilo_model?: Model | null; wilo_brief?: WiloBrief; wilo_first_brief_loading?: boolean;
 	} | null) => {
 		const previous = $wiloChat;
 		const brief = $config?.features?.wilo_available ? detail?.wilo_brief : undefined;
 		const started = brief === 'enabled' || brief === 'paused';
-		$wiloChat = detail?.meta?.wilo === true ? {
+		// A thread runs as Wilo too, without what belongs to Wilo's own chat.
+		$wiloChat = detail?.meta?.wilo === true || detail?.meta?.wilo_thread === true ? {
 			id: detail.id, model: detail.wilo_model ?? null, brief,
 			firstBriefLoading: brief === 'enabled' && detail.wilo_first_brief_loading === true,
-			introId: started ? detail.meta.wilo_intro_id : undefined
+			introId: started ? detail.meta.wilo_intro_id : undefined,
+			thread: detail.meta.wilo_thread === true
 		} : null;
 		if (previous?.id !== $wiloChat?.id || previous?.introId !== $wiloChat?.introId || !!previous?.model !== !!$wiloChat?.model) {
 			statusRequest = null;
@@ -352,6 +355,7 @@
 		chatId,
 		models: { ...models, subscribe: chatModels.subscribe },
 		isWilo: derived(activeWiloChat, Boolean),
+		wiloTitle: derived(activeWiloChat, (wilo) => (wilo && !wilo.thread ? 'Wilo' : '')),
 		wiloIntro: derived([activeWiloChat, wiloControls], ([wilo, controls]) =>
 			wilo?.model && wilo.introId && wilo.brief
 				? {

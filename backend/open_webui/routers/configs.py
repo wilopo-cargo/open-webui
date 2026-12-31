@@ -65,6 +65,7 @@ from open_webui.utils.wilo_actions import RULES_KEY
 from open_webui.utils.wilo_ask import QUESTIONS_KEY
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY
 from open_webui.utils.wilo_targets import COMPANY_KEY, HOLIDAYS_KEY, uncounted_people
+from open_webui.utils.wilo_threads import THREADS_KEY
 from open_webui.utils.wilo_tips import TIPS_KEY
 from open_webui.utils.wilo_urgent import ALERTS_KEY
 from open_webui.utils.wilo_sources import SOURCES, SOURCES_KEY, WAITING, Mode, sources_report, wilo_people
@@ -305,20 +306,27 @@ class WiloTargetsForm(BaseModel):
     questions: bool = False  # Whether people can ask a colleague something through Wilo.
     rules: bool = False  # Whether people can let Wilo do some actions in V3 without asking. Off stops all of them.
     alerts: bool = False  # Whether Wilo reads new email during the day and speaks up about what cannot wait.
+    threads: Mode = 'off'  # Whether longer jobs get a thread of their own. In a test, only for the testers.
+    thread_testers: list[str] = Field(default=[], max_length=50)
 
 
 class WiloTargetsResponse(WiloTargetsForm):
     uncounted: list[str]
+    people: list[dict]  # Who can test threads.
 
 
 @router.get('/wilo/targets', response_model=WiloTargetsResponse)
 async def get_wilo_targets(user=Depends(get_admin_user)):
-    config = await Config.get_many(COMPANY_KEY, HOLIDAYS_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY)
+    config = await Config.get_many(
+        COMPANY_KEY, HOLIDAYS_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY, THREADS_KEY
+    )
+    threads = config.get(THREADS_KEY) or {}
     return WiloTargetsResponse(
         team_id=config.get(COMPANY_KEY) or '', holidays=config.get(HOLIDAYS_KEY) or [],
         blockers=bool(config.get(BLOCKERS_KEY)), tips=bool(config.get(TIPS_KEY)),
         questions=bool(config.get(QUESTIONS_KEY)), rules=bool(config.get(RULES_KEY)), alerts=bool(config.get(ALERTS_KEY)),
-        uncounted=await uncounted_people(),
+        threads=threads.get('mode', 'off'), thread_testers=threads.get('testers', []),
+        uncounted=await uncounted_people(), people=await wilo_people(),
     )
 
 
@@ -332,6 +340,7 @@ async def set_wilo_targets(request: Request, form_data: WiloTargetsForm, user=De
     values = {
         COMPANY_KEY: form_data.team_id, HOLIDAYS_KEY: holidays, BLOCKERS_KEY: form_data.blockers, TIPS_KEY: form_data.tips,
         QUESTIONS_KEY: form_data.questions, RULES_KEY: form_data.rules, ALERTS_KEY: form_data.alerts,
+        THREADS_KEY: {'mode': form_data.threads, 'testers': form_data.thread_testers},
     }
     await Config.upsert(values)
     await publish_event(

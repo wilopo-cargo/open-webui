@@ -47,6 +47,7 @@ from open_webui.models.chats import (
     _wilo_chat_id,
     is_owner_wilo_chat,
     is_wilo_chat,
+    is_wilo_thread,
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
@@ -88,6 +89,7 @@ from open_webui.utils.wilo_urgent import ALERTS_KEY, push_view, set_device
 from open_webui.utils.wilo_tips import (
     Change, change_tip, drop_draft, known_tips, set_tip_reader, share_tip, tips_view,
 )
+from open_webui.utils.wilo_threads import thread_state
 from open_webui.utils.wilo_work import requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
@@ -1040,6 +1042,18 @@ async def connect_wilo(toolkit: str, request: Request, response: Response, user=
         return {'redirect_url': await wilo_link(request, user, toolkit, source, chat.id)}
     except Exception:
         raise _wilo_error(502, detail='Connection unavailable') from None
+
+
+@router.get('/wilo/threads/{thread_id}')
+async def get_wilo_thread(
+    thread_id: str, request: Request, response: Response, after: str = '', user=Depends(get_verified_user)
+):
+    """What a card in Wilo's chat shows about the job after this message."""
+    response.headers['Cache-Control'] = 'no-store'
+    state = await thread_state(request.app.state.redis, user.id, thread_id, after)
+    if not state:
+        raise _wilo_error(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return state
 
 
 class WiloAddItem(BaseModel, extra='forbid', str_strip_whitespace=True):
@@ -2108,7 +2122,9 @@ async def get_chat_by_id(
             if data['write_access']
             else []
         )
-        if is_owner_wilo_chat(chat, user.id):
+        if is_wilo_thread(chat, user.id):
+            data['wilo_model'] = await get_available_wilo_model(request, user, db=db)
+        elif is_owner_wilo_chat(chat, user.id):
             data['wilo_model'] = await get_available_wilo_model(request, user, db=db)
             state = (await db.execute(select(Chat.wilo_next_brief_at, Chat.meta).where(Chat.id == id))).one_or_none()
             data['wilo_brief'] = brief_state(state.wilo_next_brief_at if state else None)

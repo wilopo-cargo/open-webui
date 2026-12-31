@@ -51,6 +51,8 @@ export type ChatContext = {
 	chatId: typeof import('$lib/stores').chatId;
 	models: typeof import('$lib/stores').models;
 	isWilo: Readable<boolean>;
+	/** What Wilo's own chat is called. Empty in other chats, also in a thread that Wilo works on. */
+	wiloTitle: Readable<string>;
 	wiloIntro: Readable<{
 		actions: WiloAction[];
 		pending: boolean;

@@ -60,8 +60,14 @@ def forget_old_results(messages: list[dict]) -> None:
     """Take long results out of earlier answers, so Wilo looks things up again instead of repeating old numbers.
 
     The call stays, with a note as its result, because providers want every call answered. Short results stay too:
-    they say what was saved or sent, or name a record. So do hidden ones, which are the app's own notes.
+    they say what was saved or sent, or name a record. So do hidden ones, which are the app's own notes. Of the lists of
+    threads only the latest stays. When that one is outdated too, this turn gets a new list after it.
     """
+    lists = [
+        item.get('call_id')
+        for message in messages if isinstance(message.get('output'), list)
+        for item in message['output'] if item.get('hidden') and item.get('name') == 'list_threads'
+    ]
     for message in messages:
         output = message.get('output')
         if not isinstance(output, list):
@@ -78,6 +84,7 @@ def forget_old_results(messages: list[dict]) -> None:
             and sum(len(part.get('text') or '') for part in item.get('output') or []) > OLD_RESULT_CHARS
             else item
             for item in output
+            if item.get('call_id') not in lists[:-1]
         ]
 
 

@@ -59,6 +59,7 @@ export type OutputDetailToken = {
 
 export type OutputDisplayItem =
 	| { type: 'visualization'; id: string; call: OutputItem; result?: OutputItem }
+	| { type: 'wilo_thread'; id: string; threadId: string; after: string; title: string }
 	| {
 			type: 'message';
 			id: string;
@@ -519,6 +520,27 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 				call: item,
 				result: toolOutputByCallId[callId]
 			});
+			return;
+		}
+
+		const handedOver =
+			item.type === 'function_call' &&
+			item.tool_type === 'builtin' &&
+			item.tool_id === 'builtin:work_in_thread' &&
+			toolOutputByCallId[item.call_id ?? ''];
+		if (handedOver) {
+			const job = parseJSONStringValue(getToolResultText(handedOver)) as Record<string, unknown>;
+			// When nothing started, Wilo says why.
+			if (job?.started === true) {
+				flushDetails();
+				displayItems.push({
+					type: 'wilo_thread',
+					id: `wilo-thread:${item.call_id}`,
+					threadId: String(job.thread_id),
+					after: String(job.after),
+					title: String(job.title)
+				});
+			}
 			return;
 		}
 
