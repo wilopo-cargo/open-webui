@@ -225,7 +225,8 @@ async def _check_connection():
             patch.object(wilo, 'interactive_connections', AsyncMock(return_value=sources)),
             patch.object(wilo, '_queue_first_brief', AsyncMock()) as queue,
         ):
-            assert await wilo.wilo_actions(None, SimpleNamespace(id='u'), model, queue_first=True) == []
+            actions, states = await wilo.wilo_actions(None, SimpleNamespace(id='u'), model, queue_first=True)
+            assert actions == [] and states == dict.fromkeys(sources, 'connected')
         assert (queue.await_args and queue.await_args.args[1]) == queued
 
 

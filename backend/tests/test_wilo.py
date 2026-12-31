@@ -58,6 +58,16 @@ APPROVAL_CHOICES = {
 }
 
 
+def _connection_status(response):
+    data = response.json()
+    states = data.pop('connections')
+    assert set(states.values()) <= {'connected', 'unavailable', 'connect', 'reconnect'}
+    assert all(states[entry['toolkit']] == entry['action'] for entry in data['actions'])
+    assert not any(marker in response.text for marker in PRIVATE_FIELDS)
+    assert not data.pop('capabilities')['requests']
+    return data
+
+
 def allow_user(user_id):
     return {'principal_type': 'user', 'principal_id': user_id, 'permission': 'read'}
 
@@ -448,7 +458,7 @@ async def _check_connections(request, callback, provider, connections, model, ch
         response = await request('GET', '/wilo/connections')
         assert response.status_code == 200, response.text
         assert response.headers['cache-control'] == 'no-store'
-        assert response.json() == {
+        assert _connection_status(response) == {
             'wilo_brief': 'enabled',
             'actions': [{'toolkit': toolkit, 'action': action} for toolkit, action in expected],
         }
@@ -680,7 +690,7 @@ async def _check_first_brief(app, request, provider, model, emit, chat_id, now):
         path = '/wilo/connections' if method == 'GET' else '/wilo/start'
         response = await request(method, path)
         assert response.status_code == 200, response.text
-        assert response.json() == {'wilo_brief': state, 'actions': [
+        assert _connection_status(response) == {'wilo_brief': state, 'actions': [
             {'toolkit': name, 'action': action}
             for name, action in ((GMAIL, gmail), (CALENDAR, 'connect')) if action
         ]}
@@ -802,7 +812,7 @@ async def _check_first_brief(app, request, provider, model, emit, chat_id, now):
         assert (await request('POST', '/wilo')).json() == {'id': chat_id}
         for method, path in (('GET', '/wilo/connections'), ('POST', '/wilo/start')):
             response = await request(method, path)
-            assert response.status_code == 200 and response.json() == {'wilo_brief': 'enabled', 'actions': []}
+            assert response.status_code == 200 and _connection_status(response) == {'wilo_brief': 'enabled', 'actions': []}
         reloaded, reloaded_messages = await _snapshot(chat_id)
         assert reloaded.wilo_next_brief_at == tuesday and reloaded_messages == messages
         generate.assert_awaited_once()
@@ -834,7 +844,7 @@ async def _check_active_start(app, request, callback, provider, connections, mod
         response = await request('POST', '/wilo/start', 'bob')
         assert response.status_code == 200, response.text
         assert response.headers['cache-control'] == 'no-store'
-        assert response.json() == {'wilo_brief': 'enabled', 'actions': [{'toolkit': CALENDAR, 'action': 'connect'}]}
+        assert _connection_status(response) == {'wilo_brief': 'enabled', 'actions': [{'toolkit': CALENDAR, 'action': 'connect'}]}
         assert [(user, endpoint) for user, endpoint, _ in provider.calls] == [('bob', GMAIL_IDENTITY)]
         linked = _authorize_params(await request('POST', '/wilo/connect/googlecalendar', 'bob'), CALENDAR)
         cancelled = await callback(CALENDAR, linked['state'][0], error='access_denied')
@@ -876,7 +886,7 @@ async def _check_active_start(app, request, callback, provider, connections, mod
 
         await provider.set_grant('bob', CALENDAR)
         response = await request('GET', '/wilo/connections', 'bob')
-        assert response.status_code == 200 and response.json() == {'wilo_brief': 'enabled', 'actions': []}
+        assert response.status_code == 200 and _connection_status(response) == {'wilo_brief': 'enabled', 'actions': []}
         assert not await wilo.claim_due_wilo_briefs(now)
         assert [(owner, slug) for owner, slug, _ in provider.calls if slug in TOOLS.values()] == [
             ('bob', SEARCH_THREADS),
@@ -2270,7 +2280,8 @@ async def _check():
             for started in start_results:
                 assert started.status_code == 200, started.text
                 assert started.headers['cache-control'] == 'no-store'
-                assert started.json() == {'wilo_brief': 'enabled', 'actions': []}
+                assert _connection_status(started) == {'wilo_brief': 'enabled', 'actions': []}
+                assert started.json()['connections'] == dict.fromkeys(TOOLS, 'unavailable')
             again = await request('POST', '/wilo/start')
             assert again.status_code == 200 and again.json()['wilo_brief'] == 'enabled'
             assert again.json().get('actions') == []
@@ -2296,7 +2307,7 @@ async def _check():
             # Retrying start refreshes actions without adding an intro or resuming.
             repeated = await request('POST', '/wilo/start')
             assert repeated.status_code == 200, repeated.text
-            assert repeated.json() == {'wilo_brief': 'paused', 'actions': [
+            assert _connection_status(repeated) == {'wilo_brief': 'paused', 'actions': [
                 {'toolkit': GMAIL, 'action': 'connect'}, {'toolkit': CALENDAR, 'action': 'connect'},
             ]}
             live = await request('GET', '/wilo/connections')

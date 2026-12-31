@@ -102,8 +102,8 @@ from open_webui.utils.wilo_blockers import (
 )
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_sources import Verdict, judge_item
-from open_webui.utils.wilo_targets import exclude_case, teams_view
-from open_webui.utils.wilo_threads import THREADS_KEY, thread_state, threads_on
+from open_webui.utils.wilo_targets import COMPANY_KEY, exclude_case, teams_view
+from open_webui.utils.wilo_threads import thread_state, threads_on
 from open_webui.utils.wilo_tips import (
     TIPS_KEY,
     Change,
@@ -115,7 +115,7 @@ from open_webui.utils.wilo_tips import (
     tips_view,
 )
 from open_webui.utils.wilo_urgent import ALERTS_KEY, push_view, set_device
-from open_webui.utils.wilo_work import requests_view
+from open_webui.utils.wilo_work import REQUESTS_KEY, requests_view
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -999,17 +999,26 @@ def _wilo_error(code, detail):
     return HTTPException(code, detail=detail, headers={'Cache-Control': 'no-store'})
 
 
-async def _wilo_capabilities(user_id: str) -> dict[str, bool]:
-    settings = await Config.get_many(BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY, THREADS_KEY)
+async def _wilo_status(request, user, model, state, queue_first):
+    actions, connections = await wilo_actions(request, user, model, queue_first=queue_first)
+    settings = await Config.get_many(REQUESTS_KEY, COMPANY_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY)
+    requests = settings.get(REQUESTS_KEY) == 'on'
+    company = requests and bool(settings.get(COMPANY_KEY))
+    # These switches govern discovery. The activity views still check the current user's grants.
     return {
-        'activity': True,
-        'requests': True,
-        'threads': await threads_on(user_id),
-        'blockers': bool(settings.get(BLOCKERS_KEY)),
-        'tips': bool(settings.get(TIPS_KEY)),
-        'questions': bool(settings.get(QUESTIONS_KEY)),
-        'rules': bool(settings.get(RULES_KEY)),
-        'alerts': bool(settings.get(ALERTS_KEY)),
+        'wilo_brief': state,
+        'actions': actions,
+        'connections': connections,
+        'capabilities': {
+            'activity': True,
+            'requests': requests and 'erp' in connections,
+            'threads': await threads_on(user.id),
+            'blockers': company and bool(settings.get(BLOCKERS_KEY)),
+            'tips': company and bool(settings.get(TIPS_KEY)),
+            'questions': bool(settings.get(QUESTIONS_KEY)),
+            'rules': bool(settings.get(RULES_KEY)),
+            'alerts': bool(settings.get(ALERTS_KEY)),
+        },
     }
 
 
@@ -1052,11 +1061,7 @@ async def start_wilo(request: Request, response: Response, user=Depends(get_veri
         queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
     if intro_id:
         await reload_wilo_chat(user.id, chat_id, intro_id)
-    return {
-        'wilo_brief': state,
-        'actions': await wilo_actions(request, user, model, queue_first=queue_first),
-        'capabilities': await _wilo_capabilities(user.id),
-    }
+    return await _wilo_status(request, user, model, state, queue_first)
 
 
 @router.get('/wilo/connections')
@@ -1066,11 +1071,7 @@ async def get_wilo_connections(request: Request, response: Response, user=Depend
         raise _wilo_error(409, detail='Wilo has not started')
     state = brief_state(chat.wilo_next_brief_at)
     queue_first = state == 'enabled' and bool(chat.meta.get('wilo_first_brief_pending'))
-    return {
-        'wilo_brief': state,
-        'actions': await wilo_actions(request, user, model, queue_first=queue_first),
-        'capabilities': await _wilo_capabilities(user.id),
-    }
+    return await _wilo_status(request, user, model, state, queue_first)
 
 
 @router.post('/wilo/connect/{toolkit}')
