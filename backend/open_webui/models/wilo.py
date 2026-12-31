@@ -1,6 +1,7 @@
 """Employees' own V3 requests, as Wilo last saw them, and the targets their leaders set. Times are Unix seconds."""
 
 from open_webui.internal.db import Base
+from open_webui.models.wilo_push import delete_wilo_push
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Integer, Text, UniqueConstraint, delete, text
 
 
@@ -205,6 +206,7 @@ async def delete_wilo_work(user_id, db):
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
     await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
+    await delete_wilo_push(user_id, db)
     await db.execute(delete(WiloAction).where(WiloAction.user_id == user_id))
     await db.execute(delete(WiloRule).where(WiloRule.user_id == user_id))
     # A question without the one who asked it, or without the one who could answer it, helps nobody.

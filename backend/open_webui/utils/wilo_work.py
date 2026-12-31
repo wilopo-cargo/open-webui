@@ -12,7 +12,7 @@ from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db
-from open_webui.models.chats import Chat
+from open_webui.models.chats import Chat, _wilo_chat_id
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.wilo import WiloAction, WiloBlocker, WiloDevice, WiloEmployee, WiloItem, WiloQuestion, WiloRule, WiloTip
@@ -22,6 +22,7 @@ from open_webui.utils.wilo_actions import brief_actions
 from open_webui.utils.wilo_ask import brief_questions
 from open_webui.utils.wilo_blockers import BLOCKERS_KEY, brief_blockers
 from open_webui.utils.wilo_numbers import waiting_proposals
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_sources import (
     SHOWN_SECONDS,
     brief_sources,
@@ -386,6 +387,7 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
             for item in await db.scalars(select(WiloItem).where(WiloItem.user_id == user_id, requests))
         }
         seen = set()
+        finished = []
         for task in tasks:
             # A request they gave to someone else waits from the moment they made it.
             source, person, since = (
@@ -403,6 +405,11 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
                 saved[key] = WiloItem(id=str(uuid4()), user_id=user_id, source_key=key, first_seen_at=now)
                 db.add(saved[key])
             item = saved[key]
+            if (
+                source == 'v3_made' and item.status == 'open'
+                and task.status == 'resolved' and done_at >= now - LOOKBACK_SECONDS
+            ):
+                finished.append(f'{item.id}:{done_at}')
             item.title = ' '.join(task.name.split()) or 'Permintaan tanpa judul'
             item.data = {'person': ' '.join(person.split()), 'kind': task.kind}
             if item.started_at != int(since.timestamp()):
@@ -421,6 +428,14 @@ async def _save(user_id: str, employee_id: str, tasks: list[_Task], started_at: 
         employee.refused_at = None
         await _end_blockers(db, user_id)
         await db.commit()
+
+    # Only transitions from an open request the employee was already waiting for.
+    # Do not announce historical results from a first sync, or shadow-mode checks.
+    if finished and await requests_mode() == 'on':
+        async with get_async_db() as db:
+            active = await db.scalar(select(Chat.id).where(Chat.id == _wilo_chat_id(user_id), Chat.wilo_next_brief_at > 0))
+        if active:
+            await send_native_push(user_id, 'wilo.finished:' + ','.join(sorted(finished)), route='activity')
 
 
 def _row(item: WiloItem, case=None) -> dict:

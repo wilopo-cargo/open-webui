@@ -28,6 +28,7 @@ from open_webui.utils.misc import get_output_text
 from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.wilo import WIB, idle_wilo_leaf, literal_text, reload_wilo_chat
 from open_webui.utils.wilo_knowledge import is_policy_answer
+from open_webui.utils.wilo_push import send_native_push
 
 log = logging.getLogger(__name__)
 
@@ -272,6 +273,7 @@ async def _say(redis, user_id: str, reply: str) -> bool:
             return False
         message_id = await Chats.append_wilo_message(db, chat, leaf, reply, int(time()))
     await reload_wilo_chat(user_id, chat_id, message_id)
+    await send_native_push(user_id, f'wilo.thread:{message_id}', route='threads')
     return True
 
 

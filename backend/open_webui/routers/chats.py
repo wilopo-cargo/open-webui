@@ -47,7 +47,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
-from open_webui.routers import wilo_knowledge, wilo_threads
+from open_webui.routers import wilo_knowledge, wilo_push, wilo_threads
 from open_webui.runs import (
     get_response_streams_by_chat_id,
     has_active_runs,
@@ -983,6 +983,7 @@ async def get_user_chat_list_by_user_id(
 
 
 router.include_router(wilo_knowledge.router)
+router.include_router(wilo_push.router)
 router.include_router(wilo_threads.router)
 
 
@@ -1160,6 +1161,7 @@ def _activity_view(chat):
             for item in activity.get('items', [])
         ],
         'brief_message_id': activity.get('brief_message_id'),
+        'urgent_message_id': activity.get('urgent_message_id'),
         'last_at': activity.get('last_at'),
         'result': activity.get('result'),
         'running': running,
