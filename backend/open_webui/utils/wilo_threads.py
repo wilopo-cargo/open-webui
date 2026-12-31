@@ -18,7 +18,13 @@ from sqlalchemy import select
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.chats import (
-    WILO_MODEL_ID, Chat, ChatForm, Chats, _wilo_chat_id, is_owner_wilo_chat, is_wilo_thread,
+    Chat,
+    ChatForm,
+    Chats,
+    WILO_MODEL_ID,
+    _wilo_chat_id,
+    is_owner_wilo_chat,
+    is_wilo_thread,
 )
 from open_webui.models.config import Config
 from open_webui.models.users import UserModel
