@@ -52,6 +52,7 @@ async def _check():
     from open_webui.models.chats import Chat, Chats, _wilo_chat_id
     from open_webui.models.config import Config
     from open_webui.models.feedbacks import Feedback  # noqa: F401 - export guard queries this table
+    from open_webui.models.messages import Message  # noqa: F401 - channel_file references this table
     from open_webui.models.users import User
     from open_webui.models.wilo import WiloDevice, delete_wilo_work
     from open_webui.models.wilo_push import WiloPushDevice, WiloPushEvent
