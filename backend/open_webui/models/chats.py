@@ -1448,7 +1448,12 @@ class ChatTable:
                 if existing and existing.get('role') != 'user':
                     raise HTTPException(403, 'You can only regenerate replies to user messages.')
                 parent_id = existing.get('parentId') if existing else user_message.get('parentId')
-                if not existing and parent_id and is_owner_wilo_chat(chat, user.id):
+                if (
+                    not existing
+                    and parent_id
+                    and parent_id != chat.current_message_id
+                    and is_owner_wilo_chat(chat, user.id)
+                ):
                     # Wilo also posts by itself. What this browser did not show yet stays above the new message.
                     saved = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
                     replies = {id: message for id, message in saved.items() if message.get('role') == 'assistant'}
