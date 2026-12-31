@@ -111,6 +111,7 @@ from open_webui.utils.context_compaction import (
     estimate_context_breakdown,
     split_messages,
 )
+from open_webui.utils import wilo_knowledge
 from open_webui.utils.erp_mcp import bind_statement_reconcile_tool, is_erp_write, write_problem
 from open_webui.utils.wilo_actions import action_title, run_action, usable_rule
 from open_webui.utils.files import (
@@ -821,6 +822,8 @@ def get_source_context(
                 body = mark_paragraphs(doc, citation_id, doc_paragraphs)
             else:
                 body = doc
+            if src_type == wilo_knowledge.CITATION_TYPE:
+                src_name, body = html.escape(src_name or ''), html.escape(body, quote=False)
             extra_attrs = ''
             for key, value in filter_source_metadata(meta).items():
                 if key in ('id', 'name', 'resource-type', 'resource-id'):
@@ -2193,7 +2196,7 @@ MESSAGE_REPLAY_KEYS = (
 
 
 async def load_messages_from_db(
-    chat_id: str, message_id: str, citation_source_ids: Optional[dict] = None
+    chat_id: str, message_id: str, citation_source_ids: Optional[dict] = None, *, omit_policy_answers: bool = False
 ) -> Optional[list[dict]]:
     """
     Load the message chain from DB up to message_id,
@@ -2215,6 +2218,14 @@ async def load_messages_from_db(
             for source in msg.get('sources') or []:
                 if isinstance(source, dict):
                     get_citation_ids(source, citation_source_ids)
+
+    if omit_policy_answers:
+        policy_answers = {msg['id'] for msg in db_messages if wilo_knowledge.is_policy_answer(msg)}
+        for index, msg in enumerate(db_messages):
+            if msg['id'] in policy_answers:
+                db_messages[index] = wilo_knowledge.historical_answer(msg)
+            elif msg.get('contextSummaryReplyId') in policy_answers:
+                db_messages[index] = {**msg, 'contextSummary': None, 'contextSummaryReplyId': None}
 
     for msg in db_messages:
         skills_create = (msg.get('meta') or {}).get('skills_create')
@@ -2548,6 +2559,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
     chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    managed_knowledge = read_company_knowledge = False
+    if model['id'] == WILO_MODEL_ID and chat:
+        # The subagent dispatcher has no HTTP route. It builds an owner-authenticated request for queued turns.
+        queued_turn = request.scope['path'] == '/api/v1/subagents/internal' and getattr(
+            request.state, 'chat_context', None
+        ) is not None
+        managed_knowledge, read_company_knowledge = await wilo_knowledge.completion_scope(
+            chat, user.id, metadata, queued_turn=queued_turn
+        )
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
     use_builtin_tools = is_note_chat or (
         bool(metadata.get('session_id'))
@@ -2561,7 +2581,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if is_saved_chat_id(chat_id) and user_message_id:
         # Earlier turns replay their <source> ids, so this turn's sources continue that numbering.
         metadata['citation_source_ids'] = {}
-        db_messages = await load_messages_from_db(chat_id, user_message_id, metadata['citation_source_ids'])
+        db_messages = await load_messages_from_db(
+            chat_id, user_message_id, metadata['citation_source_ids'], omit_policy_answers=model['id'] == WILO_MODEL_ID,
+        )
         if db_messages:
             if model['id'] == WILO_MODEL_ID:
                 from open_webui.utils.wilo import forget_old_results
@@ -2574,6 +2596,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if assistant_message_id:
                 assistant_message = await Chats.get_message_by_id_and_message_id(chat_id, assistant_message_id)
                 if assistant_message and (assistant_message.get('content') or assistant_message.get('output')):
+                    if model['id'] == WILO_MODEL_ID and wilo_knowledge.is_policy_answer(assistant_message) and not (
+                        read_company_knowledge and await wilo_knowledge.citations_current(user.id, assistant_message)
+                    ):
+                        raise HTTPException(409, 'Rujukan resmi berubah. Kirim pertanyaan baru untuk memeriksanya.')
                     output = assistant_message.get('output') or []
                     if (
                         metadata.get('tool_approval_resume') != 'model'
@@ -2597,10 +2623,21 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if regeneration_message_id:
                 regenerated_message = await Chats.get_message_by_id_and_message_id(chat_id, regeneration_message_id)
                 if regenerated_message and (regenerated_message.get('content') or regenerated_message.get('output')):
-                    db_messages.append({k: v for k, v in regenerated_message.items() if k in MESSAGE_REPLAY_KEYS})
+                    if model['id'] == WILO_MODEL_ID and wilo_knowledge.is_policy_answer(regenerated_message):
+                        db_messages.append(wilo_knowledge.historical_answer(regenerated_message))
+                    else:
+                        db_messages.append({k: v for k, v in regenerated_message.items() if k in MESSAGE_REPLAY_KEYS})
 
             system_message = get_system_message(form_data.get('messages', []))
             form_data['messages'] = [system_message, *db_messages] if system_message else db_messages
+
+            if managed_knowledge:
+                allow = await wilo_knowledge.attachment_filter(
+                    item for message in db_messages for item in (message.get('files') or [])
+                )
+                for message in db_messages:
+                    if message.get('files'):
+                        message['files'] = [item for item in message['files'] if allow(item)]
 
             # Inject image files into content as image_url parts (mirrors frontend logic)
             for message in form_data['messages']:
@@ -2776,7 +2813,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if folder and folder.data:
             if 'system_prompt' in folder.data:
                 form_data = await apply_system_prompt_to_body(folder.data['system_prompt'], form_data, metadata, user)
-            if 'files' in folder.data:
+            if 'files' in folder.data and not managed_knowledge:
                 if metadata.get('params', {}).get('function_calling') == 'legacy':
                     form_data['files'] = [
                         {'type': 'folder', 'id': folder.id},
@@ -2789,7 +2826,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     # Model "Knowledge" handling
     user_message = get_last_user_message(form_data['messages'])
-    model_knowledge = model.get('info', {}).get('meta', {}).get('knowledge', False)
+    model_knowledge = not managed_knowledge and model.get('info', {}).get('meta', {}).get('knowledge', False)
 
     if model_knowledge and metadata.get('params', {}).get('function_calling') == 'legacy':
         await event_emitter(
@@ -3133,6 +3170,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     if files:
         # files = [*files, *[{"type": "url", "url": url, "name": url} for url in urls]]
+        if managed_knowledge:
+            allow = await wilo_knowledge.attachment_filter(files)
+            files = [item for item in files if allow(item)]
         # Remove duplicate files based on their content
         files = list({json.dumps(f, sort_keys=True): f for f in files}.values())
 
@@ -3417,7 +3457,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         # Only inject when the request originates from the UI (identified by session_id).
         # API callers don't expect hidden tools; they can explicitly request tools via tool_ids.
         if use_builtin_tools:
-            if model_builtin_tools.get('knowledge', True):
+            if not managed_knowledge and model_builtin_tools.get('knowledge', True):
                 from html import escape
 
                 knowledge_tags = []
@@ -3454,9 +3494,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     ),
                 },
                 features,
-                model,
+                wilo_knowledge.without_workspace_knowledge(model) if managed_knowledge else model,
                 is_note_chat=is_note_chat,
             )
+            if managed_knowledge:
+                wilo_knowledge.restrict_file_tools(builtin_tools, files)
             await ensure_unique_tool_names(builtin_tools, mcp_tools_dict)
             for name, tool_dict in builtin_tools.items():
                 if name not in tools_dict:
@@ -3593,7 +3635,25 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             }
         )
 
+    async def add_company_knowledge():
+        if not read_company_knowledge or not prompt:
+            return
+        official = await wilo_knowledge.completion_sources(user.id, prompt)
+        policy_context = wilo_knowledge.POLICY_PROMPT
+        if official:
+            evidence = get_source_context(
+                official, metadata.setdefault('citation_source_ids', {}), paragraph_size=await Config.get('rag.chunk_size'),
+            )
+            policy_context += f'\n<company_brain>\n{evidence}</company_brain>'
+            metadata['sources'].extend(official)
+            if events and 'sources' in events[-1]:
+                events[-1]['sources'].extend(official)
+            else:
+                events.append({'sources': official})
+        form_data['messages'] = add_or_update_system_message(policy_context, form_data['messages'], append=True)
+
     if pending_assistant_message is not None:
+        await add_company_knowledge()
         if await resume_tool_calls(request, form_data, user, model, metadata, pending_assistant_message):
             return form_data, metadata, events, True
         assistant_message = dict(pending_assistant_message)
@@ -3677,6 +3737,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
         )
     metadata['initial_output'] = initial_output
+
+    # Company Brain evidence is for this turn, not the next summary or the saved tool history.
+    if pending_assistant_message is None:
+        await add_company_knowledge()
 
     message_id = metadata.get('message_id')
     if message_id and (is_saved_chat_id(chat_id) or is_temporary_chat_id(chat_id)):
@@ -4935,6 +4999,13 @@ async def non_streaming_chat_response_handler(response, ctx):
                         }
                     )
 
+                    company_sources = [
+                        source for source in metadata.get('sources', [])
+                        if (source.get('source') or {}).get('type') == wilo_knowledge.CITATION_TYPE
+                    ]
+                    if company_sources:
+                        await event_emitter({'type': 'chat:completion', 'data': {'sources': company_sources}})
+
                     # Save message in the database
                     usage = normalize_usage(response_data.get('usage', {}) or {})
                     if continuing:
@@ -4953,6 +5024,7 @@ async def non_streaming_chat_response_handler(response, ctx):
                                 'role': 'assistant',
                                 'output': response_output,
                                 **({'usage': usage} if usage else {}),
+                                **({'sources': company_sources} if company_sources else {}),
                             },
                         )
 

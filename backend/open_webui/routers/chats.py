@@ -1006,6 +1006,8 @@ def _wilo_error(code, detail):
 
 
 async def _wilo_status(request, user, model, state, queue_first):
+    from open_webui.utils.wilo_knowledge import knowledge_configured
+
     actions, connections = await wilo_actions(request, user, model, queue_first=queue_first)
     settings = await Config.get_many(REQUESTS_KEY, COMPANY_KEY, BLOCKERS_KEY, TIPS_KEY, QUESTIONS_KEY, RULES_KEY, ALERTS_KEY)
     requests = settings.get(REQUESTS_KEY) == 'on'
@@ -1018,7 +1020,7 @@ async def _wilo_status(request, user, model, state, queue_first):
         'capabilities': {
             'activity': True,
             'reminders': True,
-            'knowledge': True,
+            'knowledge': knowledge_configured(),
             'requests': requests and 'erp' in connections,
             'threads': await threads_on(user.id),
             'blockers': company and bool(settings.get(BLOCKERS_KEY)),
