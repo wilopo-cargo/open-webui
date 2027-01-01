@@ -393,7 +393,7 @@ async def _check_erp(request, callback, provider, connections, model, chat_id):
 
     # Status and background delivery must not turn an ERP session into a Google source.
     req = SimpleNamespace(app=provider.oauth.app)
-    owner = SimpleNamespace(id='alice', role='user')
+    owner = SimpleNamespace(id='alice', role='user', email='alice@example.test')
     get_token = provider.oauth.get_oauth_token
     with patch.object(provider.oauth, 'get_oauth_token', wraps=get_token) as grants:
         sources = await wilo.wilo_connections(req, owner, model)
@@ -2114,7 +2114,7 @@ async def _check():
     async with async_engine.begin() as connection:
         tables = [Automation.__table__, AutomationRun.__table__, Chat.__table__, ChatMessage.__table__]
         tables.extend(table for table in Base.metadata.tables.values() if table.name in {
-            'chat_view_state', 'chat_task_usage', 'chat_file', 'resource_tag', 'tag',
+            'chat_view_state', 'chat_task_usage', 'chat_file', 'shared_chat', 'resource_tag', 'tag',
             'user', 'auth', 'access_grant', 'group', 'group_member', 'team', 'team_member', 'folder', 'config',
             'oauth_session',
         })

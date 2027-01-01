@@ -31,6 +31,7 @@ from open_webui.runs import has_active_runs
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.session_records import has_pending_tool_approval
+from open_webui.utils.tool_approval import pending_tool_calls
 from open_webui.utils.wilo import WIB, _owner_model, idle_wilo_leaf, literal_text, reload_wilo_chat
 from open_webui.utils.wilo_knowledge import is_policy_answer
 from open_webui.utils.wilo_push import send_native_push
@@ -312,9 +313,9 @@ async def recover_thread_deliveries(app) -> None:
 
 async def _delivery_state(db, redis, delivery, *, lock_thread=False):
     thread_id = delivery.thread_id
-    scope = select(Chat.title).where(Chat.id == thread_id, *_private_thread_scope(delivery.user_id))
-    title = await db.scalar(scope.with_for_update() if lock_thread else scope)
-    if title is None:
+    scope = select(Chat.title, Chat.current_message_id).where(Chat.id == thread_id, *_private_thread_scope(delivery.user_id))
+    thread = (await db.execute(scope.with_for_update() if lock_thread else scope)).one_or_none()
+    if not thread:
         return delivery.reply_id, None
 
     reply_id = delivery.reply_id
@@ -342,17 +343,36 @@ async def _delivery_state(db, redis, delivery, *, lock_thread=False):
             return reply_id, None
     # Resolving an old approval updates the message before it starts the next run.
     changed_at = (reply and reply['updated_at']) or delivery.started_at
-    return reply_id, await _job_state(redis, thread_id, title, changed_at, reply)
+    job = await _job_state(redis, thread_id, thread.title, changed_at, reply)
+    if job['status'] == 'waiting' and reply_id == f'{thread_id}-{thread.current_message_id}':
+        for item in pending_tool_calls(reply['output']):
+            call_id = item.get('call_id') or item.get('id')
+            if (
+                isinstance(call_id, str) and call_id and item['status'] in ('pending', 'requires_approval')
+                and item.get('approved') is not True and item.get('hidden') is not True
+                and item.get('agent_resolution') is None
+            ):
+                job['call_id'] = call_id
+                break
+    return reply_id, job
 
 
 def _next_check(seconds):
     return time_ns() + int(seconds * 1_000_000_000)
 
 
-def _needs_notice(delivery, job):
-    if not job or job['status'] in ('running', 'stopped'):
+def _notice_status(job):
+    if not job:
+        return None
+    if call_id := job.get('call_id'):
+        return f'waiting:{call_id}'
+    return job['status'] if job['status'] in _FINAL else None
+
+
+def _needs_notice(delivery, status):
+    if status is None:
         return False
-    if job['status'] == delivery.posted_status:
+    if status == delivery.posted_status:
         return delivery.push_message_id is not None
     return delivery.posted_status not in _FINAL
 
@@ -392,7 +412,7 @@ async def _deliver(request, delivery) -> bool:
     chat_id = _wilo_chat_id(owner)
     async with get_async_db() as db:
         reply_id, job = await _delivery_state(db, redis, delivery)
-    if not _needs_notice(delivery, job):
+    if not _needs_notice(delivery, _notice_status(job)):
         return await _reschedule(delivery, _check_again(delivery, job), reply_id=reply_id, push_message_id=None)
     if await has_active_runs(redis, chat_id):
         return await _reschedule(delivery, _next_check(_LOOK_SECONDS), reply_id=reply_id)
@@ -416,7 +436,8 @@ async def _deliver(request, delivery) -> bool:
         if chat.wilo_next_brief_at == 0:
             current.next_check_at = _next_check(_PAUSED_SECONDS)
             return False
-        if not _needs_notice(current, job):
+        status = _notice_status(job)
+        if not _needs_notice(current, status):
             current.push_message_id = None
             current.next_check_at = _check_again(current, job)
             return current.next_check_at is not None
@@ -424,22 +445,36 @@ async def _deliver(request, delivery) -> bool:
             current.next_check_at = _next_check(_LOOK_SECONDS)
             return True
 
-        if current.posted_status != job['status']:
+        waiting = job['status'] == 'waiting'
+        if current.posted_status is None or (not waiting and current.posted_status != status):
             # The reply and its pending push commit together. A retry never appends the reply again.
             current.push_message_id = await Chats.append_wilo_message(
                 db, chat, leaf, _reply(thread_id, job), int(time()),
             )
             current.posted_status = job['status']
-        elif not await db.scalar(select(ChatMessage.id).where(ChatMessage.id == f'{chat_id}-{current.push_message_id}')):
+        elif current.push_message_id and not await db.scalar(
+            select(ChatMessage.id).where(ChatMessage.id == f'{chat_id}-{current.push_message_id}')
+        ):
+            current.posted_status = status
             current.push_message_id = None  # The employee removed the reply before recovery.
             current.next_check_at = _check_again(current, job)
             return current.next_check_at is not None
         current.next_check_at = _next_check(_PUSH_LEASE_SECONDS)
 
     message_id = current.push_message_id
-    await reload_wilo_chat(owner, chat_id, message_id)
-    await send_native_push(owner, f'wilo.thread:{message_id}', route='threads', target={'kind': 'thread', 'id': thread_id})
-    return await _reschedule(current, _check_again(current, job), push_message_id=None)
+    if message_id:
+        await reload_wilo_chat(owner, chat_id, message_id)
+    if waiting:
+        # Keep one chat notice. Each actionable call on this reply has its own push, including on recovery.
+        approval_message_id = reply_id.removeprefix(f'{thread_id}-')
+        call_id = job['call_id']
+        event_key = f'wilo.approval:{thread_id}:{approval_message_id}:{call_id}'
+        target = {'kind': 'approval', 'thread_id': thread_id, 'id': approval_message_id, 'call_id': call_id}
+    else:
+        event_key = f'wilo.thread:{message_id}'
+        target = {'kind': 'thread', 'id': thread_id}
+    await send_native_push(owner, event_key, route='threads', target=target)
+    return await _reschedule(current, _check_again(current, job), posted_status=status, push_message_id=None)
 
 
 async def thread_state(redis, user_id: str, thread_id: str, after: str) -> dict | None:

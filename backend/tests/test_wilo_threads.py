@@ -159,10 +159,13 @@ class Office:
             await go.wait()
         if isinstance(said, Exception):
             raise said
-        delta = {'content': said} if isinstance(said, str) else {'tool_calls': [{
-            'index': 0, 'id': f'call-{uuid4()}', 'type': 'function',
-            'function': {'name': said[0], 'arguments': json.dumps(said[1])},
-        }]}
+        delta = {'content': said} if isinstance(said, str) else {'tool_calls': [
+            {
+                'index': index, 'id': f'call-{uuid4()}', 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(arguments)},
+            }
+            for index, (name, arguments) in enumerate(said if isinstance(said, list) else [said])
+        ]}
 
         async def stream():
             for part, end in ((delta, None), ({}, 'stop' if isinstance(said, str) else 'tool_calls')):

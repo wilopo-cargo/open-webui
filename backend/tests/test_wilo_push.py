@@ -216,6 +216,12 @@ async def _check():
             ])
             assert len(events) == count + 4
             assert (await open_event(alice, first_binding, events[-1]['data']['occurrence'])).json()['call_id'] == 'next'
+            await notify_pending_approval('alice', _wilo_chat_id('alice'), 'reply', [
+                {**call, 'call_id': 'private', 'hidden': True},
+                {**call, 'call_id': 'resolved', 'agent_resolution': {'action': 'approve'}},
+                {**call, 'call_id': 'explicit', 'status': 'requires_approval'},
+            ])
+            assert (await open_event(alice, first_binding, events[-1]['data']['occurrence'])).json()['call_id'] == 'explicit'
 
             # Socket-only consent cards remain bound to the active session. The alert only locates the message.
             with patch.object(delivery.asyncio, 'sleep', new_callable=AsyncMock):

@@ -295,6 +295,14 @@ async def publish_chat_finished_event(
         return
 
     content = content or get_output_text(output)
+    if metadata.get('wilo_policy_candidate') and metadata.get('human') is True and not metadata.get('automation_id'):
+        from open_webui.utils.wilo_signals import queue_check
+
+        try:
+            await queue_check(user.id, metadata)
+        except Exception as error:
+            # The answer is already saved. Neither the question nor an SQL statement belongs in logs.
+            log.warning('Wilo policy check could not be queued: %s', type(error).__name__)
     webui_url = await Config.get('webui.url')
     model = (getattr(request.app.state, 'MODELS', {}) or {}).get(metadata.get('model_id'), {})
     event = build_event(
@@ -3639,6 +3647,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if not read_company_knowledge or not prompt:
             return
         official = await wilo_knowledge.completion_sources(user.id, prompt)
+        if metadata.get('human') is True and not files:
+            from open_webui.utils.wilo_signals import candidate
+
+            metadata['wilo_policy_candidate'] = candidate(prompt, official)
         policy_context = wilo_knowledge.POLICY_PROMPT
         if official:
             evidence = get_source_context(

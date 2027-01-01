@@ -124,7 +124,7 @@ async def deliver_reminders(app):
 
 async def _deliver(request, user_id):
     chat_id = _wilo_chat_id(user_id)
-    _, model = await wilo._owner_model(request, user_id)
+    user, model = await wilo._owner_model(request, user_id)
     busy = await has_active_runs(request.app.state.redis, chat_id)
     async with Chats._chat_transaction(chat_id) as (db, chat):
         if not is_owner_wilo_chat(chat, user_id) or (chat.wilo_next_brief_at or 0) <= 0:
@@ -138,16 +138,26 @@ async def _deliver(request, user_id):
             # Back off without changing the time shown to the employee. Do not starve the rest of the queue.
             chat.meta = {**chat.meta, 'wilo_activity': {**activity, 'next_reminder_at': now + (60 if model else 3600)}}
             return
+        from open_webui.utils.wilo_daily import visible_follow_ups
+
+        visible = await visible_follow_ups(user, model, chat, activity['items'])
+        visible_ids = {item['id'] for item in visible}
         items = []
         lines = []
         reminder_id = None
         for item in activity['items']:
+            if item['id'] not in visible_ids:
+                items.append(item)
+                continue
             if not item['done'] and item.get('remind_at') and item['remind_at'] <= now:
                 reminder_id = item['id']
                 lines.append('- ' + wilo.literal_text(' '.join(item['text'].split())))
                 item = {**item, 'remind_at': None, 'reminded_at': now}
             items.append(item)
-        activity.update(items=items, next_reminder_at=next_reminder(items))
+        activity.update(
+            items=items,
+            next_reminder_at=next_reminder(item for item in items if item['id'] in visible_ids),
+        )
         chat.meta = {**chat.meta, 'wilo_activity': activity}
         if not lines:
             return

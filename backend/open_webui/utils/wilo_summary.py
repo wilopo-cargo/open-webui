@@ -8,16 +8,18 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import unescape
 from unicodedata import normalize
+from urllib.parse import quote
 from uuid import uuid4
 
 from httpx import HTTPError
-from sqlalchemy import and_, select
+from sqlalchemy import and_, case, select
 from starlette.responses import JSONResponse
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.chats import Chat
 from open_webui.models.config import Config
+from open_webui.models.shared_chats import SharedChat
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_message_list
 from open_webui.utils.wilo import _read, literal_text
@@ -40,6 +42,12 @@ _TALK_LINES = 8
 _DEADLINE = re.compile(
     r'(?:^|[.!?;\n])\s*(?:tenggat|batas waktu|deadline|due date)\s*'
     r'(?::\s*|(?:is|on|pada|tanggal)\s+)?(\d{4}-\d{2}-\d{2})\b',
+    re.IGNORECASE,
+)
+_MONEY_OR_ACCESS = re.compile(
+    r'\b(?:no\.? ?rek|rekening|transfer|(?:mem|di)?bayar\w*|pembayaran|pay(?:ment)?|bank account|wire|iban|swift|gift cards?'
+    r'|(?:credit|debit) card|card number|kartu (?:kredit|debit)|nomor kartu|cvv|kode pin|password|passcode|kata sandi|otp'
+    r'|credentials?|kredensial|log ?in|sign[- ]?in|kode verifikasi|verifikasi akun|(?:verification|security) code)\b',
     re.IGNORECASE,
 )
 _EMPTY = {
@@ -208,7 +216,7 @@ def _calendar_time(value, zone):
     return timestamp.astimezone(zone).isoformat()
 
 
-async def _source_previews(source, toolkit, now, *, email, event_caller=None, since=None):
+async def _source_previews(source, toolkit, now, *, email, event_caller=None, since=None, day=None):
     """What Google lists, whether there was more, and whether this person is in a meeting now. None when it failed."""
     gmail = toolkit == 'gmail'
     in_meeting, limit = False, _LIMIT
@@ -224,8 +232,10 @@ async def _source_previews(source, toolkit, now, *, email, event_caller=None, si
             'view': 'THREAD_VIEW_SUMMARY',
         }
     else:
-        local_now = now.replace(tzinfo=None)
-        midnight = (local_now + timedelta(days=1)).replace(hour=0, minute=0, second=0)
+        day = day or now.date()
+        same_day = day == now.date()
+        local_now = now.replace(tzinfo=None) if same_day else datetime.combine(day, datetime.min.time())
+        midnight = datetime.combine(day + timedelta(days=1), datetime.min.time())
         args = {
             'calendarId': 'primary',
             'startTime': local_now.isoformat(timespec='seconds'),
@@ -280,17 +290,19 @@ async def _source_previews(source, toolkit, now, *, email, event_caller=None, si
                 end = _calendar_time(row.get('end'), now.tzinfo)
                 if (len(start) == 10) != (len(end) == 10):
                     continue
+                preview = {'start': start, 'end': end}
                 if len(start) == 10:
-                    if not start <= now.date().isoformat() < end:
+                    if not start <= day.isoformat() < end:
                         continue
                 else:
                     begins = datetime.fromisoformat(start)
                     # A whole day out must not keep Wilo quiet all day.
                     lasts = min(datetime.fromisoformat(end), begins + _MEETING)
-                    in_meeting = in_meeting or len(attendees) > 1 and begins - _SOON <= now < lasts
-                    if begins < now or start[:10] != now.date().isoformat():
+                    if same_day and len(attendees) > 1:
+                        in_meeting = in_meeting or begins - _SOON <= now < lasts
+                        preview['busy'] = True
+                    if (same_day and begins < now) or begins.date() != day:
                         continue
-                preview = {'start': start, 'end': end}
                 if title := _event_title(row.get('summary', '')):
                     preview['title'] = title
             previews.append((row.get('id'), row['messages'][0].get('id') if gmail else None, preview))
@@ -308,6 +320,28 @@ def _id_digest(value):
     if isinstance(value, str) and 0 < len(value) <= 300 and value.strip():
         return _digest(value)
     return None
+
+
+def previous_google_snapshot(activity, toolkit, owner):
+    snapshot = (activity.get('snapshots') or {}).get(toolkit, {})
+    return snapshot if owner and snapshot.get('grant') == owner else {}
+
+
+def owned_follow_up(item, gmail_owner):
+    return 'evidence_key' not in item or (gmail_owner is not None and item.get('gmail_grant') == gmail_owner)
+
+
+def gmail_thread_url(email, thread_id):
+    if isinstance(thread_id, str) and re.fullmatch(r'[0-9a-f]{8,20}', thread_id):
+        return f'https://mail.google.com/mail/?authuser={quote(email, safe="")}#all/{thread_id}'
+    return None
+
+
+def _asks_for_money_or_access(email):
+    if not email.get('outside'):
+        return False
+    texts = (*email.values(), *(value for message in email.get('messages', ()) for value in message.values()))
+    return any(isinstance(text, str) and _MONEY_OR_ACCESS.search(text) for text in texts)
 
 
 def _explicit_deadline(snippet):
@@ -397,14 +431,14 @@ def own_lines(messages: list[dict], owner: str, answer_chars: int = 300) -> list
     return lines
 
 
-async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tuple[list[dict], list[dict]]:
+async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool, *, private_only=False) -> tuple[list[dict], list[dict]]:
     """Wilo's last posts, and this person's chats of the past week that Wilo may also look up in its own chat.
 
     Without read_chats only the posts, and nothing that the person wrote.
     """
     from open_webui.utils.memory import get_chat_search_condition
 
-    since = int((now - timedelta(days=7)).timestamp())
+    since = int((now - timedelta(days=2 if private_only else 7)).timestamp())
     wanted = Chat.id == chat_id
     if read_chats:
         wanted = and_(
@@ -413,6 +447,13 @@ async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tu
             Chat.meta['automation_id'].as_string().is_(None),
             await get_chat_search_condition(user, {'chat_id': chat_id}),
         )
+    if private_only:
+        wanted = and_(
+            wanted, Chat.folder_id.is_(None), ~select(SharedChat.chat_id).where(SharedChat.chat_id == Chat.id).exists(),
+        )
+    body = ChatMessage.content
+    if private_only:
+        body = case((ChatMessage.role == 'user', body)).label('content')
     async with get_async_db() as db:
         chats = (await db.execute(
             select(
@@ -428,7 +469,7 @@ async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tu
         rows = (await db.execute(
             select(
                 ChatMessage.id, ChatMessage.chat_id, ChatMessage.parent_id, ChatMessage.role, ChatMessage.user_id,
-                ChatMessage.content, ChatMessage.meta, ChatMessage.created_at,
+                body, ChatMessage.meta, ChatMessage.created_at,
             ).where(ChatMessage.chat_id.in_([chat.id for chat in chats]), ChatMessage.created_at > since)
         )).all()
     history = defaultdict(dict)
@@ -441,6 +482,8 @@ async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tu
     for chat in chats:
         messages, before = [], None
         for message in get_message_list(history[chat.id], chat.current_message_id):
+            if private_only and message['role'] != 'user':
+                continue
             if chat.id == chat_id and message['role'] == 'assistant' and before != 'user':
                 # Nobody asked, so this is a brief or another post from Wilo.
                 at = datetime.fromtimestamp(message['at'], now.tzinfo).isoformat(' ', 'minutes')[:16]
@@ -451,7 +494,10 @@ async def recent_talk(user, chat_id: str, now: datetime, read_chats: bool) -> tu
             before = message['role']
         if read_chats and (lines := own_lines(messages, user.id, 600)[-_TALK_LINES:]):
             last = datetime.fromtimestamp(chat.updated_at, now.tzinfo).date().isoformat()
-            talk.append({'title': _preview_text(chat.title or ''), 'last': last, 'messages': lines})
+            talk.append({
+                **({'id': chat.id} if private_only else {}),
+                'title': _preview_text(chat.title or ''), 'last': last, 'messages': lines,
+            })
     return told[-_TOLD:], talk
 
 
@@ -523,19 +569,19 @@ def _text_key(text):
     return ' '.join(normalize('NFKC', text).casefold().split())
 
 
-def _evidence_key(thread_key, snippet):
-    return _digest([thread_key, _text_key(snippet)])
+def _evidence_key(thread_key, snippet, owner):
+    return _digest([owner, thread_key, _text_key(snippet)])
 
 
-def _add_suggestions(activity, suggestions, mail, mail_keys, now):
-    if not suggestions or not mail:
+def _add_suggestions(activity, suggestions, mail, mail_keys, now, gmail_owner):
+    if not gmail_owner or not suggestions or not mail:
         return
     items = activity.setdefault('items', [])
     remaining = 10 - sum(not item['done'] for item in items)
     if remaining <= 0:
         return
     known_text = {_text_key(item['text']) for item in items}
-    known_evidence = {item.get('evidence_key') for item in items}
+    known_evidence = {item.get('evidence_key') for item in items if item.get('gmail_grant') == gmail_owner}
     for suggestion in suggestions[:3]:
         if not isinstance(suggestion, dict):
             continue
@@ -554,11 +600,12 @@ def _add_suggestions(activity, suggestions, mail, mail_keys, now):
             continue
         text_key = _text_key(text)
         # Track one suggestion per visible message preview, not per model paraphrase.
-        evidence_key = _evidence_key(mail_keys[index - 1], snippet)
+        evidence_key = _evidence_key(mail_keys[index - 1], snippet, gmail_owner)
         if text_key in known_text or evidence_key in known_evidence:
             continue
         items.append({
             'id': str(uuid4()), 'text': text, 'done': False, 'evidence_key': evidence_key, 'created_at': int(now.timestamp()),
+            'gmail_grant': gmail_owner,
         })
         known_text.add(text_key)
         known_evidence.add(evidence_key)
@@ -633,39 +680,50 @@ async def summarize(
         )
         for name in checks
     ))
-    if all(page is None for page in pages) or not await still_allowed():
+    if not await still_allowed():
         return None
 
+    from open_webui.utils.wilo_daily import remember_google
+
     today = now.date().isoformat()
-    snapshots = activity.get('snapshots', {})
+    email = user.email.casefold()
+    gmail_owner = sources.get('gmail', {}).get('owner')
     updates = {}
     mail_keys = []
     selections = {}
     truncated = []
     for toolkit, page in zip(checks, pages, strict=True):
+        owner = sources[toolkit].get('owner')
+        previous = previous_google_snapshot(activity, toolkit, owner)
+        remember_google(email, chat_id, toolkit, sources[toolkit], now, page, previous)
         if page is None:
             failed.append(toolkit)
             continue
         rows, has_more, _ = page
         if has_more:
             truncated.append(toolkit)
-        updates[toolkit], selected, keys = _track_previews(
-            toolkit, rows, snapshots.get(toolkit, {}), today, truncated=has_more,
-        )
+        updates[toolkit], selected, keys = _track_previews(toolkit, rows, previous, today, truncated=has_more)
+        if owner:
+            updates[toolkit].update(grant=owner, checked_at=int(now.timestamp()))
         if toolkit == 'gmail':
             # Suppress only the exact preview the owner completed or dismissed.
             excluded = set(activity.get('dismissed', []))
-            excluded.update(item['evidence_key'] for item in activity.get('items', []) if item['done'] and 'evidence_key' in item)
+            excluded.update(
+                item['evidence_key'] for item in activity.get('items', [])
+                if item['done'] and 'evidence_key' in item and item.get('gmail_grant') == gmail_owner
+            )
             if excluded:
                 keep = [
                     (key, mail) for key, mail in zip(keys, selected, strict=True)
-                    if _evidence_key(key, mail.get('snippet', '')) not in excluded
+                    if _evidence_key(key, mail.get('snippet', ''), gmail_owner) not in excluded
                 ]
                 keys = [key for key, _ in keep]
                 selected = [mail for _, mail in keep]
             mail_keys = keys
         selections[toolkit] = selected
 
+    if not selections:
+        return None
     partial = bool(failed or truncated)
     calendar = selections.get('googlecalendar')
     suggestions = []
@@ -681,7 +739,10 @@ async def summarize(
             **({'told': told} if told else {}),
             **({'chats': chats} if chats else {}),
         }
-        items = [item['text'] for item in activity.get('items', []) if not item['done']]
+        items = [
+            item['text'] for item in activity.get('items', [])
+            if not item['done'] and owned_follow_up(item, gmail_owner)
+        ]
         if items:
             payload['open_follow_ups'] = items
         system = (
@@ -728,7 +789,7 @@ async def summarize(
     if 'gmail' in updates:
         activity.pop('checked', None)  # What wilo_alerts read since the last brief. This one read it too.
     activity['result'] = 'partial' if partial else 'posted'
-    _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys, now)
+    _add_suggestions(activity, suggestions, selections.get('gmail'), mail_keys, now, gmail_owner)
     if failed:
         text += f'\n\nAku belum bisa cek {" dan ".join(_SOURCE_NAMES[name] for name in failed)}.'
     if truncated:

@@ -77,7 +77,7 @@ async def _check():
     async def run(state, hour, *, sources=(GMAIL, CALENDAR)):
         return await wilo_summary.summarize(
             SimpleNamespace(), SimpleNamespace(email='employee@example.test'), 'fixture-chat',
-            {toolkit: {'access_token': 'fixture-token'} for toolkit in sources},
+            {toolkit: {'access_token': 'fixture-token', 'owner': f'fixture-grant-{toolkit}'} for toolkit in sources},
             datetime(2026, 12, 18, hour, tzinfo=WIB), allowed, activity=state,
         )
 

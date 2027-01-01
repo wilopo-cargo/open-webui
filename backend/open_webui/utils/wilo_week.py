@@ -6,6 +6,7 @@ from datetime import datetime
 
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_blockers import blockers_view
+from open_webui.utils.wilo_insights import PROCESSES, insights_for
 from open_webui.utils.wilo_numbers import numbers_week
 from open_webui.utils.wilo_summary import week_note
 from open_webui.utils.wilo_targets import DAY, MONTHS, percent, tally, teams_led
@@ -13,6 +14,29 @@ from open_webui.utils.wilo_targets import DAY, MONTHS, percent, tally, teams_led
 log = logging.getLogger(__name__)
 
 _BLOCKERS_READ = 20
+
+
+def _priorities(insights: dict, teams: dict) -> list[str]:
+    """Safe to keep in chat: no free text from reports, work titles, names of people or links."""
+    lines = []
+    for decision in insights['decisions'][:1]:
+        # The daily brief already lists routine replies. Highlight only a reason to start here.
+        if decision['kind'] == 'number':
+            lines.append(f'Tinjau usulan target perusahaan ({decision["age"]}).')
+        elif decision['why']:
+            lines.append(f'Jawab kendala ini dulu ({decision["age"]}). {decision["why"]}')
+    for pattern in insights['patterns'][:1]:
+        topic = f' soal {pattern["topic"]}' if pattern['topic'] in PROCESSES else ''
+        divisions = ', '.join(literal_text(teams[key].name) for key in pattern['division_ids'])
+        where = f' ({divisions})' if divisions else ''
+        lines.append(' '.join(filter(None, (
+            f'{len(pattern["blocker_ids"])} laporan mirip{topic}{where}.',
+            pattern['related'], pattern['trend'], pattern['step'],
+        ))))
+    for risk in insights['risks'][:1]:
+        name = literal_text(teams[risk['team_id']].name)
+        lines.append(f'{name}: {risk["summary"]} {risk["step"]}')
+    return lines
 
 
 async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tuple[str, dict | None] | None:
@@ -55,11 +79,12 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
         })
     company, numbers, missed = await numbers_week(user_id, sunday, now)
     lines += [f'- {line}' for line in numbers]
+    priorities = _priorities(await insights_for(user_id, led, blockers, now), led.company.teams)
     blockers = [row for row in blockers if row['open'] and not row['mine']]
     parts = ['Target perusahaan:\n\n' + '\n'.join(f'- {line}' for line in company)] if company else []
     if lines:
         parts.append('Minggu lalu di tim kamu:\n\n' + '\n'.join(lines))
-    if not parts and not blockers:
+    if not parts and not blockers and not priorities:
         return None
     if blockers:
         causes = Counter(row['reason'] for row in blockers).most_common()
@@ -67,6 +92,8 @@ async def week_summary(user_id: str, blockers: list[dict], now: datetime) -> tup
             f'Hambatan yang masih terbuka: {", ".join(f"{literal_text(reason)} ({count})" for reason, count in causes)}. '
             'Isinya ada di Aktivitas.'
         )
+    if priorities:
+        parts.append('Cek dulu di Aktivitas, bagian Tim saya:\n\n' + '\n'.join(f'- {line}' for line in priorities))
     # Division heads also read what other divisions share, but the note is about what they can act on.
     theirs = [row for row in blockers if row['may_answer']]
     facts = {

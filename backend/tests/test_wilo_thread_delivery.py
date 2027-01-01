@@ -58,6 +58,18 @@ async def _check_multiple_after_restart():
         assert {call.kwargs['target']['id'] for call in office.push.await_args_list} == {first['thread_id'], second['thread_id']}
 
 
+async def _crash_before_push(delivery, office):
+    # The process ends after the reply commits but before it starts the push.
+    reload = AsyncMock(side_effect=asyncio.CancelledError)
+    with patch.object(delivery, 'reload_wilo_chat', reload):
+        try:
+            await delivery.recover_thread_deliveries(office.app)
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError('Expected the worker to stop before push')
+
+
 async def _check_crash_after_reply():
     from open_webui.utils import wilo_threads as delivery
 
@@ -70,14 +82,7 @@ async def _check_crash_after_reply():
 
         now = time_ns() + 1_000_000_000
         with patch.object(delivery, 'time_ns', side_effect=lambda: now):
-            # The process ends after the reply commits but before it starts the push.
-            with patch.object(delivery, 'reload_wilo_chat', AsyncMock(side_effect=asyncio.CancelledError)):
-                try:
-                    await delivery.recover_thread_deliveries(office.app)
-                except asyncio.CancelledError:
-                    pass
-                else:
-                    raise AssertionError('Expected the worker to stop before push')
+            await _crash_before_push(delivery, office)
             assert await office.came_back() == [result(job, ANSWER)]
             [*_, reply] = await office.messages(office.wilo['alice'])
             assert office.push.await_count == 0
@@ -98,38 +103,58 @@ async def _check_waiting_after_restart():
     async with Office() as office:
         release = asyncio.Event()
         with patch.object(office.erp, 'approval_required_tools', {'query_dataset'}):
-            job = await office.hand_over(release, call('erp_query_dataset'), REPORT, task=JOB, title=TITLE)
+            tools = [call('erp_query_dataset', dataset=name) for name in ('invoice', 'payment')]
+            job = await office.hand_over(release, tools, REPORT, task=JOB, title=TITLE)
             await office.stop_followers()
             release.set()
             assert (await office.finished(job))['status'] == 'waiting'
-        thread = job['thread_id']
-        waiting = f'{link(job)} butuh persetujuan kamu dulu.'
-        now = time_ns() + 1_000_000_000
-        with patch.object(delivery, 'time_ns', side_effect=lambda: now):
-            await delivery.recover_thread_deliveries(office.app)
-            now += 1_000_000_000
-            await delivery.recover_thread_deliveries(office.app)
-            assert await office.came_back() == [waiting] and office.push.await_count == 1
-
+            thread = job['thread_id']
             pending = (await office.messages(thread))[-1]
-            approval = next(item for item in pending['output'] if item.get('name') == 'erp_query_dataset')
-            response = await office.request(
-                'POST', f'/chats/{thread}/messages/{pending["id"]}/resolve',
-                json={'call_id': approval['call_id'], 'action': 'reject'},
-            )
-            assert response.status_code == 200, response.text
-            assert (await office.finished(job))['status'] == 'done'
-            await office.chats.upsert_message_to_chat_by_id_and_message_id(
-                thread, pending['id'], {'sources': [{'source': {'type': CITATION_TYPE, 'id': 'fixture'}}]},
-            )
-            now += 1_000_000_000
-            await delivery.recover_thread_deliveries(office.app)
-            await delivery.recover_thread_deliveries(office.app)
+            first, second = [item['call_id'] for item in pending['output'] if item.get('name') == 'erp_query_dataset']
+            resolve = f'/chats/{thread}/messages/{pending["id"]}/resolve'
+
+            def reject(call_id, user='alice'):
+                return office.request('POST', resolve, user, json={'call_id': call_id, 'action': 'reject'})
+
+            def target(call_id):
+                return {'kind': 'approval', 'thread_id': thread, 'id': pending['id'], 'call_id': call_id}
+
+            waiting = f'{link(job)} butuh persetujuan kamu dulu.'
+            now = time_ns() + 1_000_000_000
+            with patch.object(delivery, 'time_ns', side_effect=lambda: now):
+                await _crash_before_push(delivery, office)
+                assert await office.came_back() == [waiting] and office.push.await_count == 0
+                now += 60_000_000_000
+                await asyncio.gather(*(delivery.recover_thread_deliveries(office.app) for _ in range(2)))
+                assert [sent.kwargs['target'] for sent in office.push.await_args_list] == [target(first)]
+
+                assert (await reject(first, 'bob')).status_code == 404
+                response = await reject(first)
+                assert response.status_code == 200, response.text
+                assert (await office.finished(job))['status'] == 'waiting'
+                now += 1_000_000_000
+                await delivery.recover_thread_deliveries(office.app)
+                now += 1_000_000_000
+                await delivery.recover_thread_deliveries(office.app)
+                assert await office.came_back() == [waiting]
+                assert [sent.kwargs['target'] for sent in office.push.await_args_list] == [target(first), target(second)]
+                assert (await reject(first)).status_code == 409
+
+                response = await reject(second)
+                assert response.status_code == 200, response.text
+                assert (await office.finished(job))['status'] == 'done'
+                await office.chats.upsert_message_to_chat_by_id_and_message_id(
+                    thread, pending['id'], {'sources': [{'source': {'type': CITATION_TYPE, 'id': 'fixture'}}]},
+                )
+                now += 1_000_000_000
+                await delivery.recover_thread_deliveries(office.app)
+                await delivery.recover_thread_deliveries(office.app)
 
         # The answer stays with its citations. The employee still gets the link and the final alert.
         assert await office.came_back() == [waiting, f'{link(job)} udah selesai.']
-        assert office.push.await_count == 2
-        assert all(call.kwargs['target'] == {'kind': 'thread', 'id': thread} for call in office.push.await_args_list)
+        assert [sent.kwargs['target'] for sent in office.push.await_args_list] == [
+            target(first), target(second), {'kind': 'thread', 'id': thread},
+        ]
 
 
 async def _check_removed_after_restart():
@@ -149,25 +174,34 @@ async def _check_removed_after_restart():
     async with Office() as office:
         async with async_engine.begin() as connection:
             await connection.run_sync(use_migration)
-        release = asyncio.Event()
+        release, pause = asyncio.Event(), asyncio.Event()
         revoked = await office.hand_over(release, REPORT, task=JOB, title=TITLE)
         deleted = await office.hand_over(release, 'Tidak perlu lagi.', task='Cek ongkir')
-        await office.stop_followers()
-        release.set()
-        await office.finished(revoked)
-        await office.finished(deleted)
-        assert (await office.request('DELETE', f'/chats/{deleted["thread_id"]}')).status_code == 200
-        async with office.db() as db:
-            assert await db.get(WiloThreadDelivery, (deleted['thread_id'], deleted['after'])) is None
-            (await db.get(Model, 'wilo')).is_active = False
-            await db.commit()
-        with patch.object(delivery, 'time_ns', return_value=time_ns() + 1_000_000_000):
+        with patch.object(office.erp, 'approval_required_tools', {'query_dataset'}):
+            pending = await office.hand_over(pause, call('erp_query_dataset'), task='Cek jadwal kapal')
+            await office.stop_followers()
+            pause.set()
+            assert (await office.finished(pending))['status'] == 'waiting'
+        waiting = f'{link(pending)} butuh persetujuan kamu dulu.'
+        now = time_ns() + 1_000_000_000
+        with patch.object(delivery, 'time_ns', side_effect=lambda: now):
+            await _crash_before_push(delivery, office)
+            assert await office.came_back() == [waiting] and office.push.await_count == 0
+            release.set()
+            await office.finished(revoked)
+            await office.finished(deleted)
+            assert (await office.request('DELETE', f'/chats/{deleted["thread_id"]}')).status_code == 200
+            async with office.db() as db:
+                assert await db.get(WiloThreadDelivery, (deleted['thread_id'], deleted['after'])) is None
+                (await db.get(Model, 'wilo')).is_active = False
+                await db.commit()
+            now += 60_000_000_000
             await delivery.recover_thread_deliveries(office.app)
             async with office.db() as db:
                 (await db.get(Model, 'wilo')).is_active = True
                 await db.commit()
             await delivery.recover_thread_deliveries(office.app)
-        assert not await office.came_back() and office.push.await_count == 0
+        assert await office.came_back() == [waiting] and office.push.await_count == 0
 
 
 async def _check():

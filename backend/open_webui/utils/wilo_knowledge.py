@@ -24,7 +24,7 @@ from open_webui.models.wilo_knowledge import WiloKnowledgeSource as Source
 from open_webui.models.wilo_knowledge import WiloKnowledgeTerm as Term
 from open_webui.utils.misc import calculate_sha256_string
 from sqlalchemy import and_, case, delete, func, insert, or_, select, tuple_, update
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import aliased, defer
 
 CITATION_TYPE = 'wilo_knowledge'
 _WIB = ZoneInfo('Asia/Jakarta')
@@ -48,6 +48,7 @@ _STOP = frozenset(
     'kok bagaimana kapan kenapa mau of pada saya supaya the to untuk wilo yang ya boleh berapa tentang'.split()
 )
 _CONTENT = File.data['content'].as_string()
+_Anchor = aliased(Revision, name='wilo_native_revision')
 
 
 def _trusted_sources(value):
@@ -99,16 +100,32 @@ def _memberships():
     ).correlate(Revision)
 
 
-def _same_file():
-    return _memberships().where(
+def _native_anchor():
+    return select(_Anchor.id).where(
+        _Anchor.id == Revision.anchor_revision_id, _Anchor.anchor_revision_id.is_(None),
+        _Anchor.collection_id == Revision.collection_id, _Anchor.owner_id == Revision.owner_id,
+        _Anchor.membership_id == Revision.membership_id, _Anchor.file_id == Revision.file_id,
+    ).correlate(Revision)
+
+
+def _same_file(*, ready=False):
+    # An amendment has its own immutable hash. Check the native file against the ingested snapshot instead.
+    native = _CONTENT == Revision.text
+    anchored = _native_anchor().where(_CONTENT == _Anchor.text).correlate(Revision, File)
+    membership = _memberships().where(
         _public_file(), File.filename == Revision.title,
-        KnowledgeFile.directory_id.is_not_distinct_from(Revision.directory_id), _CONTENT == Revision.text,
+        KnowledgeFile.directory_id.is_not_distinct_from(Revision.directory_id),
     )
+    if ready:
+        native = and_(native, File.hash == Revision.content_hash)
+        anchored = anchored.where(File.hash == _Anchor.content_hash)
+        membership = membership.where(_ready_file())
+    return membership.where(or_(and_(Revision.anchor_revision_id.is_(None), native), anchored.exists()))
 
 
 def _live_revision():
     # Ingestion commits text and hash separately. A same-second write must not expose the old approval.
-    return _same_file().where(_ready_file(), File.hash == Revision.content_hash).exists()
+    return _same_file(ready=True).exists()
 
 
 async def _readable_collection(db, user_id):
@@ -343,7 +360,10 @@ async def _related(db, revision):
         Revision.id != revision.id, Revision.observed.is_(True),
         Revision.status.in_(_OPEN), _live_revision(),
     ).order_by((Revision.status == 'approved').desc(), Revision.created_at, Revision.id).limit(1)
-    duplicate = await db.scalar(related.where(Revision.content_hash == revision.content_hash))
+    anchor_hash = _native_anchor().with_only_columns(_Anchor.content_hash).scalar_subquery()
+    duplicate = await db.scalar(related.where(or_(
+        Revision.content_hash == revision.content_hash, anchor_hash == revision.content_hash,
+    )))
     conflict = await db.scalar(related.where(
         Revision.policy_key == revision.policy_key, Revision.content_hash != revision.content_hash,
     ))
@@ -443,6 +463,43 @@ async def _index_approval(db, revision):
         ])
 
 
+async def _lock_revision_files(db, revision_ids):
+    # Hold native memberships and files until the review commits.
+    await db.execute(
+        select(File.id).join(KnowledgeFile, File.id == KnowledgeFile.file_id)
+        .join(Revision, Revision.membership_id == KnowledgeFile.id)
+        .where(Revision.id.in_(revision_ids))
+        .order_by(File.id).with_for_update(of=(File, KnowledgeFile))
+    )
+
+
+async def _approve_amendment(db, prior, before, after, user_id, reason):
+    if not before or not after or before == after or prior.text.count(before) != 1:
+        raise HTTPException(409, _CHANGED)
+    text = prior.text.replace(before, after, 1)
+    digest = calculate_sha256_string(text)
+    scope = (Revision.collection_id == prior.collection_id, Revision.owner_id == user_id)
+    if await db.scalar(_revisions().with_only_columns(Revision.id).where(
+        *scope, Revision.id != prior.id, Revision.content_hash == digest, *_current()
+    ).limit(1)):
+        raise HTTPException(409, 'Sudah ada revisi resmi dengan isi yang sama.')
+    version = await db.scalar(select(func.max(Revision.version)).where(*scope, Revision.policy_key == prior.policy_key))
+    now = int(time())
+    amendment = Revision(
+        id=str(uuid4()), collection_id=prior.collection_id, owner_id=user_id,
+        membership_id=prior.membership_id, file_id=prior.file_id, directory_id=prior.directory_id, title=prior.title,
+        policy_key=prior.policy_key, version=version + 1, content_hash=digest, text=text, status='approved',
+        observed=True, created_at=now, updated_at=now, decided_by=user_id, decided_at=now, reason=reason,
+        replaces_revision_id=prior.id, anchor_revision_id=prior.anchor_revision_id or prior.id,
+    )
+    _ended(prior, 'superseded', 'replaced', user_id, reason)
+    await _close_index(db, [prior.id])
+    db.add(amendment)
+    await db.flush()
+    await _index_approval(db, amendment)
+    return amendment.id
+
+
 async def decide_revision(user_id, revision_id, decision, replace_id, reason):
     async with get_async_db() as db:
         collection_id = await _owned_revision_collection(db, user_id, revision_id)
@@ -452,13 +509,7 @@ async def decide_revision(user_id, revision_id, decision, replace_id, reason):
         source = await db.get(Source, collection_id)
         if not source or not source.enabled or source.owner_id != user_id:
             raise HTTPException(409, _CHANGED)
-        # Hold both native memberships and file rows until the review commits.
-        await db.execute(
-            select(File.id).join(KnowledgeFile, File.id == KnowledgeFile.file_id)
-            .join(Revision, Revision.membership_id == KnowledgeFile.id)
-            .where(Revision.collection_id == collection_id, Revision.id.in_([revision_id, replace_id or revision_id]))
-            .order_by(File.id).with_for_update(of=(File, KnowledgeFile))
-        )
+        await _lock_revision_files(db, [revision_id, replace_id or revision_id])
         await _reconcile(db, source)
         row = (await db.execute(_revisions().add_columns(_live_revision()).where(Revision.id == revision_id))).one()
         revision = row[0]

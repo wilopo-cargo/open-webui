@@ -42,8 +42,11 @@ async def notify_pending_approval(user_id: str, chat_id: str, message_id: str, o
     from open_webui.utils.wilo_push import send_native_push
 
     for item in pending_tool_calls(output):
-        if item.get('status') == 'pending' and not item.get('approved'):
-            call_id = item.get('call_id') or item['id']
+        call_id = item.get('call_id') or item.get('id')
+        if (
+            call_id and item.get('status') in {'pending', 'requires_approval'}
+            and not item.get('approved') and not item.get('hidden') and item.get('agent_resolution') is None
+        ):
             await send_native_push(
                 user_id, f'wilo.approval:{message_id}:{call_id}', route='decisions',
                 target={'kind': 'approval', 'id': message_id, 'call_id': call_id},

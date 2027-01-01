@@ -123,6 +123,17 @@ async def automation_worker_loop(app) -> None:
     await scheduler_worker_loop(app)
 
 
+async def _review_company_policies(app):
+    from open_webui.utils.wilo_knowledge import reconcile_due_sources
+    from open_webui.utils.wilo_policy import review_due_policies
+
+    try:
+        await reconcile_due_sources()
+        await review_due_policies(app)
+    except Exception as error:
+        log.warning('Scheduler: Wilo policy review failed: %s', type(error).__name__)
+
+
 async def scheduler_worker_loop(app) -> None:
     """Unified background scheduler for all time-based work.
 
@@ -140,6 +151,7 @@ async def scheduler_worker_loop(app) -> None:
         SCHEDULER_POLL_INTERVAL,
     )
     next_scheduler_poll = 0.0
+    next_wilo_cleanup = 0.0
 
     while True:
         try:
@@ -165,6 +177,10 @@ async def scheduler_worker_loop(app) -> None:
                 for chat_id, claim_id in await claim_due_wilo_briefs(time.time_ns()):
                     asyncio.create_task(execute_wilo_brief(app, chat_id, claim_id))
 
+                from open_webui.utils.wilo_daily import deliver_evening_briefs
+
+                asyncio.create_task(deliver_evening_briefs(app))
+
                 from open_webui.utils.wilo_reminders import deliver_reminders
 
                 asyncio.create_task(deliver_reminders(app))
@@ -181,9 +197,11 @@ async def scheduler_worker_loop(app) -> None:
 
                 asyncio.create_task(check_due_requests(app))
 
-                from open_webui.utils.wilo_knowledge import reconcile_due_sources
+                asyncio.create_task(_review_company_policies(app))
 
-                asyncio.create_task(reconcile_due_sources())
+                from open_webui.utils.wilo_signals import check_policy_answers, cleanup_policy_checks
+
+                asyncio.create_task(check_policy_answers(app))
 
                 from open_webui.utils.wilo_review import review_quiet_chats
 
@@ -200,6 +218,15 @@ async def scheduler_worker_loop(app) -> None:
                 from open_webui.utils.wilo_alerts import check_new_mail
 
                 asyncio.create_task(check_new_mail(app))
+
+                if now >= next_wilo_cleanup:
+                    from open_webui.utils.wilo_impact import cleanup_impact
+
+                    async with get_async_db() as db:
+                        await cleanup_impact(db=db)
+                        await cleanup_policy_checks(db)
+                        await db.commit()
+                    next_wilo_cleanup = now + 3600
             except Exception:
                 log.warning('Scheduler: Wilo poll failed')
 

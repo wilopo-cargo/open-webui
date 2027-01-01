@@ -47,7 +47,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
-from open_webui.routers import wilo_knowledge, wilo_push, wilo_threads
+from open_webui.routers import wilo_impact, wilo_knowledge, wilo_push, wilo_signals, wilo_threads
 from open_webui.runs import (
     get_response_streams_by_chat_id,
     has_active_runs,
@@ -101,10 +101,11 @@ from open_webui.utils.wilo_blockers import (
     share_blocker,
     shareable,
 )
+from open_webui.utils.wilo_daily import daily_view, visible_follow_ups
 from open_webui.utils.wilo_numbers import answer_proposal, numbers_view
 from open_webui.utils.wilo_reminders import ActivityError, mutate_follow_ups
 from open_webui.utils.wilo_sources import Verdict, judge_item
-from open_webui.utils.wilo_targets import COMPANY_KEY, exclude_case, teams_view
+from open_webui.utils.wilo_targets import COMPANY_KEY, exclude_case, team_activity, teams_view
 from open_webui.utils.wilo_threads import thread_state, threads_on
 from open_webui.utils.wilo_tips import (
     TIPS_KEY,
@@ -982,8 +983,10 @@ async def get_user_chat_list_by_user_id(
     return await add_active_state_to_chat_list(request, chats, db=db)
 
 
+router.include_router(wilo_impact.router)
 router.include_router(wilo_knowledge.router)
 router.include_router(wilo_push.router)
+router.include_router(wilo_signals.router)
 router.include_router(wilo_threads.router)
 
 
@@ -1021,7 +1024,9 @@ async def _wilo_status(request, user, model, state, queue_first):
         'capabilities': {
             'activity': True,
             'reminders': True,
+            'impact': True,
             'knowledge': knowledge_configured(),
+            'policy_signals': knowledge_configured(),
             'requests': requests and 'erp' in connections,
             'threads': await threads_on(user.id),
             'blockers': company and bool(settings.get(BLOCKERS_KEY)),
@@ -1174,15 +1179,20 @@ async def get_wilo_activity(
     request: Request, response: Response, teams: bool = False, user=Depends(get_verified_user)
 ):
     chat, model = await _wilo_access(request, response, user)
-    activity = {**_activity_view(chat), 'requests': await requests_view(user, model)}
-    if not teams:
-        return activity
-    # Counts everyone in the teams this person leads, so the dialog asks for it once and not every few seconds.
-    return {
-        **activity, 'teams': await teams_view(user.id), 'numbers': await numbers_view(user.id),
-        'push': await push_view(user.id), 'alerts': bool(await Config.get(ALERTS_KEY)), 'actions': await actions_view(user.id),
-        'rules': await rules_view(user.id), 'questions': await questions_view(user.id), **await _shared_view(user.id),
+    activity = {
+        **_activity_view(chat), 'requests': await requests_view(user, model),
+        'questions': await questions_view(user.id), 'blockers': await blockers_view(user.id),
     }
+    if teams:
+        # Count the leader's teams only when opening the full view, not on every brief poll.
+        activity.update(
+            await team_activity(user.id, activity['blockers']),
+            numbers=await numbers_view(user.id), tips=await tips_view(user.id),
+            push=await push_view(user.id), alerts=bool(await Config.get(ALERTS_KEY)),
+            actions=await actions_view(user.id), rules=await rules_view(user.id),
+        )
+    activity['daily'] = await daily_view(user, model, chat, activity, request=request)
+    return activity
 
 
 async def _shared_view(user_id: str) -> dict:
@@ -1439,13 +1449,15 @@ async def update_wilo_activity(
     request: Request, response: Response, form: WiloAddItem | WiloSetDone | WiloRemoveItem | WiloSetReminder,
     user=Depends(get_verified_user),
 ):
-    owner_chat, _ = await _wilo_access(request, response, user)
+    owner_chat, model = await _wilo_access(request, response, user)
     async with Chats._chat_transaction(owner_chat.id) as (_, chat):
         try:
             mutate_follow_ups(chat, user.id, form.model_dump(), now=time.time_ns() // NS)
         except ActivityError as error:
             raise _wilo_error(error.status, ERROR_MESSAGES.NOT_FOUND if error.status == 404 else str(error)) from None
-        return _activity_view(chat)
+        activity = _activity_view(chat)
+    activity['items'] = await visible_follow_ups(user, model, chat, activity['items'])
+    return activity
 
 
 @router.post('/wilo/brief')

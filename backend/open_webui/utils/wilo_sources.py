@@ -14,7 +14,7 @@ from sqlalchemy import or_, select, update
 
 from open_webui.env import V3_URL
 from open_webui.internal.db import get_async_db
-from open_webui.models.chats import Chat
+from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.users import User
 from open_webui.models.wilo import WiloEmployee, WiloItem
@@ -143,15 +143,34 @@ async def read_sources(client, specs: list[dict], user_id: str) -> WorkItems | N
 
 
 async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
-    """Replace each source that ERP could read. A failed one keeps what it had."""
-    async with get_async_db() as db:
+    """Replace each readable source and record checks even when no work was returned."""
+    async with Chats._chat_transaction(_wilo_chat_id(user_id)) as (db, chat):
         employee = await db.get(WiloEmployee, user_id)
-        if not employee or employee.erp_employee_id != answer.employee_id:
+        if not is_owner_wilo_chat(chat, user_id) or not employee or employee.erp_employee_id != answer.employee_id:
             return  # The account is gone, or this V3 login belongs to someone else.
+        activity = chat.meta.get('wilo_activity', {})
+        previous = activity.get('source_checks', {})
+        checks = dict(previous.get('checks', {})) if previous.get('employee_id') == answer.employee_id else {}
         for part in answer.sources:
-            if part.status == 'failed':
-                log.warning('Wilo: %s could not be read', part.source)
+            if part.status != 'ok':
+                prior_check = checks.get(part.source, {}).get('checked_at')
+                checks[part.source] = {
+                    'at': now,
+                    'status': 'unavailable' if part.status == 'failed' else 'off',
+                    'checked_at': prior_check if part.status == 'failed' else None,
+                }
+                if part.status == 'failed':
+                    log.warning('Wilo: %s could not be read', part.source)
+                    continue
+                await db.execute(
+                    update(WiloItem)
+                    .where(WiloItem.user_id == user_id, WiloItem.source_key.startswith(f'{part.source}:'), WiloItem.status == 'open')
+                    .values(status='removed', done_at=None)
+                )
                 continue
+            checks[part.source] = {
+                'at': now, 'checked_at': now, 'status': 'partial' if part.truncated or part.kept else 'ready',
+            }
             saved = {item.source_key: item for item in await db.scalars(
                 select(WiloItem).where(WiloItem.user_id == user_id, WiloItem.source_key.startswith(f'{part.source}:'))
             )}
@@ -176,7 +195,9 @@ async def save_sources(user_id: str, answer: WorkItems, now: int) -> None:
                 gone = not part.truncated or item.data['record_id'] in records
                 if key not in seen and not key.startswith(kept) and item.status == 'open' and gone:
                     item.status, item.done_at = 'done', now
-        await db.commit()
+        chat.meta = {**chat.meta, 'wilo_activity': {
+            **activity, 'source_checks': {'employee_id': answer.employee_id, 'checks': checks},
+        }}
 
 
 def _title(source: Source, row: _Item) -> str:
@@ -245,7 +266,9 @@ def sources_view(items, modes: dict[str, Mode], now: datetime) -> list[dict]:
             'rows': [
                 {
                     'id': item.id, 'title': item.title, 'note': _note(name, item.data, now.date()),
-                    'url': _link(name, item), 'verdict': item.verdict,
+                    'url': _link(name, item), 'verdict': item.verdict, 'checked_at': item.last_seen_at,
+                    **({'due': item.data['date']} if name in ('invoice_due', 'invoice_overdue', 'deal_late') else {}),
+                    **({'affected': item.data['count']} if name in ('container_arrived', 'container_delayed') else {}),
                 }
                 for item in sorted(rows, key=lambda item: -(item.told_at or 0))[
                     : _ROWS if modes[name] == 'shadow' else SOURCES[name].most

@@ -334,21 +334,26 @@ def _migration():
     import sqlalchemy as sa
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
-    from open_webui.models.wilo_knowledge import WiloKnowledgeRevision, WiloKnowledgeSource, WiloKnowledgeTerm
+    from open_webui.models.wilo_knowledge import WiloKnowledgeRevision, WiloKnowledgeSource, WiloKnowledgeTerm, WiloPolicyReview
 
-    path = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions/d3a8c2b01f75_add_wilo_knowledge.py'
-    spec = importlib.util.spec_from_file_location('wilo_knowledge_revision', path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
+    versions = Path(__file__).resolve().parents[1] / 'open_webui/migrations/versions'
+    migrations = []
+    for filename in ('d3a8c2b01f75_add_wilo_knowledge.py', '17d183a1b5c2_add_wilo_policy_review.py'):
+        spec = importlib.util.spec_from_file_location(Path(filename).stem, versions / filename)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+        migrations.append(migration)
     engine = sa.create_engine('sqlite://')
     with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
         db.execute(sa.text('CREATE TABLE knowledge (id TEXT PRIMARY KEY)'))
         db.execute(sa.text("INSERT INTO knowledge VALUES ('existing')"))
-        migration.upgrade()
-        for model in (WiloKnowledgeSource, WiloKnowledgeRevision, WiloKnowledgeTerm):
+        for migration in migrations:
+            migration.upgrade()
+        for model in (WiloKnowledgeSource, WiloKnowledgeRevision, WiloKnowledgeTerm, WiloPolicyReview):
             table = model.__table__
             assert set(table.columns.keys()) == {c['name'] for c in sa.inspect(db).get_columns(table.name)}
-        migration.downgrade()
+        for migration in reversed(migrations):
+            migration.downgrade()
         assert db.scalar(sa.text('SELECT id FROM knowledge')) == 'existing'
     engine.dispose()
 
@@ -361,7 +366,7 @@ async def _check():
     await async_engine.dispose()
 
 
-if __name__ == '__main__':
+def _isolated(check, *, sources=f'{OFFICIAL}:alice,external:alice', migrate=None):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     with tempfile.TemporaryDirectory(prefix='open-webui-wilo-knowledge-') as directory:
         static_dir = Path(directory) / 'static'
@@ -376,8 +381,13 @@ if __name__ == '__main__':
             'OAUTH_SESSION_TOKEN_ENCRYPTION_KEY': os.urandom(32).hex(), 'LICENSE_BLOB_PATH': '',
             'ENV': 'test', 'OFFLINE_MODE': 'true', 'USE_SLIM_DOCKER': 'true',
             'ENABLE_FUNCTIONS': 'false', 'ENABLE_TOOLS': 'false', 'ENABLE_TOOL_SERVERS': 'true', 'ENABLE_OTEL': 'false',
-            'WILO_KNOWLEDGE_SOURCES': f'{OFFICIAL}:alice,external:alice',
+            'WILO_KNOWLEDGE_SOURCES': sources,
             'REDIS_URL': '', 'WEBSOCKET_REDIS_URL': '', 'WEBSOCKET_MANAGER': '', 'GLOBAL_LOG_LEVEL': 'ERROR',
         })
-        _migration()
-        asyncio.run(_check())
+        if migrate:
+            migrate()
+        asyncio.run(check())
+
+
+if __name__ == '__main__':
+    _isolated(_check, migrate=_migration)

@@ -89,7 +89,10 @@ async def download_db(user=Depends(get_admin_user), path: str = Depends(_snapsho
     from open_webui.models.chats import wilo_chat_scope
     from open_webui.models.feedbacks import feedback_wilo_scope
     from open_webui.models.wilo import WiloAction, WiloBlocker, WiloItem, WiloNumber, WiloQuestion, WiloTip
+    from open_webui.models.wilo_impact import WiloImpactFeedback
+    from open_webui.models.wilo_knowledge import WiloKnowledgeRevision, WiloPolicyReview
     from open_webui.models.wilo_push import WiloPushDevice, WiloPushEvent
+    from open_webui.models.wilo_signals import WiloPolicyCheck
     from open_webui.models.wilo_thread_delivery import WiloThreadDelivery
     from sqlalchemy import exists, select
     from sqlalchemy.ext.asyncio import create_async_engine
@@ -108,8 +111,12 @@ async def download_db(user=Depends(get_admin_user), path: str = Depends(_snapsho
             | exists().where(WiloNumber.set_by != user.id)
             | exists().where(WiloAction.user_id != user.id)
             | exists().where(WiloQuestion.id.is_not(None))
+            | exists().where(WiloImpactFeedback.user_id != user.id)
+            | exists().where(WiloKnowledgeRevision.owner_id != user.id)
+            | exists().where(WiloPolicyReview.requested_by != user.id)
             | exists().where(WiloPushDevice.user_id != user.id)
             | exists().where(WiloPushEvent.user_id != user.id)
+            | exists().where(WiloPolicyCheck.user_id != user.id)
             | exists().where(WiloThreadDelivery.user_id != user.id)
         )
         if await db.scalar(select(private)):
