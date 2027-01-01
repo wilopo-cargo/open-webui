@@ -179,6 +179,63 @@ async def _priorities():
             resolve.assert_not_awaited()
 
 
+async def _team_shortcuts():
+    from open_webui.models.config import Config
+    from open_webui.models.teams import Team, TeamMember
+
+    async with World() as world:
+        now = int(START.timestamp())
+        async with world.db() as db:
+            for id, parent_id, name, archived_at in (
+                ('outside', None, 'Sales', None),
+                ('company', 'outside', 'Wilopo', None),
+                ('finance', 'company', 'Finance', None),
+                ('billing', 'finance', 'Tagihan', None),
+                ('receivables', 'billing', 'Piutang', None),
+                ('payables', 'finance', 'Utang', None),
+                ('operations', 'company', 'Operations', None),
+                ('archived', 'company', 'Account Coordinator', now),
+            ):
+                db.add(Team(id=id, parent_id=parent_id, user_id='admin', name=name, archived_at=archived_at,
+                            created_at=now, updated_at=now))
+                await db.flush()
+            db.add_all(
+                TeamMember(id=f'{team}-{user}', team_id=team, user_id=user, role=role, status=status,
+                           created_at=now, updated_at=now)
+                for team, user, role, status in (
+                    ('finance', 'alice', 'owner', 'joined'),
+                    ('receivables', 'alice', 'member', 'joined'),
+                    ('receivables', 'bob', 'member', 'joined'),
+                    ('finance', 'bob', 'owner', 'invited'),
+                    ('outside', 'bob', 'owner', 'joined'),
+                    ('archived', 'bob', 'owner', 'joined'),
+                    ('company', 'carol', 'owner', 'joined'),
+                )
+            )
+            await db.commit()
+        await Config.upsert({'wilo.team': 'company'})
+        assert (await world.request('POST', '/chats/wilo/start', 'carol')).status_code == 200
+
+        member = (await _activity(world, 'bob'))['daily']
+        assert member['teams'] == [{'id': 'receivables', 'name': 'Piutang', 'role': 'member'}]
+        division_shortcuts = {'Cek invoice', 'Cek tindak lanjut customer', 'Cek permintaan ke tim lain', 'Cek pengiriman'}
+        member_labels = {action['label'] for action in member['quick_actions']}
+        assert member_labels & division_shortcuts == {'Cek invoice'}
+        assert 'Cek hambatan tim' not in member_labels
+
+        leader = (await _activity(world, 'alice'))['daily']
+        assert leader['teams'] == [
+            {'id': 'finance', 'name': 'Finance', 'role': 'leader'},
+            {'id': 'receivables', 'name': 'Piutang', 'role': 'leader'},
+        ]
+        assert {'Cek invoice', 'Cek hambatan tim'} <= {action['label'] for action in leader['quick_actions']}
+
+        owner = (await _activity(world, 'carol'))['daily']
+        assert owner['teams'] == [{'id': 'company', 'name': 'Wilopo', 'role': 'leader'}]
+        owner_labels = {action['label'] for action in owner['quick_actions']}
+        assert 'Cek hambatan tim' in owner_labels and not owner_labels & division_shortcuts
+
+
 async def _evening():
     from open_webui.models.chat_messages import ChatMessages
     from open_webui.models.chats import Chat, _wilo_chat_id
@@ -243,6 +300,7 @@ async def _check():
     from open_webui.internal.db import async_engine
 
     await _priorities()
+    await _team_shortcuts()
     await _evening()
     await async_engine.dispose()
 

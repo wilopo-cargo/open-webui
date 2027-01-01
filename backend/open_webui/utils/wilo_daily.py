@@ -14,7 +14,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.teams import JOINED, Team, TeamMember, descendant_teams
+from open_webui.models.teams import JOINED, Team, TeamMember, ancestor_teams, descendant_teams
 from open_webui.models.wilo import WiloEmployee, WiloItem
 from open_webui.runs import has_active_runs
 from open_webui.utils import wilo
@@ -276,20 +276,49 @@ async def _google(request, user, model, chat, now, day=None):
 
 
 async def _teams(user_id):
-    company_id = await Config.get(COMPANY_KEY)
-    stmt = select(Team.id, Team.name, Team.parent_id, TeamMember.role).join(TeamMember).where(
-        TeamMember.user_id == user_id, JOINED, Team.archived_at.is_(None), Team.deleted_at.is_(None),
-    ).order_by(Team.name, Team.id)
-    if company_id:
-        tree = descendant_teams([company_id])
-        stmt = stmt.where(Team.id.in_(select(tree.c.team_id)))
+    active = (Team.archived_at.is_(None), Team.deleted_at.is_(None))
     async with get_async_db() as db:
-        rows = (await db.execute(stmt)).all()
-    parents = {row.parent_id for row in rows}
+        company_id = await Config.get(COMPANY_KEY, db=db)
+        scope = ()
+        if company_id:
+            tree = descendant_teams([company_id])
+            scope = (Team.id.in_(select(tree.c.team_id)),)
+        joined = (
+            select(Team.id.label('team_id'), TeamMember.role)
+            .join(TeamMember)
+            .where(TeamMember.user_id == user_id, JOINED, *active, *scope)
+            .cte()
+        )
+        chain = ancestor_teams(select(joined.c.team_id))
+        rows = (await db.execute(
+            select(Team.id, Team.name, Team.parent_id, joined.c.role)
+            .outerjoin(joined, joined.c.team_id == Team.id)
+            .where(Team.id.in_(select(chain.c.team_id)), *active, *scope)
+            .order_by(Team.name, Team.id)
+        )).all()
+
+    by_id = {row.id: row for row in rows}
+    parents, names, memberships = set(), set(), []
+    for row in rows:
+        if row.role is None:
+            continue
+        leader = row.role == 'owner'
+        seen = {row.id}
+        if row.id != company_id:
+            names.add(row.name)
+        parent = by_id.get(row.parent_id)
+        while parent is not None and parent.id not in seen:
+            seen.add(parent.id)
+            parents.add(parent.id)
+            leader |= parent.role == 'owner'
+            if parent.id != company_id:
+                names.add(parent.name)
+            parent = by_id.get(parent.parent_id)
+        memberships.append((row, leader))
     return [
-        {'id': row.id, 'name': row.name, 'role': 'leader' if row.role == 'owner' else 'member'}
-        for row in rows if row.role == 'owner' or row.id not in parents
-    ]
+        {'id': row.id, 'name': row.name, 'role': 'leader' if leader else 'member'}
+        for row, leader in memberships if row.role == 'owner' or row.id not in parents
+    ], names
 
 
 def _status(name, label, status, checked_at=None):
@@ -525,18 +554,18 @@ def _rank(now, activity, items, mail, calendar, v3_ready, ops, talk=(), *, carry
     return [row for _, row in ranked]
 
 
-def _quick_actions(teams, priorities):
+def _quick_actions(teams, team_names, priorities):
     actions = [priorities[0]['action']] if priorities else []
-    roles = ' '.join(team['name'].casefold() for team in teams)
+    names = '\n'.join(name.casefold() for name in team_names)
     if any(team['role'] == 'leader' for team in teams):
         actions.append(_prompt('Cek hambatan tim', 'Bantu aku cek hambatan dan pertanyaan tim yang boleh aku lihat. Mana yang perlu aku tanggapi dulu?'))
-    if re.search(r'\b(?:finance|keuangan)\b', roles):
+    if re.search(r'\b(?:finance|keuangan)\b', names):
         actions.append(_prompt('Cek invoice', 'Bantu aku cek invoice yang perlu ditindaklanjuti. Urutkan dari yang paling mendesak.'))
-    if re.search(r'\b(?:account management|am|sales)\b', roles):
+    if re.search(r'\b(?:account management|am|sales)\b', names):
         actions.append(_prompt('Cek tindak lanjut customer', 'Bantu aku cek customer dan permintaan yang perlu aku tindak lanjuti. Jangan kirim pesan.'))
-    if re.search(r'\baccount coordinator\b', roles):
+    if re.search(r'\baccount coordinator\b', names):
         actions.append(_prompt('Cek permintaan ke tim lain', 'Bantu aku cek permintaan yang aku buat di V3. Mana yang masih menunggu dan perlu aku cek lagi?'))
-    if re.search(r'\b(?:operations?|ops|operasional|gudang)\b', roles):
+    if re.search(r'\b(?:operations?|ops|operasional|gudang)\b', names):
         actions.append(_prompt('Cek pengiriman', 'Bantu aku cek pengiriman dan permintaan V3. Apa yang bisa menahan pekerjaan hari ini?'))
     actions.extend((
         _prompt('Susun kerja hari ini', 'Bantu aku susun prioritas hari ini dari sumber yang boleh kamu cek.'),
@@ -569,7 +598,7 @@ async def daily_view(user, model, chat, activity, *, request=None) -> dict:
     now = _now()
     now_at = int(now.timestamp())
     private = reads_chats(model) and (chat.wilo_next_brief_at or 0) > 0
-    checked, teams, work, (_, talk) = await asyncio.gather(
+    checked, (teams, team_names), work, (_, talk) = await asyncio.gather(
         _google(request, user, model, chat, now), _teams(user.id), _work_sources(user, chat, activity, now),
         recent_talk(user, chat.id, now, True, private_only=True) if private else asyncio.sleep(0, ([], [])),
     )
@@ -592,7 +621,7 @@ async def daily_view(user, model, chat, activity, *, request=None) -> dict:
     priorities = _rank(now, rank_data, items, mail, calendar, v3_ready and not paused, ops if not paused else {}, talk if not paused else ())[:8]
     recap = chat.meta.get('wilo_evening_recap')
     return {
-        'priorities': priorities, 'quick_actions': _quick_actions(teams, priorities), 'sources': sources,
+        'priorities': priorities, 'quick_actions': _quick_actions(teams, team_names, priorities), 'sources': sources,
         'teams': teams, 'recap': {key: recap[key] for key in ('message_id', 'posted_at')} if recap else None,
     }
 
