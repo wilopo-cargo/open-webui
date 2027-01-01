@@ -6,6 +6,7 @@
 	import { getSessionUser } from '$lib/apis/auths';
 	import { connectWilo, WILO_TOOLKITS, type WiloToolkit } from '$lib/apis/chats';
 	import Spinner from '$lib/components/common/Spinner.svelte';
+	import { allowed } from '../allowed';
 
 	let toolkit: WiloToolkit;
 	let owner = '';
@@ -32,19 +33,6 @@
 		else ready = true;
 	});
 
-	function allowed(url: URL) {
-		if (url.username || url.password || url.hash || !url.searchParams.get('state')) return false;
-		if (toolkit !== 'erp') {
-			return url.origin === 'https://accounts.google.com' && url.pathname === '/o/oauth2/v2/auth';
-		}
-		// The server also matches the configured ERP issuer, endpoint, scope and callback.
-		const local = ['localhost', '127.0.0.1', '[::1]'];
-		return url.pathname === '/oauth/authorize' && (
-			url.origin === 'https://core.wilopocargo.com' ||
-			(local.includes(location.hostname) && local.includes(url.hostname) && url.protocol === 'http:')
-		);
-	}
-
 	async function connect() {
 		if (busy || !ready) return;
 		busy = true;
@@ -58,7 +46,7 @@
 			// Start OAuth here, not in the native HTTP client: the callback needs this browser's state cookie.
 			const { redirect_url } = await connectWilo(token, toolkit);
 			const destination = new URL(redirect_url);
-			if (!allowed(destination) || localStorage.token !== token) throw new Error();
+			if (!allowed(toolkit, destination, $page.url) || localStorage.token !== token) throw new Error();
 			location.assign(destination.href);
 		} catch (cause) {
 			error = cause instanceof Error && cause.cause === 409
