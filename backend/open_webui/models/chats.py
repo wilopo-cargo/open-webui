@@ -331,7 +331,9 @@ class ChatModel(BaseModel):
             return meta
         return {
             key: value for key, value in meta.items()
-            if key != 'wilo_activity' and not key.startswith(('wilo_first_', 'wilo_claim_', 'wilo_call'))
+            if key not in ('wilo_activity', 'wilo_share_statistics') and not key.startswith(
+                ('wilo_first_', 'wilo_claim_', 'wilo_call', 'wilo_evening')
+            )
         }
 
     @field_validator('variables', mode='before')
@@ -3156,9 +3158,9 @@ class ChatTable:
                 ))
                 await session.execute(delete(Chat).filter_by(id=id))
                 if wilo_owner and id == _wilo_chat_id(wilo_owner):
-                    from open_webui.models.wilo_push import delete_wilo_push
+                    from open_webui.models.wilo import delete_wilo_private_data
 
-                    await delete_wilo_push(wilo_owner, session)
+                    await delete_wilo_private_data(wilo_owner, session)
                 await session.commit()
                 await emit_changes(recipients)
 
@@ -3187,9 +3189,9 @@ class ChatTable:
                 )
                 await session.execute(delete(Chat).filter_by(id=id, user_id=user_id))
                 if id == _wilo_chat_id(user_id):
-                    from open_webui.models.wilo_push import delete_wilo_push
+                    from open_webui.models.wilo import delete_wilo_private_data
 
-                    await delete_wilo_push(user_id, session)
+                    await delete_wilo_private_data(user_id, session)
                 await session.commit()
                 await emit_changes(recipients)
 
@@ -3223,9 +3225,9 @@ class ChatTable:
                 had_wilo = await session.scalar(select(Chat.id).filter_by(id=wilo_id, user_id=user_id))
                 await session.execute(delete(Chat).filter_by(user_id=user_id))
                 if had_wilo:
-                    from open_webui.models.wilo_push import delete_wilo_push
+                    from open_webui.models.wilo import delete_wilo_private_data
 
-                    await delete_wilo_push(user_id, session)
+                    await delete_wilo_private_data(user_id, session)
                 await session.commit()
                 await emit_changes(recipients)
 

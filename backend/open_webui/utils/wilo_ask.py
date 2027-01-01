@@ -85,7 +85,9 @@ async def ask(user_id: str, to_user_id: str, text: str) -> None:
         await db.commit()
     await emit_changes(told)
     if to_user_id in told:
-        await send_native_push(to_user_id, f'wilo.question:{row.id}', route='decisions')
+        await send_native_push(
+            to_user_id, f'wilo.question:{row.id}', route='decisions', target={'kind': 'question', 'id': row.id},
+        )
 
 
 async def answer(user_id: str, question_id: str, text: str) -> bool:
@@ -111,7 +113,10 @@ async def answer(user_id: str, question_id: str, text: str) -> bool:
         await db.commit()
     await emit_changes(told)
     if row.author_id in told:
-        await send_native_push(row.author_id, f'wilo.question:{question_id}:answer', route='decisions')
+        await send_native_push(
+            row.author_id, f'wilo.question:{question_id}:answer', route='decisions',
+            target={'kind': 'question', 'id': question_id},
+        )
     return True
 
 

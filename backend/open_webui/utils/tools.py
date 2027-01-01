@@ -1191,6 +1191,11 @@ async def get_builtin_tools(
     ):
         builtin_functions.append(work_in_thread)
 
+    from open_webui.utils.wilo_followups import create_reminder, reminder_turn
+
+    if reminder_turn(request, user.get('id'), metadata):
+        builtin_functions.append(create_reminder)
+
     # Tips come up in any chat. A background run has nobody who could decide about a draft.
     from open_webui.utils.wilo_tips import MEMORY_RULE, offers_tips, team_tips
 

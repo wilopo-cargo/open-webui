@@ -9,7 +9,7 @@ import logging
 import re
 from datetime import datetime
 from itertools import dropwhile, takewhile
-from time import time
+from time import time, time_ns
 from uuid import uuid4
 
 from fastapi import Request
@@ -26,14 +26,19 @@ from open_webui.models.chats import (
 )
 from open_webui.models.config import Config
 from open_webui.models.users import UserModel
+from open_webui.models.wilo_thread_delivery import WiloThreadDelivery
 from open_webui.runs import has_active_runs
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.session_records import has_pending_tool_approval
-from open_webui.utils.wilo import WIB, idle_wilo_leaf, literal_text, reload_wilo_chat
+from open_webui.utils.tool_approval import pending_tool_calls
+from open_webui.utils.wilo import WIB, _owner_model, idle_wilo_leaf, literal_text, reload_wilo_chat
 from open_webui.utils.wilo_knowledge import is_policy_answer
 from open_webui.utils.wilo_push import send_native_push
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import aliased
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +49,11 @@ _TITLE_CHARS = 60
 _REPLY_CHARS = 1000
 _STARTING_SECONDS = 60  # Between saving a reply and its run. Without a run after that, the server stopped.
 _LOOK_SECONDS = 2
-_FOLLOW_SECONDS = 3 * 3600  # Someone can be on a call with Wilo, or leave a question in its chat open.
+_FOLLOW_SECONDS = 3 * 3600  # Recovery takes over after the live follower stops.
+_PUSH_LEASE_SECONDS = 30
+_PAUSED_SECONDS = 30
+_RECOVERY_BATCH = 25
+_FINAL = ('done', 'failed')
 _BELOW = re.compile(r'\s*(#{1,6} |\||```|-{3,}\s*$)')  # Where the details of an answer start.
 _following: dict[tuple[str, str], asyncio.Task] = {}
 # The app's own tools that only look something up. Of the connected servers, a thread gets what they mark as read-only.
@@ -223,38 +232,166 @@ async def _hand_over(request, user: UserModel, metadata: dict, task: str, title:
         'features': {name: features[name] for name in ('memory', 'web_search') if name in features},
     }
     try:
+        await _register_delivery(user.id, thread_id, after)
+        # The internal message queue preserves these IDs even when it combines several requests in one turn.
         await insert_internal_message(
             request, user, thread_id, after or None, f'<message from="{wilo_id}" title="Wilo">\n{task}\n</message>',
-            {'type': 'message'}, run,
+            {'type': 'message', 'delegation_id': _delivery_tag(after)}, run,
         )
     except BaseException:
         if new:
             await Chats.delete_chat_by_id(thread_id)
         raise
     await sio.emit('events', {'chat_id': wilo_id, 'data': {'type': 'chat:children'}}, room=f'user:{user.id}')
-    # The card and Wilo's reply follow the first answer after this message. Two jobs that a busy thread reads together
-    # share that answer.
-    if (job := (thread_id, after)) not in _following:
-        _following[job] = asyncio.create_task(_follow(redis, user.id, *job))
-        _following[job].add_done_callback(lambda _: _following.pop(job))
+    key = thread_id, after
+    if key not in _following or _following[key].done():
+        follower = _following[key] = asyncio.create_task(_follow(request.app, key))
+
+        def forget(finished):
+            if _following.get(key) is finished:
+                del _following[key]
+
+        follower.add_done_callback(forget)
     return {'started': True, 'thread_id': thread_id, 'after': after, 'title': title}
 
 
-async def _follow(redis, user_id: str, thread_id: str, after: str) -> None:
-    """Come back to Wilo's own chat when the job is done, when it failed, and when its thread waits for the person."""
-    # ponytail: only in memory, so a restart forgets it. The card still shows how the job went.
-    said = ''
+def _delivery_tag(after):
+    return f'wilo-thread:{after}'
+
+
+async def _register_delivery(user_id, thread_id, after):
+    values = {'started_at': int(time()), 'next_check_at': time_ns()}
+    async with get_async_db() as db:
+        insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else pg_insert
+        # A busy thread may get more than one request at the same anchor. They share a delivery.
+        await db.execute(insert(WiloThreadDelivery).values(
+            thread_id=thread_id, after=after, user_id=user_id, **values,
+        ).on_conflict_do_update(
+            index_elements=[WiloThreadDelivery.thread_id, WiloThreadDelivery.after],
+            set_=values,
+            where=WiloThreadDelivery.reply_id.is_(None),
+        ))
+        await db.commit()
+
+
+async def _follow(app, key) -> None:
+    from open_webui.utils.automations import _build_request
+
+    request = _build_request(app)
     try:
         async with asyncio.timeout(_FOLLOW_SECONDS):
-            while job := await thread_state(redis, user_id, thread_id, after):
-                reply = _reply(thread_id, job)
-                if reply != said and await _say(redis, user_id, reply):
-                    said = reply
-                if job['status'] not in ('running', 'waiting') and reply in ('', said):
+            while True:
+                async with get_async_db() as db:
+                    delivery = await db.get(WiloThreadDelivery, key)
+                if not delivery or delivery.next_check_at is None:
+                    return
+                if delivery.next_check_at <= time_ns() and not await _deliver(request, delivery):
                     return
                 await asyncio.sleep(_LOOK_SECONDS)
+    except TimeoutError:
+        pass  # The scheduler keeps checking the durable record.
     except Exception as error:
         log.warning('Wilo could not come back with a result: %s', type(error).__name__)
+
+
+async def recover_thread_deliveries(app) -> None:
+    """Check only due handovers, including replies whose push did not finish."""
+    from open_webui.utils.automations import _build_request
+
+    async with get_async_db() as db:
+        due = (await db.scalars(select(WiloThreadDelivery).where(
+            WiloThreadDelivery.next_check_at <= time_ns(),
+        ).order_by(WiloThreadDelivery.next_check_at).limit(_RECOVERY_BATCH))).all()
+    if due:
+        request = _build_request(app)
+        for delivery in due:
+            try:
+                await _deliver(request, delivery)
+            except Exception as error:
+                log.warning('Wilo could not recover a thread delivery: %s', type(error).__name__)
+
+
+async def _delivery_state(db, redis, delivery, *, lock_thread=False):
+    thread_id = delivery.thread_id
+    scope = select(Chat.title, Chat.current_message_id).where(Chat.id == thread_id, *_private_thread_scope(delivery.user_id))
+    thread = (await db.execute(scope.with_for_update() if lock_thread else scope)).one_or_none()
+    if not thread:
+        return delivery.reply_id, None
+
+    reply_id = delivery.reply_id
+    if not reply_id:
+        # Match the handover, not the latest reply on a branch the employee may have continued or edited.
+        # If the queue merged jobs at different anchors, only its first handover announces the shared answer.
+        origin = aliased(ChatMessage)
+        tag = _delivery_tag(delivery.after)
+        reply_id = await db.scalar(select(ChatMessage.id).join(origin, (
+            (origin.chat_id == ChatMessage.chat_id)
+            & (ChatMessage.parent_id == func.substr(origin.id, len(thread_id) + 2))
+        )).where(
+            ChatMessage.chat_id == thread_id, ChatMessage.role == 'assistant', origin.role == 'user',
+            origin.meta['internal'].as_boolean().is_(True), origin.meta['type'].as_string() == 'message',
+            or_(origin.meta['delegation_id'].as_string() == tag, origin.meta['delegation_ids'][0].as_string() == tag),
+        ).order_by(ChatMessage.created_at, ChatMessage.id).limit(1))
+
+    reply = None
+    if reply_id:
+        reply = (await db.execute(select(
+            ChatMessage.done, ChatMessage.error, ChatMessage.content, ChatMessage.output,
+            ChatMessage.sources, ChatMessage.updated_at,
+        ).where(ChatMessage.id == reply_id, ChatMessage.chat_id == thread_id))).mappings().one_or_none()
+        if reply is None:
+            return reply_id, None
+    # Resolving an old approval updates the message before it starts the next run.
+    changed_at = (reply and reply['updated_at']) or delivery.started_at
+    job = await _job_state(redis, thread_id, thread.title, changed_at, reply)
+    if job['status'] == 'waiting' and reply_id == f'{thread_id}-{thread.current_message_id}':
+        for item in pending_tool_calls(reply['output']):
+            call_id = item.get('call_id') or item.get('id')
+            if (
+                isinstance(call_id, str) and call_id and item['status'] in ('pending', 'requires_approval')
+                and item.get('approved') is not True and item.get('hidden') is not True
+                and item.get('agent_resolution') is None
+            ):
+                job['call_id'] = call_id
+                break
+    return reply_id, job
+
+
+def _next_check(seconds):
+    return time_ns() + int(seconds * 1_000_000_000)
+
+
+def _notice_status(job):
+    if not job:
+        return None
+    if call_id := job.get('call_id'):
+        return f'waiting:{call_id}'
+    return job['status'] if job['status'] in _FINAL else None
+
+
+def _needs_notice(delivery, status):
+    if status is None:
+        return False
+    if status == delivery.posted_status:
+        return delivery.push_message_id is not None
+    return delivery.posted_status not in _FINAL
+
+
+def _check_again(delivery, job):
+    if job and job['status'] != 'stopped' and delivery.posted_status not in _FINAL:
+        return _next_check(_LOOK_SECONDS)
+    return None
+
+
+async def _reschedule(delivery, next_check_at, **values):
+    async with get_async_db() as db:
+        await db.execute(update(WiloThreadDelivery).where(
+            WiloThreadDelivery.thread_id == delivery.thread_id,
+            WiloThreadDelivery.after == delivery.after,
+            WiloThreadDelivery.next_check_at == delivery.next_check_at,
+        ).values(next_check_at=next_check_at, **values))
+        await db.commit()
+    return next_check_at is not None
 
 
 def _reply(thread_id: str, job: dict) -> str:
@@ -268,18 +405,76 @@ def _reply(thread_id: str, job: dict) -> str:
     }.get(job['status'], '')
 
 
-async def _say(redis, user_id: str, reply: str) -> bool:
-    """Add a reply to Wilo's own chat. The thread wrote it, so no model is asked. False while the chat is busy."""
-    chat_id = _wilo_chat_id(user_id)
-    if not reply or await has_active_runs(redis, chat_id):
-        return False
+async def _deliver(request, delivery) -> bool:
+    """Advance one delivery. Return whether the live follower should keep checking it."""
+    redis = request.app.state.redis
+    owner, thread_id = delivery.user_id, delivery.thread_id
+    chat_id = _wilo_chat_id(owner)
+    async with get_async_db() as db:
+        reply_id, job = await _delivery_state(db, redis, delivery)
+    if not _needs_notice(delivery, _notice_status(job)):
+        return await _reschedule(delivery, _check_again(delivery, job), reply_id=reply_id, push_message_id=None)
+    if await has_active_runs(redis, chat_id):
+        return await _reschedule(delivery, _next_check(_LOOK_SECONDS), reply_id=reply_id)
+
+    _, model = await _owner_model(request, owner)
+    if not model:
+        return await _reschedule(delivery, None, reply_id=reply_id, push_message_id=None)
+
     async with Chats._chat_transaction(chat_id) as (db, chat):
-        if not is_owner_wilo_chat(chat, user_id) or (leaf := await idle_wilo_leaf(db, chat)) is False:
+        # Lock the thread before its delivery row, in the same order as a thread deletion.
+        reply_id, job = await _delivery_state(db, redis, delivery, lock_thread=True)
+        current = await db.get(WiloThreadDelivery, (thread_id, delivery.after), with_for_update=True)
+        if not current or current.next_check_at is None:
             return False
-        message_id = await Chats.append_wilo_message(db, chat, leaf, reply, int(time()))
-    await reload_wilo_chat(user_id, chat_id, message_id)
-    await send_native_push(user_id, f'wilo.thread:{message_id}', route='threads')
-    return True
+        if delivery.next_check_at != current.next_check_at:
+            return True  # Another follower already advanced the record.
+        current.reply_id = reply_id
+        if not is_owner_wilo_chat(chat, owner):
+            current.push_message_id = current.next_check_at = None
+            return False
+        if chat.wilo_next_brief_at == 0:
+            current.next_check_at = _next_check(_PAUSED_SECONDS)
+            return False
+        status = _notice_status(job)
+        if not _needs_notice(current, status):
+            current.push_message_id = None
+            current.next_check_at = _check_again(current, job)
+            return current.next_check_at is not None
+        if await has_active_runs(redis, chat_id) or (leaf := await idle_wilo_leaf(db, chat)) is False:
+            current.next_check_at = _next_check(_LOOK_SECONDS)
+            return True
+
+        waiting = job['status'] == 'waiting'
+        if current.posted_status is None or (not waiting and current.posted_status != status):
+            # The reply and its pending push commit together. A retry never appends the reply again.
+            current.push_message_id = await Chats.append_wilo_message(
+                db, chat, leaf, _reply(thread_id, job), int(time()),
+            )
+            current.posted_status = job['status']
+        elif current.push_message_id and not await db.scalar(
+            select(ChatMessage.id).where(ChatMessage.id == f'{chat_id}-{current.push_message_id}')
+        ):
+            current.posted_status = status
+            current.push_message_id = None  # The employee removed the reply before recovery.
+            current.next_check_at = _check_again(current, job)
+            return current.next_check_at is not None
+        current.next_check_at = _next_check(_PUSH_LEASE_SECONDS)
+
+    message_id = current.push_message_id
+    if message_id:
+        await reload_wilo_chat(owner, chat_id, message_id)
+    if waiting:
+        # Keep one chat notice. Each actionable call on this reply has its own push, including on recovery.
+        approval_message_id = reply_id.removeprefix(f'{thread_id}-')
+        call_id = job['call_id']
+        event_key = f'wilo.approval:{thread_id}:{approval_message_id}:{call_id}'
+        target = {'kind': 'approval', 'thread_id': thread_id, 'id': approval_message_id, 'call_id': call_id}
+    else:
+        event_key = f'wilo.thread:{message_id}'
+        target = {'kind': 'thread', 'id': thread_id}
+    await send_native_push(owner, event_key, route='threads', target=target)
+    return await _reschedule(current, _check_again(current, job), posted_status=status, push_message_id=None)
 
 
 async def thread_state(redis, user_id: str, thread_id: str, after: str) -> dict | None:

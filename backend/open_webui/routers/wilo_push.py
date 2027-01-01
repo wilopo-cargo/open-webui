@@ -4,7 +4,7 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from open_webui.models.wilo_push import push_registration, register_push, unregister_push
+from open_webui.models.wilo_push import push_destination, push_registration, register_push, unregister_push
 from open_webui.routers.mfa import MfaRoute
 from open_webui.utils.auth import bearer_security, get_human_user
 from open_webui.utils.wilo_access import WiloAccess, require_wilo
@@ -45,6 +45,26 @@ async def get_push(
 ):
     claims = _native_claims(request, bearer, access.user.id)
     return _view(*(await push_registration(access.user.id, claims['sid'])))
+
+
+class NotificationTap(BaseModel, extra='forbid'):
+    occurrence: str = Field(pattern=r'^[0-9a-f]{32}$')
+    binding_token: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+
+@router.post('/wilo/push/open')
+async def open_push(
+    form: NotificationTap,
+    request: Request,
+    access: WiloAccess = Depends(require_wilo),
+    bearer: HTTPAuthorizationCredentials | None = Depends(bearer_security),
+):
+    """Return a locator, never a snapshot of the message or permission to act on it."""
+    claims = _native_claims(request, bearer, access.user.id)
+    target = await push_destination(access.user.id, claims['sid'], form.binding_token, form.occurrence)
+    if not target:
+        raise HTTPException(404, 'Notifikasi sudah tidak tersedia.')
+    return target
 
 
 @router.put('/wilo/push')

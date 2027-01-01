@@ -36,8 +36,11 @@ class Inbox(World):
 
         self.alerts, self.urgent, self.chat_of = wilo_alerts, wilo_urgent, _wilo_chat_id
         self.mail, self.events = {'alice': [], 'bob': []}, {'alice': [], 'bob': []}
-        self.google = {user: {name: {'access_token': user, 'client_id': name} for name in ('gmail', 'googlecalendar')}
-                       for user in ('alice', 'bob')}
+        self.google = {
+            user: {name: {'access_token': user, 'client_id': name, 'owner': f'{user}-{name}'}
+                   for name in ('gmail', 'googlecalendar')}
+            for user in ('alice', 'bob')
+        }
         self.down, self.asks, self.allowed, self.changes = set(), False, BOTH, {}  # What happens while the model thinks.
         self.reads, self.asked, self.answers, self.about = [], [], {}, {'alice'}
         self.kinds = {
@@ -548,7 +551,7 @@ async def _check_plan():
         assert len((await w.seen())['spoke_at']) == 1
 
         # What it then says about an email gets the same link and warning.
-        planned = {'day': START.date().isoformat(), 'checks': [{'at': int(w.clock.time()), 'why': 'Tagihan.'}]}
+        planned = {**(await w.seen())['plan'], 'checks': [{'at': int(w.clock.time()), 'why': 'Tagihan.'}]}
         await w.edit(meta=lambda meta: {**meta, 'wilo_activity': {**meta['wilo_activity'], 'plan': planned}})
         w.gets('Tagihan', sender='rina@example.invalid', snippet='Transfer ke rekening baru.')
         await w.look(at + 30 * MINUTE)
@@ -563,7 +566,7 @@ async def _check_plan():
         w.gets('Mendesak')
         assert len(await w.look(**NOW, planned=said)) == 1 and len((await w.seen())['plan']['checks']) == 1
         for useless in ({'text': None}, {'text': 'https://jahat.test'}, 'x'):
-            planned = {'day': START.date().isoformat(), 'checks': [{'at': int(w.clock.time()), 'why': 'Penawaran.'}]}
+            planned = {**planned, 'checks': [{'at': int(w.clock.time()), 'why': 'Penawaran.'}]}
             await w.edit(meta=lambda meta: {**meta, 'wilo_activity': {**meta['wilo_activity'], 'plan': planned}})
             assert await w.look(w.clock.now + TICK, planned=useless) == [] and w.saw('planned'), useless
             assert not (await w.seen())['plan']['checks']

@@ -21,6 +21,7 @@ from open_webui.models.wilo import WiloNumber, WiloTarget
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, _eligible_servers, _owner_model, _read, _resolve_grant, literal_text
 from open_webui.utils.wilo_blockers import BlockerChanged, BlockerError, _listed, shareable
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_targets import (
     DAY, MONTHS, Company, confirm_card, day_text, load_company, load_led, names_of, percent, period_range, pick_team,
     tally, tapped,
@@ -849,4 +850,9 @@ async def _save(row: WiloNumber, versions: list[WiloNumber], today: date) -> boo
         db.add(row)
         await db.commit()
     await emit_changes(told)
+    if not row.confirmed_by:
+        await asyncio.gather(*(
+            send_native_push(reader, f'wilo.number:{row.id}', route='team', target={'kind': 'number', 'id': row.id})
+            for reader in told
+        ))
     return True

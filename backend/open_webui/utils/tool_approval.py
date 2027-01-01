@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.utils.machines import machine_id_of
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.models.chats import Chats
+from open_webui.models.chats import Chats, _wilo_chat_id
 from open_webui.models.config import Config
 from open_webui.models.users import Users
 from open_webui.socket.main import get_event_emitter
@@ -33,6 +33,25 @@ def pending_tool_calls(output):
         and (item.get('call_id') or item.get('id')) not in result_ids
         and item.get('status') in {'pending', 'queued', 'requires_approval', 'in_progress'}
     ]
+
+
+async def notify_pending_approval(user_id: str, chat_id: str, message_id: str, output: list[dict]) -> None:
+    """Only alert on the call ready for a decision. A thread has its own durable waiting notification."""
+    if not user_id or chat_id != _wilo_chat_id(user_id):
+        return
+    from open_webui.utils.wilo_push import send_native_push
+
+    for item in pending_tool_calls(output):
+        call_id = item.get('call_id') or item.get('id')
+        if (
+            call_id and item.get('status') in {'pending', 'requires_approval'}
+            and not item.get('approved') and not item.get('hidden') and item.get('agent_resolution') is None
+        ):
+            await send_native_push(
+                user_id, f'wilo.approval:{message_id}:{call_id}', route='decisions',
+                target={'kind': 'approval', 'id': message_id, 'call_id': call_id},
+            )
+            break
 
 
 def tool_continuation():
@@ -237,6 +256,8 @@ async def resolve_tool_call_output(
     if event_emitter:
         await event_emitter({'type': 'chat:completion', 'data': {'output': output}})
 
+    if not resume and not active:
+        await notify_pending_approval(user.id, chat_id, message_id, output)
     return {'chat': chat, 'output': output, 'resume': resume, 'approval_grant': approval_grant}
 
 

@@ -200,13 +200,22 @@ class WiloQuestion(Base):
     answered_at = Column(BigInteger, nullable=True)
 
 
+async def delete_wilo_private_data(user_id, db):
+    from open_webui.models.wilo_signals import erase_policy_checks
+    from open_webui.utils.wilo_impact import erase_impact
+
+    await delete_wilo_push(user_id, db)
+    await erase_impact(user_id, db)
+    await erase_policy_checks(user_id, db)
+
+
 async def delete_wilo_work(user_id, db):
     # The employee first: a check that is saving right now holds that row, and must not add items after this.
     await db.execute(delete(WiloEmployee).where(WiloEmployee.user_id == user_id))
     await db.execute(delete(WiloItem).where(WiloItem.user_id == user_id))
     await db.execute(delete(WiloBlocker).where(WiloBlocker.author_id == user_id))
     await db.execute(delete(WiloDevice).where(WiloDevice.user_id == user_id))
-    await delete_wilo_push(user_id, db)
+    await delete_wilo_private_data(user_id, db)
     await db.execute(delete(WiloAction).where(WiloAction.user_id == user_id))
     await db.execute(delete(WiloRule).where(WiloRule.user_id == user_id))
     # A question without the one who asked it, or without the one who could answer it, helps nobody.

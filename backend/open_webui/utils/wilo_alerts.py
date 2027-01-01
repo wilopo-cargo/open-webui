@@ -9,7 +9,6 @@ import re
 from datetime import datetime
 from functools import partial
 from html import unescape
-from urllib.parse import quote
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select
@@ -25,7 +24,8 @@ from open_webui.utils.wilo import (
     next_wilo_brief_ns, reads_chats, wilo_connections,
 )
 from open_webui.utils.wilo_summary import (
-    _INTERACTIVE_TEXT, _source_previews, _track_previews, completion_text, get_brief_guidance, recent_talk,
+    _INTERACTIVE_TEXT, _asks_for_money_or_access, _source_previews, _track_previews, completion_text, get_brief_guidance,
+    gmail_thread_url, owned_follow_up, previous_google_snapshot, recent_talk,
 )
 from open_webui.utils.wilo_targets import HOLIDAYS_KEY
 from open_webui.utils.wilo_urgent import ALERTS_KEY, HOURS, may_speak, notify, speak_up
@@ -107,13 +107,6 @@ _PLAN = (
     'Bentuknya {"checks": [{"at": "12.00", "why": "..."}]}, paling banyak dua, sesudah jam di "time" dan paling lambat '
     '16.45. Isi why dengan satu kalimat: apa yang dicek, dan kenapa sebelum jam itu. Kalau tidak ada: {"checks": []}.'
 )
-# Whoever wants money or a password by email often pretends to be someone else. This line never depends on the model.
-_MONEY_OR_ACCESS = re.compile(
-    r'\b(?:no\.? ?rek|rekening|transfer|(?:mem|di)?bayar\w*|pembayaran|pay(?:ment)?|bank account|wire|iban|swift|gift cards?'
-    r'|(?:credit|debit) card|card number|kartu (?:kredit|debit)|nomor kartu|cvv|kode pin|password|passcode|kata sandi|otp'
-    r'|credentials?|kredensial|log ?in|sign[- ]?in|kode verifikasi|verifikasi akun|(?:verification|security) code)\b',
-    re.IGNORECASE,
-)
 _CAREFUL = (
     'Hati-hati, email ini dari luar kantor dan nyinggung soal uang atau akses akun. Cek dulu lewat jalur lain sebelum '
     'bayar, klik link, atau kasih data.'
@@ -190,7 +183,7 @@ async def _check(request, user_id: str) -> None:
     if 'gmail' not in sources or not (found := await _look(request, user, model, sources, activity, now, still_allowed)):
         return
     content, remember = found
-    if content and not await still_allowed():
+    if not await still_allowed():
         return
 
     async with Chats._chat_transaction(chat_id) as (db, chat):
@@ -210,29 +203,45 @@ async def _look(
     request, user, model, sources: dict, activity: dict, now: datetime, still_allowed
 ) -> tuple[str | None, dict] | None:
     """What to tell them, if anything, and what to remember of this check. None when there is nothing to remember."""
-    read = partial(_source_previews, now=now, email=user.email.casefold())
+    from open_webui.utils.wilo_daily import remember_google
+
+    chat_id = _wilo_chat_id(user.id)
+    email = user.email.casefold()
+    read = partial(_source_previews, now=now, email=email)
+    owner = sources['gmail'].get('owner')
+    same_mail = owner == activity.get('alert_grant')
     # After three messages, a pause or an outage it looks back further, but not at more than the brief covers.
-    since = max(activity.get('mail_at', 0), int(now.timestamp()) - 86400) - _OVERLAP
+    since = max(activity.get('mail_at', 0) if same_mail else 0, int(now.timestamp()) - 86400) - _OVERLAP
     nothing = [], False, False
     mail, calendar = await asyncio.gather(
         read(sources['gmail'], 'gmail', since=since),
         read(sources['googlecalendar'], 'googlecalendar') if 'googlecalendar' in sources else asyncio.sleep(0, nothing),
     )
+    if calendar_source := sources.get('googlecalendar'):
+        remember_google(
+            email, chat_id, 'googlecalendar', calendar_source, now, calendar,
+            previous_google_snapshot(activity, 'googlecalendar', calendar_source.get('owner')),
+        )
+    if mail is None:
+        remember_google(email, chat_id, 'gmail', sources['gmail'], now, None)
     if mail is None or calendar is None or calendar[2]:
         return None  # Google is down, or they are in a meeting. The next check finds the same email.
     today, (rows, more, _), events = now.date().isoformat(), mail, calendar[0]
     # Kept apart from what the brief saw, so the next brief still knows what changed since the last one. Gmail was only
     # asked for what came in since the last check, so a thread that is in neither is new.
-    seen = activity.get('checked') or activity.get('snapshots', {}).get('gmail', {}).get('entries', ())
+    previous_mail = previous_google_snapshot(activity, 'gmail', owner)
+    seen = (activity.get('checked') if same_mail else None) or previous_mail.get('entries', ())
     snapshot, _, _ = _track_previews('gmail', rows, {'entries': seen, 'complete': True}, today, truncated=more)
     changed = [(thread_id, preview) for thread_id, _, preview in rows if 'change' in preview]
-    plan = activity.get('plan', {})
-    unplanned = plan.get('day') != today
+    # The alert query only returns changes. Reuse its complete previews without treating omitted rows as fresh.
+    remember_google(email, chat_id, 'gmail', sources['gmail'], now, mail, previous_mail, incremental=True)
+    plan = activity.get('plan', {}) if same_mail else {}
+    calendar_owner = sources.get('googlecalendar', {}).get('owner')
+    unplanned = plan.get('day') != today or plan.get('calendar_grant') != calendar_owner
     checks = [] if unplanned else plan['checks']
     due = [check for check in checks if check['at'] <= now.timestamp()]
     if not changed and not due and not unplanned:
         return None
-    chat_id = _wilo_chat_id(user.id)
     async with get_async_db() as db:
         if await idle_wilo_leaf(db, await db.get(Chat, chat_id)) is False:
             return None  # They are in the middle of something. The next check finds the same email.
@@ -246,7 +255,9 @@ async def _look(
         'employee': {'name': user.name, 'email': user.email}, 'googlecalendar': [event for _, _, event in events],
     }
     known = {'told': [{**row, 'text': row['text'][:600]} for row in told[-3:]], 'notes': await _notes(user)}
-    work = {'chats': chats, 'open_follow_ups': [item['text'] for item in activity.get('items', []) if not item['done']]}
+    work = {'chats': chats, 'open_follow_ups': [
+        item['text'] for item in activity.get('items', []) if not item['done'] and owned_follow_up(item, owner)
+    ]}
     if unplanned and (events or chats):
         try:
             checks = await _plan(ask, {**about, **known, **work}, now)
@@ -262,7 +273,9 @@ async def _look(
     elif due:
         checks = [check for check in checks if check not in due]
         if reasons := [check['why'] for check in due if check['at'] > now.timestamp() - _LATE]:
-            if (latest := await read(sources['gmail'], 'gmail')) is None:
+            latest = await read(sources['gmail'], 'gmail')
+            remember_google(email, chat_id, 'gmail', sources['gmail'], now, latest)
+            if latest is None:
                 return None
             numbered = {no: (thread_id, preview) for no, (thread_id, _, preview) in enumerate(latest[0], 1)}
             listed = [{'no': no, **preview} for no, (_, preview) in numbered.items()]
@@ -270,7 +283,9 @@ async def _look(
             if text := _plain(answer.get('text')):
                 content = _message(text, user, [numbered[no] for no in sorted(_numbers(answer.get('mail'))) if no in numbered])
     return content, {
-        'checked': snapshot['entries'], 'plan': {'day': today, 'checks': checks}, 'mail_at': int(now.timestamp()),
+        'checked': snapshot['entries'], 'plan': {'day': today, 'checks': checks, 'calendar_grant': calendar_owner},
+        'mail_at': int(now.timestamp()),
+        'alert_grant': owner,
     }
 
 
@@ -386,21 +401,13 @@ def _message(text: str, user, emails: list[tuple], *, reply: str | None = None, 
         parts.append(_CAREFUL)
     for thread_id, email in emails[:_LINKS]:
         subject = ' '.join(unescape(email.get('subject', '')).split())[:80] or 'Tanpa judul'
-        if re.fullmatch(r'[0-9a-f]{8,20}', thread_id):
-            url = f'https://mail.google.com/mail/?authuser={quote(user.email)}#all/{thread_id}'
+        if url := gmail_thread_url(user.email, thread_id):
             links.append(f'[{literal_text(subject)}]({url})')
     if links:
         parts.append(f'Emailnya: {", ".join(links)}')
     if unread:
         parts.append(_PREVIEW_ONLY)
     return '\n\n'.join(parts)
-
-
-def _asks_for_money_or_access(email: dict) -> bool:
-    if 'outside' not in email:
-        return False
-    texts = (*email.values(), *(value for message in email.get('messages', ()) for value in message.values()))
-    return any(isinstance(text, str) and _MONEY_OR_ACCESS.search(text) for text in texts)
 
 
 async def _styled(rules: str) -> str:

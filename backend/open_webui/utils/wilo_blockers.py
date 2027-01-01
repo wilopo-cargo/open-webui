@@ -284,7 +284,10 @@ async def share_blocker(
         )
         await db.commit()
     await emit_changes(told)
-    await asyncio.gather(*(send_native_push(reader, f'wilo.blocker:{row.id}', route='team') for reader in told))
+    await asyncio.gather(*(
+        send_native_push(reader, f'wilo.blocker:{row.id}', route='team', target={'kind': 'blocker', 'id': row.id})
+        for reader in told
+    ))
 
 
 async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str) -> bool:
@@ -331,7 +334,10 @@ async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str
         await db.commit()
     await emit_changes(told)
     if row.author_id in told:
-        await send_native_push(row.author_id, f'wilo.blocker:{blocker_id}:{answer}', route='activity')
+        await send_native_push(
+            row.author_id, f'wilo.blocker:{blocker_id}:{answer}', route='activity',
+            target={'kind': 'blocker', 'id': blocker_id},
+        )
     return True
 
 

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
@@ -58,6 +58,7 @@ class Office:
         self.erp, self.patches = Erp(), ExitStack()
         self.says = defaultdict(list)  # By chat. Threads that a test did not name take from ''.
         self.prompts = defaultdict(list)
+        self.push = AsyncMock()
 
     async def __aenter__(self):
         import httpx
@@ -70,7 +71,7 @@ class Office:
         from open_webui.models.users import User, UserModel
         from open_webui.routers import chats
         from open_webui.socket.main import sio
-        from open_webui.utils import chat, middleware, wilo_threads
+        from open_webui.utils import chat, middleware, models as model_access, wilo_threads
         from open_webui.utils.auth import get_current_user, get_verified_user
 
         main = sys.modules['open_webui.main']  # The package has a function with this name.
@@ -112,6 +113,10 @@ class Office:
             (chat, 'get_chat_models', AsyncMock(return_value=models)), (chat, 'check_model_access', AsyncMock()),
             (chat, 'generate_openai_chat_completion', self.model),
             (chats, 'get_available_wilo_model', AsyncMock(return_value=models['wilo'])),
+            (model_access, 'get_all_models', AsyncMock()),
+            (model_access, 'get_model_overlay', AsyncMock(return_value=models)),
+            (model_access, 'check_model_access', AsyncMock()),
+            (wilo_threads, 'send_native_push', self.push),
             (sio, 'emit', AsyncMock()), (wilo_threads, '_LOOK_SECONDS', 0.02),
         ):
             self.patches.enter_context(patch.object(target, name, value))
@@ -124,8 +129,15 @@ class Office:
         return self
 
     async def __aexit__(self, *_exc):
+        await self.stop_followers()
         await self.client.aclose()
         self.patches.close()
+
+    async def stop_followers(self):
+        followers = tuple(self.following.values())
+        for follower in followers:
+            follower.cancel()
+        await asyncio.gather(*followers, return_exceptions=True)
 
     async def request(self, method, path, user='alice', **kwargs):
         return await self.client.request(method, API + path, headers={'x-test-user': user}, **kwargs)
@@ -147,10 +159,13 @@ class Office:
             await go.wait()
         if isinstance(said, Exception):
             raise said
-        delta = {'content': said} if isinstance(said, str) else {'tool_calls': [{
-            'index': 0, 'id': f'call-{uuid4()}', 'type': 'function',
-            'function': {'name': said[0], 'arguments': json.dumps(said[1])},
-        }]}
+        delta = {'content': said} if isinstance(said, str) else {'tool_calls': [
+            {
+                'index': index, 'id': f'call-{uuid4()}', 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(arguments)},
+            }
+            for index, (name, arguments) in enumerate(said if isinstance(said, list) else [said])
+        ]}
 
         async def stream():
             for part, end in ((delta, None), ({}, 'stop' if isinstance(said, str) else 'tool_calls')):
@@ -528,8 +543,8 @@ async def _check():
     await async_engine.dispose()
 
 
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+@contextmanager
+def disposable_database():
     with tempfile.TemporaryDirectory(prefix='open-webui-wilo-threads-') as directory:
         static_dir = Path(directory) / 'static'
         static_dir.mkdir()
@@ -545,4 +560,10 @@ if __name__ == '__main__':
             'ENABLE_FUNCTIONS': 'false', 'ENABLE_TOOLS': 'false', 'ENABLE_TOOL_SERVERS': 'true', 'ENABLE_OTEL': 'false',
             'REDIS_URL': '', 'WEBSOCKET_REDIS_URL': '', 'WEBSOCKET_MANAGER': '', 'GLOBAL_LOG_LEVEL': 'ERROR',
         })
+        yield
+
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    with disposable_database():
         asyncio.run(_check())

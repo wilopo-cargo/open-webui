@@ -874,6 +874,13 @@ async def _check_week():
         # The real brief, in one message: the leader's own lines, then the week, then the Google summary.
         chat_id = _wilo_chat_id('dina')
         assert (await w.call('bob', reason='other', text='Butuh arahan'))[0]['shared']
+        mail_token = {'access_token': 'fixture', 'refresh_token': 'fixture-refresh', 'scope': 'openid email gmail.readonly'}
+        mail_session = await OAuthSessions.create_session('dina', 'mcp:gmail', mail_token)
+        mail = {
+            'access_token': mail_token['access_token'], 'client_id': mail_session.provider,
+            'owner': wilo.google_grant_owner('dina@example.test', mail_session.id, mail_token),
+            'version': wilo.google_grant_version(mail_token, 'gmail'),
+        }
 
         async def brief(day, note):
             """That day's brief with Google connected. Returns the new message, if any, and what Wilo remembers."""
@@ -888,7 +895,8 @@ async def _check_week():
                 await db.commit()
             claims = dict(await wilo.claim_due_wilo_briefs(w.clock.time_ns()))
             with (
-                patch.object(wilo, 'wilo_connections', return_value={'gmail': {'access_token': 'fixture', 'client_id': 'mcp:gmail'}}),
+                patch.object(wilo, 'wilo_connections', return_value={'gmail': mail}),
+                patch.object(w.app.state.oauth_client_manager, 'get_oauth_token', return_value=mail_token),
                 patch.object(wilo_summary, 'summarize', side_effect=summarized),
                 patch.object(model, 'generate_chat_completion', note),
             ):

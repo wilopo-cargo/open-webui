@@ -8,7 +8,7 @@ from open_webui.models.auth_sessions import AuthSession
 from open_webui.models.auths import Auth
 from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
 from open_webui.models.users import User
-from sqlalchemy import BigInteger, Column, ForeignKey, Index, String, Text, case, delete, or_, select, update
+from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Index, String, Text, case, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -36,7 +36,13 @@ class WiloPushEvent(Base):
     event_hash = Column(Text, primary_key=True)
     sent_at = Column(BigInteger, nullable=False)
 
-    __table_args__ = (Index('idx_wilo_push_event_sent', 'sent_at'),)
+    occurrence = Column(String(32))
+    destination = Column(JSON)
+
+    __table_args__ = (
+        Index('idx_wilo_push_event_sent', 'sent_at'),
+        Index('idx_wilo_push_occurrence', 'occurrence', unique=True),
+    )
 
 
 def _sessions(now):
@@ -149,7 +155,19 @@ async def has_push_targets(user_id: str) -> bool:
         return bool(await db.scalar(select(_targets(user_id, int(time())).exists())))
 
 
-async def claim_push(user_id: str, event_hash: str):
+async def push_destination(user_id: str, session_id: str, binding: str, occurrence: str) -> dict | None:
+    now = int(time())
+    async with get_async_db() as db:
+        device = _targets(user_id, now).where(
+            WiloPushDevice.session_id == session_id, WiloPushDevice.binding_token == binding,
+        )
+        return await db.scalar(select(WiloPushEvent.destination).where(
+            device.exists(), WiloPushEvent.user_id == user_id, WiloPushEvent.occurrence == occurrence,
+            WiloPushEvent.sent_at >= now - _EVENT_RETENTION,
+        ))
+
+
+async def claim_push(user_id: str, event_hash: str, occurrence: str, destination: dict | None):
     """Claim before sending. Do not retry a send when FCM may already have accepted it."""
     async with Chats._chat_transaction(_wilo_chat_id(user_id)) as (db, chat):
         if not is_owner_wilo_chat(chat, user_id) or chat.wilo_next_brief_at is None:
@@ -162,7 +180,9 @@ async def claim_push(user_id: str, event_hash: str):
             return ()
         await db.execute(delete(WiloPushEvent).where(WiloPushEvent.sent_at < now - _EVENT_RETENTION))
         claimed = await db.scalar(
-            _insert(db)(WiloPushEvent).values(user_id=user_id, event_hash=event_hash, sent_at=now)
+            _insert(db)(WiloPushEvent).values(
+                user_id=user_id, event_hash=event_hash, sent_at=now, occurrence=occurrence, destination=destination,
+            )
             .on_conflict_do_nothing(index_elements=['user_id', 'event_hash']).returning(WiloPushEvent.event_hash),
         )
         return targets if claimed else ()

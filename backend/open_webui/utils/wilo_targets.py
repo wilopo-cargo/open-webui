@@ -358,11 +358,27 @@ def pick_team(company: Company | None, user_id: str, team: str) -> tuple[str | N
     return chosen[0], None
 
 
+async def team_activity(user_id: str, blockers: dict | None) -> dict:
+    """Compute the score and its explanation from one authorized snapshot of all the leader's teams."""
+    from open_webui.utils.wilo_insights import insights_for
+
+    now = datetime.now(WIB)
+    if not (led := await teams_led(user_id, now)):
+        return {'teams': [], 'insights': None}
+    return {
+        'teams': _team_rows(user_id, led, now),
+        'insights': await insights_for(user_id, led, blockers['rows'] if blockers else [], now),
+    }
+
+
 async def teams_view(user_id: str) -> list[dict]:
     """The teams this person leads, with each score and the requests behind it. Empty for everyone else."""
     now = datetime.now(WIB)
-    if not (led := await teams_led(user_id, now)):
-        return []
+    led = await teams_led(user_id, now)
+    return _team_rows(user_id, led, now) if led else []
+
+
+def _team_rows(user_id: str, led: Led, now: datetime) -> list[dict]:
     company, homes, names, employees, items, cases = led.company, led.homes, led.names, led.employees, led.items, led.cases
 
     def rows(chosen):

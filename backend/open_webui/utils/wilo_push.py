@@ -20,7 +20,7 @@ _PROJECT_ID = os.getenv('WILO_FCM_PROJECT_ID', '').strip()
 _SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
 _ERROR_TYPE = 'type.googleapis.com/google.firebase.fcm.v1.FcmError'
 _TTL = 3600
-_Route = Literal['chat', 'threads', 'activity', 'team', 'decisions']
+_Route = Literal['chat', 'threads', 'activity', 'team', 'decisions', 'knowledge']
 _ROUTES = get_args(_Route)
 _credentials = None
 _refresh_lock = asyncio.Lock()
@@ -58,7 +58,7 @@ async def _send(session, url, headers, token, binding, route, occurrence, expiry
     message = {
         'token': token,
         'notification': {'title': 'Wilo', 'body': 'Buka Wilo untuk melihat pembaruan.'},
-        'data': {'route': route, 'binding_token': binding},
+        'data': {'route': route, 'binding_token': binding, 'occurrence': occurrence},
         'android': {'priority': 'HIGH', 'ttl': f'{_TTL}s', 'notification': {'tag': occurrence, 'visibility': 'PRIVATE'}},
         'apns': {
             'headers': {
@@ -87,7 +87,21 @@ async def _send(session, url, headers, token, binding, route, occurrence, expiry
         return False
 
 
-async def send_native_push(user_id: str, event_key: str, route: _Route = 'chat') -> None:
+async def notify_live_decision(user_id: str, chat_id: str, message_id: str, interaction_id: str) -> None:
+    """The socket owns this prompt. A tap can reopen its chat, never answer on the employee's behalf."""
+    from open_webui.models.chats import _wilo_chat_id
+
+    if not push_available() or chat_id != _wilo_chat_id(user_id):
+        return
+    # A prompt answered in the open chat needs no notification.
+    await asyncio.sleep(5)
+    await send_native_push(
+        user_id, f'wilo.prompt:{interaction_id}', route='decisions',
+        target={'kind': 'message', 'id': message_id},
+    )
+
+
+async def send_native_push(user_id: str, event_key: str, route: _Route = 'chat', *, target: dict | None = None) -> None:
     """Call after committing the event. Use the same key if the same occurrence can run again."""
     if not push_available() or route not in _ROUTES or not event_key:
         return
@@ -96,11 +110,12 @@ async def send_native_push(user_id: str, event_key: str, route: _Route = 'chat')
             return
         headers = await _headers()
         session = await get_session()
-        targets = await claim_push(user_id, hashlib.sha256(event_key.encode()).hexdigest())
+        occurrence = uuid4().hex
+        targets = await claim_push(user_id, hashlib.sha256(event_key.encode()).hexdigest(), occurrence, target)
         if not targets:
             return
         url = f'https://fcm.googleapis.com/v1/projects/{_PROJECT_ID}/messages:send'
-        occurrence, expiry = uuid4().hex, str(int(time()) + _TTL)
+        expiry = str(int(time()) + _TTL)
         results = await asyncio.gather(*(
             _send(session, url, headers, token, binding, route, occurrence, expiry) for token, binding in targets
         ), return_exceptions=True)

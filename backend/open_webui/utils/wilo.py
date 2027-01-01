@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timedelta
+from hashlib import sha256
 from time import time_ns
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -48,6 +49,7 @@ def wilo_intro(name: str | None, alerts: bool = False) -> str:
     return (
         f'{greeting}, aku Wilo, asisten kamu di Wilopo. Tiap pagi kerja, aku rangkum yang perlu kamu tahu dari '
         'aplikasi yang terhubung, kayak V3, email, dan kalender, dan dari chat kamu di Open WebUI seminggu terakhir. '
+        'Sore hari kerja, aku rangkum yang selesai dan yang masih perlu kamu cek. '
         f'{daytime if alerts else ""}'
         'Kalau mau nanya apa aja, langsung di sini ya.'
     )
@@ -145,6 +147,22 @@ def _read_only_scopes(scope, toolkit):
         names.remove('email')
         names.add('userinfo.email')
     return names == {'openid', 'userinfo.email', _GOOGLE_SERVERS[toolkit][2]}
+
+
+def google_grant_version(token, toolkit):
+    """Identify an exact read-only grant without putting its credentials in a preview cache."""
+    access, refresh = (token.get(key) for key in ('access_token', 'refresh_token'))
+    if (
+        isinstance(access, str) and access and isinstance(refresh, str) and refresh
+        and _read_only_scopes(token.get('scope'), toolkit)
+    ):
+        return sha256(JSONCodec.dumps([access, refresh]).encode()).hexdigest()
+    return None
+
+
+def google_grant_owner(email, session_id, token):
+    # Access tokens rotate in the same session. A different refresh grant starts a new preview history.
+    return sha256(JSONCodec.dumps([email.casefold(), session_id, token['refresh_token']]).encode()).hexdigest()
 
 
 def allowed_tools(connection) -> set[str]:
@@ -266,7 +284,17 @@ async def _resolve_grant(request, user, toolkit, connection):
             or not re.fullmatch(r'[^@\s]+@[^@\s]+', email)
         ):
             return {'failed': True}
-        return {'access_token': access, 'client_id': client_id} if email.casefold() == user.email.casefold() else action
+        if email.casefold() != user.email.casefold():
+            return action
+        # Pin the verified token to the current session, not one deleted during the identity check.
+        session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user.id)
+        version = google_grant_version(token, toolkit)
+        if not session or not version or version != google_grant_version(session.token, toolkit):
+            return {'failed': True}
+        return {
+            'access_token': access, 'client_id': client_id, 'version': version,
+            'owner': google_grant_owner(email, session.id, session.token),
+        }
     except Exception:
         log.warning('Wilo connection status unavailable: %s', toolkit)
         return {'failed': True}
@@ -587,6 +615,8 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         if grants != initial_grants:
             return False
         # Disconnect or reauthorization supersedes even a token that Google still accepts.
+        from open_webui.models.oauth_sessions import OAuthSessions
+
         manager = request.app.state.oauth_client_manager
         for toolkit, source in sources.items():
             if 'access_token' not in source:
@@ -596,6 +626,12 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
                 not token
                 or token.get('access_token') != source['access_token']
                 or not _read_only_scopes(token.get('scope'), toolkit)
+            ):
+                return False
+            session = await OAuthSessions.get_session_by_provider_and_user_id(source['client_id'], owner)
+            if (
+                not session or google_grant_version(session.token, toolkit) != source['version']
+                or google_grant_owner(current.email, session.id, session.token) != source['owner']
             ):
                 return False
         if await has_active_runs(app.state.redis, chat_id):
@@ -703,6 +739,8 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
             activity['brief_message_id'] = message_id
             await mark_told(db, owner, activity)
         activity['last_at'] = now_ns // NS
+        if 'source_checks' in current_activity:
+            activity['source_checks'] = current_activity['source_checks']
         chat.meta = {**chat.meta, 'wilo_activity': activity}
         # A list without a Google summary must not use up the first brief that Google's connection starts.
         _advance(chat, now_ns, first_done=(message_id is not None and summarized) or declined)
@@ -711,4 +749,4 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
     if message_id:
         from open_webui.utils.wilo_push import send_native_push
 
-        await send_native_push(owner, f'wilo.brief:{message_id}')
+        await send_native_push(owner, f'wilo.brief:{message_id}', target={'kind': 'message', 'id': message_id})
