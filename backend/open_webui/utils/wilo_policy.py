@@ -265,12 +265,13 @@ async def propose(user_id, revision_id, tip_id, quote):
         tip = await _tip(db, tip_id, shelf, user_id)
         if not tip or not shelf.reads(target.owner_id, tip.team_id):
             raise HTTPException(404, _NO_TIP)
-        if not quote.strip():
+        quote = quote.strip()
+        if not quote:
             raise HTTPException(422, 'Kutip kata-kata dari tips ini.')
         if quote not in tip.text:
             raise HTTPException(409, 'Tips ini sudah berubah. Baca lagi sebelum mengusulkan perubahan.')
         now = int(time())
-        id = _review_id('proposal', revision_id, tip.id, tip.team_id, tip.text)
+        id = _review_id('proposal', revision_id, tip.id, tip.team_id, tip.text, quote)
         review = await db.get(Review, id)
         if review is None:
             review = Review(
@@ -285,12 +286,8 @@ async def propose(user_id, revision_id, tip_id, quote):
         else:
             # A repeated request must not disclose the owner's work or decision.
             result = {
-                'id': id, 'kind': 'proposal', 'status': 'pending', 'created_at': review.created_at,
-                'summary': 'Usulan tips sudah dikirim ke pemilik SOP.',
-                'policy': _policy_ref(*row), 'citations': [_tip_window(tip, shelf).cite(quote)],
-                'can_approve': False, 'can_reject': False, 'approval_blocked_reason': None,
-                'before': None, 'after': None, 'effective_date': None, 'expires_on': None,
-                'reason': None, 'decided_by': None, 'decided_at': None, 'replacement_revision_id': None,
+                'status': 'submitted',
+                'summary': 'Usulan tercatat. Kutipan yang sama tidak dikirim dua kali.',
             }
         await db.commit()
         return result
@@ -382,14 +379,16 @@ async def _prepare_proposal(app, due, now):
         tip = await _tip(db, review.tip_id, shelf, owner)
         if not tip or tip.text != review.tip_text or tip.team_id != review.tip_team_id:
             return
-        quote = review.citations[0]['quote']
-        evidence = _tip_window(tip, shelf, quote)
+        submitted = review.citations[0]
+        evidence = _tip_window(tip, shelf, submitted['quote'])
         collection_id = row.collection_id
     proposed = await compare(app, owner, _window(target), evidence, today, explicit=True)
     more = target.size > target.start + len(target.text)
     if proposed is None and more:
         values = {'scan_offset': target.start + WINDOW, 'next_check_at': now}
     elif proposed is not None and proposed['after']:
+        if submitted not in proposed['citations']:
+            proposed['citations'].append(submitted)
         values = {**proposed, 'kind': 'proposal', 'next_check_at': None}
     else:
         values = {
