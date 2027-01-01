@@ -25,6 +25,7 @@ from open_webui.models.wilo import WiloDevice, WiloItem
 from open_webui.runs import has_active_runs
 from open_webui.utils.session_pool import cleanup_response, get_session
 from open_webui.utils.wilo import WIB, _owner_model, idle_wilo_leaf, reload_wilo_chat
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_sources import mark_told, source_modes, urgent_items, urgent_lines, urgent_sources
 from open_webui.utils.wilo_targets import HOLIDAYS_KEY
 from open_webui.utils.wilo_work import requests_view
@@ -97,7 +98,14 @@ async def speak_up(db, chat, leaf, content: str, model: dict, now: int) -> tuple
 
     message_id = await Chats.append_wilo_message(db, chat, leaf, content, now)
     activity = chat.meta.get('wilo_activity', {})
-    chat.meta = {**chat.meta, 'wilo_activity': {**activity, 'spoke_at': [*activity.get('spoke_at', ()), now][-MOST:]}}
+    chat.meta = {
+        **chat.meta,
+        'wilo_activity': {
+            **activity,
+            'spoke_at': [*activity.get('spoke_at', ()), now][-MOST:],
+            'urgent_message_id': message_id,
+        },
+    }
     # Also in the inbox, for whoever works in another chat or has no notifications in the browser.
     told = await insert_notifications(
         recipients={chat.user_id: 'chat.mentioned'}, event_key=f'wilo.urgent:{message_id}', resource_type='chat',
@@ -112,7 +120,7 @@ async def notify(user_id: str, message_id: str, told: set) -> None:
 
     await reload_wilo_chat(user_id, _wilo_chat_id(user_id), message_id)
     await emit_changes(told)
-    await push(user_id)
+    await asyncio.gather(push(user_id), send_native_push(user_id, f'wilo.urgent:{message_id}'))
 
 
 async def _post(request, user_id: str) -> None:

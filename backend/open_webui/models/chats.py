@@ -3151,7 +3151,14 @@ class ChatTable:
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(id=id)))
                 )
+                wilo_owner = await session.scalar(select(Chat.user_id).where(
+                    Chat.id == id, Chat.meta['wilo'].as_boolean().is_(True),
+                ))
                 await session.execute(delete(Chat).filter_by(id=id))
+                if wilo_owner and id == _wilo_chat_id(wilo_owner):
+                    from open_webui.models.wilo_push import delete_wilo_push
+
+                    await delete_wilo_push(wilo_owner, session)
                 await session.commit()
                 await emit_changes(recipients)
 
@@ -3179,6 +3186,10 @@ class ChatTable:
                     )
                 )
                 await session.execute(delete(Chat).filter_by(id=id, user_id=user_id))
+                if id == _wilo_chat_id(user_id):
+                    from open_webui.models.wilo_push import delete_wilo_push
+
+                    await delete_wilo_push(user_id, session)
                 await session.commit()
                 await emit_changes(recipients)
 
@@ -3208,7 +3219,13 @@ class ChatTable:
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
                 )
+                wilo_id = _wilo_chat_id(user_id)
+                had_wilo = await session.scalar(select(Chat.id).filter_by(id=wilo_id, user_id=user_id))
                 await session.execute(delete(Chat).filter_by(user_id=user_id))
+                if had_wilo:
+                    from open_webui.models.wilo_push import delete_wilo_push
+
+                    await delete_wilo_push(user_id, session)
                 await session.commit()
                 await emit_changes(recipients)
 

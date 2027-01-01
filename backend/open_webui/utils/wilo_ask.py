@@ -16,6 +16,7 @@ from open_webui.models.wilo import WiloQuestion
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, literal_text
 from open_webui.utils.wilo_blockers import BlockerChanged, BlockerError, shareable
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_targets import age_text, confirm_card, names_of, tapped
 
 log = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ async def ask(user_id: str, to_user_id: str, text: str) -> None:
         )
         await db.commit()
     await emit_changes(told)
+    if to_user_id in told:
+        await send_native_push(to_user_id, f'wilo.question:{row.id}', route='decisions')
 
 
 async def answer(user_id: str, question_id: str, text: str) -> bool:
@@ -107,6 +110,8 @@ async def answer(user_id: str, question_id: str, text: str) -> bool:
         )
         await db.commit()
     await emit_changes(told)
+    if row.author_id in told:
+        await send_native_push(row.author_id, f'wilo.question:{question_id}:answer', route='decisions')
     return True
 
 

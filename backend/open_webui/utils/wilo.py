@@ -708,3 +708,7 @@ async def execute_wilo_brief(app, chat_id: str, claim_id: str) -> None:
         _advance(chat, now_ns, first_done=(message_id is not None and summarized) or declined)
     if message_id or (first_toolkits and intro_id):
         await reload_wilo_chat(owner, chat_id, message_id or intro_id)
+    if message_id:
+        from open_webui.utils.wilo_push import send_native_push
+
+        await send_native_push(owner, f'wilo.brief:{message_id}')

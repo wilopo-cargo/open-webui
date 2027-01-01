@@ -3,6 +3,7 @@
 The head of a division can also ask another division for help. That goes to its head and follows the same rules.
 """
 
+import asyncio
 import logging
 import re
 from collections import Counter
@@ -20,6 +21,7 @@ from open_webui.models.users import Users
 from open_webui.models.wilo import WiloBlocker, WiloItem, WiloTip
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.wilo import WIB, literal_text
+from open_webui.utils.wilo_push import send_native_push
 from open_webui.utils.wilo_targets import (
     TASK_URL, Company, age_text, confirm_card, day_text, load_company, names_of, tapped,
 )
@@ -282,6 +284,7 @@ async def share_blocker(
         )
         await db.commit()
     await emit_changes(told)
+    await asyncio.gather(*(send_native_push(reader, f'wilo.blocker:{row.id}', route='team') for reader in told))
 
 
 async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str) -> bool:
@@ -327,6 +330,8 @@ async def answer_blocker(user_id: str, blocker_id: str, answer: Answer, why: str
             )
         await db.commit()
     await emit_changes(told)
+    if row.author_id in told:
+        await send_native_push(row.author_id, f'wilo.blocker:{blocker_id}:{answer}', route='activity')
     return True
 
 

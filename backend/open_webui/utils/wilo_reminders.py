@@ -8,6 +8,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chats import Chat, Chats, _wilo_chat_id, is_owner_wilo_chat
 from open_webui.runs import has_active_runs
 from open_webui.utils import wilo
+from open_webui.utils.wilo_push import send_native_push
 from sqlalchemy import select
 
 log = logging.getLogger(__name__)
@@ -70,3 +71,4 @@ async def _deliver(request, user_id):
         content = 'Pengingat yang kamu pasang:\n\n' + '\n'.join(lines)
         message_id = await Chats.append_wilo_message(db, chat, leaf, content, now)
     await wilo.reload_wilo_chat(user_id, chat_id, message_id)
+    await send_native_push(user_id, f'wilo.reminder:{message_id}', route='activity')

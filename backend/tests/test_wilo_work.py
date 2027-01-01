@@ -423,6 +423,7 @@ async def _check_changes():
 async def _check_made():
     """Requests an employee gave to someone else: who has them, how long, and when they are finished."""
     async with World() as w:
+        notify = w.patches.enter_context(patch.object(w.work, 'send_native_push', new_callable=AsyncMock))
         w.erp.assign(1, '102', START - 2 * DAY, 'Ubah marking 102/WC-CONTOH', maker='101')
         w.erp.assign(2, None, START - DAY, 'Belum dibagi', maker='101')
         w.erp.assign(3, '102', START - 8 * DAY, 'Terlalu lama', maker='101')
@@ -432,6 +433,7 @@ async def _check_made():
         w.erp.assign(6, '102', START - 6 * DAY, 'Selesai lebih dulu', maker='101')
         w.erp.close(6, START - 2 * DAY)
         await w.check()
+        notify.assert_not_awaited()
         shown = await w.activity()
         assert [item['title'] for item in shown['open']] == ['Untuk diri sendiri'] and shown['done_this_week'] == 0
         assert [(item['title'], item['person'], item['done_at'] is None) for item in shown['made']] == [
@@ -453,6 +455,8 @@ async def _check_made():
         w.erp.close(4, START)
         w.erp.close(1, START)
         await w.check(START + NEXT)
+        assert notify.await_count == 1 and notify.await_args.args[0] == 'alice'
+        assert notify.await_args.kwargs['route'] == 'activity' and 'marking' not in str(notify.await_args)
         shown = await w.activity()
         assert shown['done_this_week'] == 1 and shown['made'][-1]['done_at'] and shown['open'] == []
         for number, owner in ((1, '101'), (4, '102')):
@@ -468,6 +472,7 @@ async def _check_made():
         w.erp.close(4, w.clock.now)
         await w.check(datetime(2027, 1, 18, 9, 0, tzinfo=WIB))
         assert (await w.activity())['made'] == []
+        assert notify.await_count == 1  # Not repeated and no alerts for closures too old to read.
 
 
 async def _check_bad_answers():
