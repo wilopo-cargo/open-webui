@@ -294,7 +294,7 @@ async def _check():
                 assert payload['session']['delegation'] == {'type': 'client'}
                 instructions = payload['session']['instructions']
                 assert 'built-in client delegation' in instructions and 'generate_chat_completion' not in instructions
-                assert 'Wilo' not in instructions
+                assert 'Wilo' not in instructions and 'initial_items' not in payload['session']
                 generic_instructions = instructions
                 assert_voice_rules(instructions)
                 assert (await chat_by_id('own-chat')).meta == {'wilo': True}
@@ -338,6 +338,7 @@ async def _check():
             async with call(model=WILO_MODEL_ID, wilo=True) as browser:
                 _, commands, closed = await browser.ready()
                 assert calls[-1]['session']['instructions'] == generic_instructions
+                assert 'initial_items' not in calls[-1]['session']
                 assert (await chat_by_id('own-chat')).meta == {'wilo': True}
             assert await commands.get() == {'type': 'session.close'}
             await closed.wait()
@@ -351,12 +352,12 @@ async def _check():
                     session = payload['session']
                     instructions = session['instructions']
                     assert instructions.startswith(custom_prompt or 'You are the assistant in this chat')
-                    assert 'Introduce yourself as Wilo' in instructions and 'assistant for Wilopo employees' in instructions
-                    assert 'Do not identify yourself as ChatGPT or Codex' in instructions
-                    assert 'distinguish the service or model from your identity' in instructions
-                    assert 'casual Indonesian' in instructions
-                    assert 'Delegate lookups and work to chat with the full request' in instructions
-                    assert 'Do not give a separate answer to the same request' in instructions
+                    [identity] = session['initial_items']
+                    assert identity['type'] == 'message' and identity['role'] == 'developer'
+                    [content] = identity['content']
+                    assert content['type'] == 'input_text'
+                    assert 'Kamu adalah Wilo' in content['text'] and 'Wilopo' in content['text']
+                    assert 'Persetujuan tetap lewat chat' in content['text']
                     assert 'Include the full request when delegating' in instructions
                     assert 'Wait for the chat result' in instructions
                     if custom_prompt:
@@ -387,6 +388,7 @@ async def _check():
             async with call(chat=wilo_chat) as browser:
                 socket, commands, closed = await browser.ready()
                 assert calls[-1]['session']['instructions'] == generic_instructions
+                assert 'initial_items' not in calls[-1]['session']
                 assert wilo_calls.wilo_call_active(await chat_by_id(wilo_chat))
                 await socket.send_json({'type': 'error', 'message': 'private provider details'})
                 assert await browser.events.get() == {
