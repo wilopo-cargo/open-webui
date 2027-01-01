@@ -229,23 +229,54 @@ async def _tips():
         await w.propose(active, 'disputed', SECRET, code=404)
         await w.propose(active, 'other-division', SECRET, code=404)
         await w.propose(active, share=False, code=422)
+        await w.propose(active, quote=' \t\n ', code=422)
         await w.propose(active, quote='kutipan berubah', code=409)
         await w.tick(6)
         [alert] = await w.queue()
         assert alert['kind'] == 'conflict' and not alert['can_approve'] and alert['citations'][1]['kind'] == 'tip'
         assert SECRET not in json.dumps(w.calls)
         await w.adjudicate(alert, 'reject', reason='Tinjau sebagai usulan.')
-        refused = await w.propose(active, 'alternate-tip', 'Siapkan pembuka pintu lebih dulu.')
+        refused = await w.propose(active, 'alternate-tip', 'Siapkan pembuka pintu lebih dulu.', user='alice')
         await w.adjudicate(refused, 'reject', reason='Bukan ruang lingkup SOP ini.')
-        proposed = await w.propose(active)
-        assert not proposed['can_approve'] and not proposed['can_reject']
+
+        receipt = {'status': 'submitted', 'summary': 'Usulan tercatat. Kutipan yang sama tidak dikirim dua kali.'}
+        first_quote = 'pintu dibuka agar sensor tidak berhenti.'
+        assert await w.propose(active, quote=f' \n{first_quote}\t ') == receipt
+        assert await w.propose(active, quote=first_quote) == receipt
+        [first] = await w.queue()
+        assert first['status'] == 'pending' and not first['can_approve']
+        _assert_cite(first, 'background-tip', TIP, first_quote)
         assert not await w.queue('bob')
-        assert not (await w.finding(proposed))['can_approve']
+        await w.finding(first, 'bob', 404)
+
+        with patch.object(w, 'respond', lambda data: (
+            dict(w.answer(data), evidence_quote='pintu dibuka') if data['explicit_proposal'] else w.answer(data)
+        )):
+            await w.tick()
+        first = await w.finding(first)
+        assert first['can_approve']
+        _assert_cite(first, 'background-tip', TIP, 'pintu dibuka')
+        _assert_cite(first, 'background-tip', TIP, first_quote)
+        assert await w.propose(active, quote=first_quote) == receipt
+        await w.tick()
+        assert await w.finding(first) == first
+
+        rejected = await w.adjudicate(first, 'reject', reason='Perlu konteks larangan lengkap.')
+        assert rejected['status'] == 'rejected'
+        assert await w.propose(active, quote=first_quote) == receipt
+        await w.tick()
+        assert await w.propose(active, quote=first_quote, user='alice') == rejected
+        await w.finding(first, 'bob', 404)
+        assert not await w.queue()
+
+        assert await w.propose(active) == receipt
+        [proposed] = await w.queue()
+        assert proposed['id'] != first['id'] and not proposed['can_approve']
         await w.tick()
         draft = await w.finding(proposed)
         assert draft['can_approve'] and draft['before'] == BEFORE and draft['after'] == AFTER
-        assert draft['citations'][1]['quote'] == TIP
-        assert any(c.kwargs['target'] == {'kind': 'proposal', 'id': draft['id']} for c in w.push.await_args_list)
+        _assert_cite(draft, 'background-tip', TIP, TIP)
+        assert await w.finding(first) == rejected
         await w.adjudicate(draft, 'approve', user='bob', code=404)
         await w.grant_collection(OFFICIAL, 'admin')
         assert not (await w.finding(draft))['can_approve']
@@ -263,10 +294,17 @@ async def _tips():
         assert (await w.detail(current))['replaces_revision_id'] == active['id']
         assert (await w.detail(active))['status'] == 'superseded'
         await w.detail(active, 'bob', 404)
+        await w.propose(active, code=404)
+        await w.propose(active, quote=first_quote, user='alice', code=404)
         assert 'Aturan pencatatan' in (await wilo_knowledge.completion_sources('bob', 'loket lampu'))[0]['document'][0]
         await w.dispute(True)
         w.respond = lambda _: {'kind': 'none'}
         await w.tick(2)
+        notifications = [
+            (call.args[0], call.kwargs['target']['id'])
+            for call in w.push.await_args_list if call.kwargs['target']['kind'] == 'proposal'
+        ]
+        assert notifications == [('alice', first['id']), ('alice', draft['id'])]
         [drift] = await w.queue()
         assert drift['kind'] == 'stale' and drift['policy']['id'] == current['id'] and not drift['citations']
         audit = await w.finding(draft)
@@ -285,6 +323,8 @@ async def _tips():
         await w.edit_file('loket', 'Dokumen asli berubah sebelum hash disimpan.', finish=False)
         assert not await w.find('bob', 'loket lampu')
         await w.detail(current, 'bob', 404)
+        await w.dispute(False)
+        await w.propose(current, code=404)
 
 
 async def _check():
