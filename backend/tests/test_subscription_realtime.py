@@ -33,19 +33,23 @@ async def _check():
     from aiohttp.test_utils import TestServer
     from fastapi import HTTPException, WebSocketDisconnect
     from open_webui.internal.db import async_engine, get_async_db
-    from open_webui.models.chats import Chat, _wilo_chat_id
+    from open_webui.models.chats import Chat, WILO_MODEL_ID, _wilo_chat_id
     from open_webui.routers.audio import realtime, realtime_subscription
     from open_webui.utils import wilo_calls
     from open_webui.utils.subscriptions import codex
 
-    user = SimpleNamespace(id='local-owner', role='user')
+    user = SimpleNamespace(id='local-owner', role='user', name='private-employee-name')
     wilo_chat, other_wilo_chat = _wilo_chat_id(user.id), _wilo_chat_id('another-user')
     wilo_meta = {'wilo': True, 'wilo_activity': {'items': []}, 'wilo_claim_id': 'local-claim'}
+    prior_message = {'id': 'private-message', 'role': 'user', 'content': 'private-chat-history'}
     async with async_engine.begin() as connection:
         await connection.run_sync(Chat.__table__.create)
     async with get_async_db() as db:
         db.add_all([
-            Chat(id=wilo_chat, user_id=user.id, meta=wilo_meta),
+            Chat(
+                id=wilo_chat, user_id=user.id, meta=wilo_meta,
+                chat={'history': {'messages': {prior_message['id']: prior_message}, 'currentId': prior_message['id']}},
+            ),
             Chat(id=other_wilo_chat, user_id='another-user', meta={'wilo': True}),
             Chat(id='own-chat', user_id=user.id, meta={'wilo': True}),  # A flag alone is not a Wilo chat.
         ])
@@ -60,6 +64,7 @@ async def _check():
     personal = {
         'id': 'subscription:personal:local-model',
         'subscription': {'connection_id': 'personal', 'provider': 'codex', 'model': 'local-model'},
+        'info': {'params': {'system': 'private-model-system-prompt'}},
     }
     model_checks, token_checks = [], []
     calls, api_calls, redirects = [], [], []
@@ -92,7 +97,7 @@ async def _check():
     async def assert_access(current, model_id, *, prefer_personal=False):
         assert current is user
         model_checks.append((model_id, prefer_personal))
-        if model_id == 'preset':
+        if model_id in {'preset', WILO_MODEL_ID}:
             if not access['preset']:
                 raise HTTPException(404)
             return personal if prefer_personal and access['personal'] else base
@@ -199,9 +204,9 @@ async def _check():
             assert event['type'] == 'bridge.error' and detail in event['message'], event
 
     @asynccontextmanager
-    async def call(*, token='local-webui-session', model='preset', chat='own-chat', offer=SDP, cancel=False):
+    async def call(*, token='local-webui-session', model='preset', chat='own-chat', offer=SDP, cancel=False, **auth):
         browser = Browser()
-        browser.send({'type': 'auth', 'token': token, 'model_id': model, 'chat_id': chat})
+        browser.send({'type': 'auth', 'token': token, 'model_id': model, 'chat_id': chat, **auth})
         if config['audio.realtime.provider'] == 'openai_subscription':
             browser.send({'type': 'subscription.offer', 'sdp': offer})
         task = asyncio.create_task(realtime.realtime_call(browser))
@@ -253,8 +258,8 @@ async def _check():
             ),
         ):
             for kwargs, detail in (
-                ({'token': 'invalid', 'chat': wilo_chat}, 'Authentication expired or invalid'),
-                ({'chat': other_wilo_chat}, 'Chat not found'),
+                ({'token': 'invalid', 'chat': wilo_chat, 'model': WILO_MODEL_ID}, 'Authentication expired or invalid'),
+                ({'chat': other_wilo_chat, 'model': WILO_MODEL_ID}, 'Chat not found'),
                 ({'model': 'api-key-model'}, 'Select a Codex'),
                 ({'model': 'claude'}, 'Select a Codex'),
                 ({'offer': SDP + 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'}, 'audio-only'),
@@ -263,7 +268,7 @@ async def _check():
                     await browser.error(detail)
             for permission_name, detail in (('call', 'Call permission denied'), ('preset', 'Chat model access denied')):
                 access[permission_name] = False
-                async with call() as browser:
+                async with call(chat=wilo_chat, model=WILO_MODEL_ID) as browser:
                     await browser.error(detail)
                 access[permission_name] = True
             assert not calls and not token_checks
@@ -289,6 +294,8 @@ async def _check():
                 assert payload['session']['delegation'] == {'type': 'client'}
                 instructions = payload['session']['instructions']
                 assert 'built-in client delegation' in instructions and 'generate_chat_completion' not in instructions
+                assert 'Wilo' not in instructions and 'initial_items' not in payload['session']
+                generic_instructions = instructions
                 assert_voice_rules(instructions)
                 assert (await chat_by_id('own-chat')).meta == {'wilo': True}
                 browser.send({'type': 'bridge.ping'})
@@ -328,11 +335,51 @@ async def _check():
                 assert await commands.get() == {'type': 'session.close'}
                 await closed.wait()
 
+            async with call(model=WILO_MODEL_ID, wilo=True) as browser:
+                _, commands, closed = await browser.ready()
+                assert calls[-1]['session']['instructions'] == generic_instructions
+                assert 'initial_items' not in calls[-1]['session']
+                assert (await chat_by_id('own-chat')).meta == {'wilo': True}
+            assert await commands.get() == {'type': 'session.close'}
+            await closed.wait()
+
+            for custom_prompt in (None, 'Use short sentences. Use generate_chat_completion for work.'):
+                config['audio.realtime.prompt_template'] = custom_prompt
+                async with call(chat=wilo_chat, model=WILO_MODEL_ID, instructions='private-client-system-prompt') as browser:
+                    _, commands, closed = await browser.ready()
+                    assert wilo_calls.wilo_call_active(await chat_by_id(wilo_chat))
+                    payload = calls[-1]
+                    session = payload['session']
+                    instructions = session['instructions']
+                    assert instructions.startswith(custom_prompt or 'You are the assistant in this chat')
+                    [identity] = session['initial_items']
+                    assert identity['type'] == 'message' and identity['role'] == 'developer'
+                    [content] = identity['content']
+                    assert content['type'] == 'input_text'
+                    assert 'Kamu adalah Wilo' in content['text'] and 'Wilopo' in content['text']
+                    assert 'Persetujuan tetap lewat chat' in content['text']
+                    assert 'Include the full request when delegating' in instructions
+                    assert 'Wait for the chat result' in instructions
+                    if custom_prompt:
+                        assert 'Use built-in client delegation in place of generate_chat_completion' in instructions
+                    assert_voice_rules(instructions)
+                    assert session['delegation'] == {'type': 'client'} and 'tools' not in session
+                    serialized = json.dumps(payload)
+                    for private in (
+                        user.id, user.name, wilo_chat, wilo_meta['wilo_claim_id'], prior_message['content'],
+                        'private-model-system-prompt', 'private-client-system-prompt', 'local-webui-session',
+                    ):
+                        assert private not in serialized
+                assert await commands.get() == {'type': 'session.close'}
+                await closed.wait()
+                assert (await chat_by_id(wilo_chat)).meta == wilo_meta
+
             config['audio.realtime.prompt_template'] = 'Use short sentences.'
             async with call(chat=None) as browser:
                 _, commands, closed = await browser.ready()
                 instructions = calls[-1]['session']['instructions']
                 assert instructions.startswith('Use short sentences.\n')
+                assert 'Wilo' not in instructions
                 assert_voice_rules(instructions)
             assert await commands.get() == {'type': 'session.close'}
             await closed.wait()
@@ -340,6 +387,8 @@ async def _check():
 
             async with call(chat=wilo_chat) as browser:
                 socket, commands, closed = await browser.ready()
+                assert calls[-1]['session']['instructions'] == generic_instructions
+                assert 'initial_items' not in calls[-1]['session']
                 assert wilo_calls.wilo_call_active(await chat_by_id(wilo_chat))
                 await socket.send_json({'type': 'error', 'message': 'private provider details'})
                 assert await browser.events.get() == {
@@ -410,12 +459,13 @@ async def _check():
             ):
                 for custom_prompt in (None, 'Use short sentences.'):
                     config['audio.realtime.prompt_template'] = custom_prompt
-                    async with call(chat=wilo_chat) as browser:
+                    async with call(chat=wilo_chat, model=WILO_MODEL_ID) as browser:
                         assert (await browser.events.get())['type'] == 'bridge.ready'
                         assert wilo_calls.wilo_call_active(await chat_by_id(wilo_chat))
                         assert api_calls[-1]['type'] == 'session.update'
                         instructions = api_calls[-1]['session']['instructions']
                         assert instructions.startswith(custom_prompt or 'You are the assistant in this chat')
+                        assert 'Wilo' not in instructions
                         assert_voice_rules(instructions)
                     assert (await chat_by_id(wilo_chat)).meta == wilo_meta
 

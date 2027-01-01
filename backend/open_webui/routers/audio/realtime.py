@@ -16,7 +16,7 @@ from open_webui.config import (
     REALTIME_CALL_OUTPUT_RULES,
 )
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FORWARD_USER_INFO_HEADERS
-from open_webui.models.chats import Chats, is_owner_wilo_chat
+from open_webui.models.chats import Chats, WILO_MODEL_ID, is_owner_wilo_chat
 from open_webui.models.config import Config
 from open_webui.models.models import Models, ModelVoice
 from open_webui.routers.audio import realtime_subscription
@@ -483,6 +483,7 @@ async def realtime_call(ws: WebSocket):
                 user,
                 subscription_model,
                 config.get('audio.realtime.prompt_template'),
+                wilo_identity=model_id == WILO_MODEL_ID and wilo_call_id is not None,
                 check_access=check_access,
                 watch_access=check_auth,
             )
